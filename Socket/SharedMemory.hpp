@@ -68,7 +68,6 @@ namespace Socket
 		uint8_t* Ptr() const { return _memory.Ptr; }
 		int32_t Length() const { return _memory.Length; }
 
-		void Clear() { _memory.Clear(); }
 		void Dispose() { _memory.Dispose(); }
 
 		SharedMemoryView GetView(int32_t offset, int32_t length, Tools::Access access) const

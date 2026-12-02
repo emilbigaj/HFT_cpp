@@ -34,7 +34,7 @@ public:
             Tools::PrintLine(fill.ToString());
         };
         
-        _client.Trade = [](const Data::Trade&)
+        _client.Trade = [](const Data::Trade&, std::span<const uint8_t>)
         {
 
         };

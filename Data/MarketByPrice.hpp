@@ -516,6 +516,41 @@ namespace Data
 			return true;
 		}
 
+		// A trade takes its lots off the levels it traded at, ahead of the book message that tells the same change (see Spec.md
+		// "A trade moves the book"). Returns false if the book did not change; else deltaSpan starts with one book message of those
+		// levels' changes. deltaSpan holds at least trade.SizeOfDelta() bytes.
+		bool OnTrade(const Trade& trade, std::span<const uint8_t> src, std::span<uint8_t> deltaSpan)
+		{
+			// Step 1: the side the aggressor traded against; a trade with no aggressor names no side
+			Side restingSide = static_cast<Side>(-trade.Direction);
+			if (restingSide == Side::Flat)
+				return false;
+			const SideByPrice64& sideByPrice = restingSide == Side::Buy ? Bids : Asks;
+
+			// Step 2: each level it traded at, less its lots; a price the book does not hold is left out
+			Level* levels = reinterpret_cast<Level*>(deltaSpan.data() + sizeof(MarketByPrice));
+			int32_t levelsCapacity = static_cast<int32_t>((deltaSpan.size() - sizeof(MarketByPrice)) / sizeof(Level));   // Why: a trade naming one price twice must not write past the buffer
+			int32_t levelsCount = 0;
+			for (const Level& tradedLevel : trade.LevelsAsSpan(src))
+			{
+				int32_t restingQuantity = sideByPrice.GetQuantity(tradedLevel.Ticks);
+				if (restingQuantity == 0)
+					continue;
+				if (levelsCount == levelsCapacity)
+					break;
+				levels[levelsCount++] = Level{ tradedLevel.Ticks, std::max(restingQuantity - tradedLevel.Quantity, 0) };
+			}
+			if (levelsCount == 0)
+				return false;
+
+			// Step 3: those totals as one book message, applied as every level total is
+			MarketByPrice& mbp = *reinterpret_cast<MarketByPrice*>(deltaSpan.data());
+			mbp.TickHeader = { .TickType = TickType::MarketByPriceUpdate, .InstrumentId = trade.TickHeader.InstrumentId, .ExchangeTimestamp = trade.TickHeader.ExchangeTimestamp, .SendingTimestamp = trade.TickHeader.SendingTimestamp, .NicTimestamp = trade.TickHeader.NicTimestamp };
+			mbp.BidsCount = restingSide == Side::Buy ? levelsCount : 0;
+			mbp.AsksCount = restingSide == Side::Sell ? levelsCount : 0;
+			return TrySetAsDeltas(deltaSpan.subspan(0, static_cast<size_t>(mbp.SizeOf())));
+		}
+
 		Level BestBid() const
 		{
 			return Level(Bids._bestTicks, Bids.GetQuantity(Bids._bestTicks));
@@ -594,4 +629,5 @@ namespace Data
 	static_assert(offsetof(MarketByPrice64, ExchangeTimestamp) == 640);
 	static_assert(offsetof(MarketByPrice64, SendingTimestamp) == 648);
 	static_assert(offsetof(MarketByPrice64, NicTimestamp) == 656);
+	static_assert(Trade::s_deltaLevelsCapacity == SideByPrice64::Capacity, "a trade's delta holds one side's levels at most");
 }

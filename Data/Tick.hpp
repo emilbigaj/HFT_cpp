@@ -1,6 +1,7 @@
 //BEGIN_FILE HFT/Data/Tick.hpp
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -144,31 +145,6 @@ namespace Data
             );
 		};
 	};
-
-	struct Trade
-	{
-		Data::TickHeader TickHeader;
-		Data::Level Level;
-		int8_t Direction;
-        uint8_t _reserved[64 - sizeof(Data::TickHeader) - sizeof(Data::Level) - sizeof(int8_t)] = {};
-
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
-		}
-		
-		struct glaze
-        {
-            using T = Trade;
-            static constexpr auto value = glz::object(
-                "TickHeader", &T::TickHeader,
-                "Level", &T::Level,
-                "Direction", &T::Direction
-            );
-		};
-	};
-	
-	static_assert(Tools::PlainOldData<Trade>);
 
 	struct Settlement
 	{
@@ -506,6 +482,75 @@ namespace Data
 			return Diff<true>(pastAsks, futureAsks, dst);
 		}
 	};
+
+	// One matching event in one packet: every price one aggressor traded at, with the lots there, one level per price. So a Trade has
+	// one aggressor (Direction), one exchange timestamp and one NIC timestamp. A matching event too big for one packet comes in two
+	// packets and is two Trades. The live feed sends a Trade ahead of the book message that tells the same change (see Spec.md
+	// "A trade moves the book"). Variable length, like MarketByPrice:
+	// [ TickHeader | Direction:int8_t | LevelsCount:int32_t | levels[0..LevelsCount-1] ]
+	struct Trade
+	{
+		Data::TickHeader TickHeader;
+		int8_t Direction;      // the aggressor's side: +1 a buyer took asks, -1 a seller hit bids, 0 no aggressor
+		int32_t LevelsCount;
+
+		// The most levels a trade's change of the book can hold: one side's capacity (SideByPrice64::Capacity, asserted there)
+		static constexpr int32_t s_deltaLevelsCapacity = 64;
+
+		Trade() = default;
+		Trade(int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, int8_t direction, int32_t levelsCount)
+			: TickHeader{ .TickType = Data::TickType::Trade, .InstrumentId = instrumentId, .ExchangeTimestamp = exchangeTimestamp, .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp },
+			  Direction(direction), LevelsCount(levelsCount) {}
+
+		int32_t SizeOf() const
+		{
+			return SizeOf(LevelsCount);
+		}
+
+		static constexpr int32_t SizeOf(int32_t levelsCount)
+		{
+			return static_cast<int32_t>(sizeof(Trade) + static_cast<size_t>(levelsCount) * sizeof(Level));
+		}
+
+		// The most bytes the change of this trade's levels takes as a book message: a level is written only where the book holds one,
+		// so never more than one side holds
+		int32_t SizeOfDelta() const
+		{
+			return MarketByPrice::SizeOf(std::min(LevelsCount, s_deltaLevelsCapacity), 0);
+		}
+
+		static constexpr int32_t s_maxSizeOfDelta = MarketByPrice::SizeOf(s_deltaLevelsCapacity, 0);
+
+		std::span<Level> LevelsAsSpan(std::span<uint8_t> src) const
+		{
+			return std::span<Level>(reinterpret_cast<Level*>(src.data() + sizeof(Trade)), static_cast<size_t>(LevelsCount));
+		}
+
+		std::span<const Level> LevelsAsSpan(std::span<const uint8_t> src) const
+		{
+			return std::span<const Level>(reinterpret_cast<const Level*>(src.data() + sizeof(Trade)), static_cast<size_t>(LevelsCount));
+		}
+
+		std::string ToString() const
+		{
+			return Tools::Json::Serialize(*this);
+		}
+
+		struct glaze
+		{
+			using T = Trade;
+			static constexpr auto value = glz::object(
+				"TickHeader", &T::TickHeader,
+				"Direction", &T::Direction,
+				"LevelsCount", &T::LevelsCount
+			);
+		};
+	};
+
+	static_assert(Tools::PlainOldData<Trade>);
+	static_assert(sizeof(Trade) == 37);
+	static_assert(offsetof(Trade, Direction) == 32);
+	static_assert(offsetof(Trade, LevelsCount) == 33);
 #pragma pack(pop)
 }
 

@@ -861,9 +861,23 @@ public:
                 Fill(fill);
     }
 
-    void OnTrade(const Data::Trade& trade)
+    // The exchange sends a trade ahead of the book message that tells the same change: the book takes the trade's lots at once.
+    // Only the trade is broadcast: a client takes the same lots off its own book the same way (see Spec.md "A trade moves the book").
+    // src is the whole message, trade.SizeOf() bytes.
+    void OnTrade(const Data::Trade& trade, std::span<const uint8_t> src)
     {
-        WriteToInstrumentData(trade);
+        int32_t instrumentId = trade.TickHeader.InstrumentId;
+
+        Socket::SharedArrayEntry<Data::MarketByPrice64>& entry = _serverContext.GetMarketByPrice64(instrumentId);
+        alignas(Data::MarketByPrice) uint8_t deltaBuffer[Data::Trade::s_maxSizeOfDelta];   // the levels' change, not broadcast: a client works it out from the trade
+        std::span<uint8_t> deltaSpan(deltaBuffer, static_cast<size_t>(trade.SizeOfDelta()));
+
+        entry.AcquireLock();
+        entry.GetRef().OnTrade(trade, src, deltaSpan);
+        entry.ReleaseLock();
+
+        if (_instrumentData[static_cast<size_t>(instrumentId)])
+            _instrumentData[static_cast<size_t>(instrumentId)]->Write(src.subspan(0, static_cast<size_t>(trade.SizeOf())));
     }
 
     // The lib primitive for CME SecurityStatus / secdef tag 1682 / snapshot status: the vendor

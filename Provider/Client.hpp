@@ -102,8 +102,9 @@ public:
     std::function<void(const Execution::OrderRejected&)> OrderRejected;
     std::function<void(const Execution::Fill&)> Fill;
     std::function<void(const Execution::PositionHeader&)> Position;
-    // C++-only market-data surface (the C# strategy applies these via Instrument methods instead).
-    std::function<void(const Data::Trade&)> Trade;
+    // C++-only market-data surface (the C# strategy applies these via Instrument methods instead). A trade comes with its
+    // message's bytes, which hold its levels (see Data::Trade); it is raised before the trade moves this client's book.
+    std::function<void(const Data::Trade&, std::span<const uint8_t>)> Trade;
 
     Client(const std::string& clientName, const std::string& serverName)
         : ClientName(Provider::ClientContext::GetDirectoryPath(clientName)),
@@ -274,10 +275,7 @@ public:
             case static_cast<uint8_t>(Data::TickType::Trade):
             {
                 const Data::Trade& trade = *reinterpret_cast<const Data::Trade*>(bytes.data());
-                NicTimestamp = trade.TickHeader.NicTimestamp;
-                ExchangeTimestamp = trade.TickHeader.ExchangeTimestamp;
-                if (Trade)
-                    Trade(trade);
+                OnTrade(instrumentId, trade, bytes);
                 break;
             }
             case static_cast<uint8_t>(Data::TickType::Settlement):
@@ -298,6 +296,30 @@ public:
             default:
                 throw std::runtime_error("Unknown instrument data type: " + std::to_string(type));
         }
+    }
+
+    // A trade takes its lots off this process's own book exactly as the server took them off its book (see Spec.md "A trade moves the book").
+    void OnTrade(int32_t instrumentId, const Data::Trade& trade, std::span<const uint8_t> bytes)
+    {
+        NicTimestamp = trade.TickHeader.NicTimestamp;
+        ExchangeTimestamp = trade.TickHeader.ExchangeTimestamp;
+
+        if (Trade)
+            Trade(trade, bytes);
+
+        Socket::SharedArrayEntry<Data::MarketByPrice64>& entry = ClientContext.GetMarketByPrice64(instrumentId);
+        alignas(Data::MarketByPrice) uint8_t deltaBuffer[Data::Trade::s_maxSizeOfDelta];
+        std::span<uint8_t> deltaSpan(deltaBuffer, static_cast<size_t>(trade.SizeOfDelta()));
+
+        entry.AcquireLock();
+        bool isDeltas = entry.GetRef().OnTrade(trade, bytes, deltaSpan);
+        entry.ReleaseLock();
+        if (!isDeltas)
+            return;
+
+        const Data::MarketByPrice& delta = *reinterpret_cast<const Data::MarketByPrice*>(deltaSpan.data());
+        ClientContext.GetInstrument(instrumentId).ApplyMarketByPriceDelta(delta, deltaSpan.subspan(0, static_cast<size_t>(delta.SizeOf())));
+        _dirtyBooks.Set(instrumentId);
     }
 
     // Apply a delta/update/snapshot to our own replica under the seqlock; a stale tick or one that changes

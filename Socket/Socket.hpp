@@ -266,15 +266,6 @@ namespace Socket
 			Protocol::SkipRing(_readPtr, _startPtr, _endPtr, _readSeq);
 		}
 
-		inline void Reset()
-		{
-			if (_isDisposed)
-				throw std::runtime_error("ObjectDisposedException");
-			
-			_readPtr = _startPtr;
-			_readSeq = 0;
-		}
-
 		// Closed for a close message (that one read only: see the class comment), otherwise the ring's status.
 		inline ReadStatus TryRead(std::span<const uint8_t>& rdst);
 
@@ -290,11 +281,15 @@ namespace Socket
 			return Protocol::GetReadStatusFromRing(reinterpret_cast<Protocol::Header64*>(_readPtr), _startPtr, _endPtr, _readSeq);
 		}
 
+		// Ends this ring for a writer whose process is gone: writes the close message it could not, over a record it left half-written,
+		// so no reader waits on that record for ever. Only once the writer is dead: a ring has one writer (see Spec.md "Socket close protocol").
+		inline void CloseForDeadWriter();
+
 		inline void Dispose()
 		{
 			if (_isDisposed)
 				return;
-			
+
 			_isDisposed = true;
 			_view.Dispose();
 			if (_ownedMemory)
@@ -361,16 +356,6 @@ namespace Socket
 
 			Protocol::SkipRing(_writePtr, _startPtr, _endPtr, _writeSeq);
 			_isClosed = false;   // else Write() emits close messages instead of payloads
-		}
-
-		inline void Reset()
-		{
-			if (_isDisposed)
-				throw std::runtime_error("ObjectDisposedException");
-			
-			_writePtr = _startPtr;
-			_writeSeq = 0;
-			_isClosed = false;
 		}
 
 		inline void Close();
@@ -466,30 +451,10 @@ namespace Socket
 			return 0;
 		}
 
-		inline void Reset()
-		{
-			if (_isDisposed)
-				throw std::runtime_error("ObjectDisposedException");
-
-			_isClosed = false;
-
-			for (auto& writer : _writeOnlySockets)
-			{
-				if (writer)
-					writer->Reset();
-			}
-			for (auto& reader : _readOnlySockets)
-			{
-				if (reader)
-					reader->Reset();
-			}
-			_sharedMemory.Clear();
-		}
-
 		// Re-attach to a socket whose peer has restarted, keeping the ring. Same work the constructor
-		// does, minus the Clear(): park every cursor at the head and drop the closed latch, so the
-		// dead incarnation's close message cannot terminate the new one. Reset() cannot serve here -
-		// it wipes shared memory an audit reader is still walking.
+		// does: park every cursor at the head and drop the closed latch, so the dead incarnation's
+		// close message cannot terminate the new one. Nothing clears a ring: its other end's cursors
+		// live in another process, and an audit reader may still be walking it.
 		inline void Recover()
 		{
 			if (_isDisposed)
@@ -521,6 +486,19 @@ namespace Socket
 			{
 				if (writer)
 					writer->Close();
+			}
+		}
+
+		// Ends every ring this socket reads, for a peer whose process is gone (see ReadOnlySocket::CloseForDeadWriter).
+		inline void CloseForDeadPeer()
+		{
+			if (_isDisposed)
+				throw std::runtime_error("ObjectDisposedException");
+
+			for (auto& reader : _readOnlySockets)
+			{
+				if (reader)
+					reader->CloseForDeadWriter();
 			}
 		}
 
@@ -630,6 +608,20 @@ namespace Socket
 			throw std::runtime_error("Payload length mismatch.");
 
 		return ReadStatus::New;
+	}
+
+	inline void ReadOnlySocket::CloseForDeadWriter()
+	{
+		if (_isDisposed)
+			throw std::runtime_error("ObjectDisposedException");
+
+		// Step 1: find the ring's head as a restarting writer does; the walk stops at a record left half-written
+		uint8_t* writePtr = _startPtr;
+		uint64_t writeSeq = 0;
+		Protocol::SkipRing(writePtr, _startPtr, _endPtr, writeSeq);
+
+		// Step 2: write the close message there
+		Protocol::WriteToRing(std::span<const uint8_t>(Socket::CloseMessage.data(), Socket::CloseMessage.size()), writePtr, _startPtr, _endPtr, writeSeq);
 	}
 
 	inline void WriteOnlySocket::Close()
@@ -1206,10 +1198,7 @@ namespace Socket
 			// down, or - if it already consumed it - short-circuits every read on the latch and can
 			// never accept this client again. The client side gets this for free by building a fresh
 			// Socket, whose constructor recovers; the server reuses the object, so it must ask.
-			if (Persistance)
-				clientHeader.ClientSocket->Recover();
-			else
-				clientHeader.ClientSocket->Reset();
+			clientHeader.ClientSocket->Recover();
 
 			clientHeader.SetClosedTimestamp(Tools::Timestamp::MaxValue);
 			clientHeader.ClientProcessId = socketHeader.ClientProcessId;
@@ -1229,6 +1218,9 @@ namespace Socket
 		{
 			_clientIds.AtomicClear(clientId);
 			ClientHeader& clientHeader = _clientHeaders[static_cast<size_t>(clientId)];
+			// Why: a dead process cannot end its own rings; ending them here completes a record it left half-written (see Spec.md)
+			if (!Tools::IsProcessAlive(clientHeader.ClientProcessId) && clientHeader.ClientSocket)
+				clientHeader.ClientSocket->CloseForDeadPeer();
 			if (Persistance)
 			{
 				clientHeader.Status.Store(ClientStatus::Detached);

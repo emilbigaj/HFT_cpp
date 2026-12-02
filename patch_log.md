@@ -4,6 +4,54 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## A trade moves the book; `Trade` is one message with levels (C# `ceb228c`, P53, report 2026-10-12 §24)
+
+- `Data/Tick.hpp`: `Trade` is variable length, `[ TickHeader | Direction | LevelsCount | levels ]`, 37 + 8n bytes. The 64-byte one-price
+  form is gone.
+- `Data/MarketByPrice.hpp`: `MarketByPrice64::OnTrade` takes the traded lots off the resting side's levels the book holds, as one
+  book update through `TrySetAsDeltas`. It refuses a trade that has no aggressor, names no held price, or is older than the book.
+- `Provider/Server.hpp`: `OnTrade(trade, src)` applies the trade to the server's book under its lock, then broadcasts only the trade.
+- `Provider/Client.hpp`: a `Trade` message raises `Trade(trade, bytes)`, then moves the client's own book the same way and hands the
+  change on as a book delta. `Strategy/Strategy.hpp` takes the new callback signature.
+
+**Wire:** instrument data rings. CmeServer, every C++ and C# client, and every other ring reader change together.
+**Breaks the CME build:** `MDP3/BookBuilder.hpp` and `Server/CmeServer.hpp` use the old `Trade` and `OnTrade(trade)`. CME must
+build one `Trade` per aggressor per matching event, with one level per price, before the event's book message.
+
+Verified: HFT builds clean; ToolsTests, DataTests and ExecutionTests pass. A scratch `OnTrade` test passes on layout, both sides, the
+floor at 0, the three refusals, and a client copy matching the server's book. Not run live.
+
+---
+
+## A dead client's rings are ended before it is closed; a connect always recovers (C# `f2f4e55`, P50, P51, report 2026-10-12 §23)
+
+- **P50** (`Socket/Socket.hpp`): a process killed in the middle of a ring write leaves an odd sequence that never completes, and
+  `TryReadFromRing` spins on it for ever. That would hang the server's CoreGroup thread on that strategy's order targets, along with every
+  strategy it serves. `ServerSocket::CloseClient` now ends a dead client's rings first (`Socket::CloseForDeadPeer`, which runs
+  `ReadOnlySocket::CloseForDeadWriter` on each reader). Each one walks to the head with `SkipRing` and writes a close message over the
+  half-written record. Only for a dead process: a ring has one writer.
+- **P51:** `OpenClient` calls `Recover()` whether or not `Persistance` is set (the server runs with it, so nothing changes). `Reset` on
+  `Socket`, `ReadOnlySocket` and `WriteOnlySocket`, and `SharedMemory::Clear`, are deleted; nothing called them.
+
+**Wire:** none; the layout hash is unchanged, so no lockstep deploy is needed. Rows the server posts at stop now reach the
+`.messageefficiency` files once the C# Logging from `f2f4e55` is deployed (C36, C# only).
+
+Verified: HFT builds clean; ToolsTests, DataTests and ExecutionTests pass. A ring test against the real `Protocol` shows a reader stuck on a
+torn record released with `Closed`, and a clean exit followed by a reconnect. SocketTests hangs with or without this change.
+
+---
+
+## `MessageEfficiency::Reset` keeps today's close after a restart before it (report 2026-10-12 §22)
+
+- `Execution/RateLimit.hpp`: the new `TradeDate` is today's when `dateTime` is before today's `TradeTime`, else tomorrow's.
+  Before, it was always tomorrow's, so a restart at Fri 2026-11-20 08:30 put the day's end at Sat 16:00. Friday's close then returned
+  false, and no group posted that day's row. C# has the same three lines (`28c47c6`, their P52).
+
+Verified: HFT builds clean; ToolsTests, DataTests and ExecutionTests pass. Replaying the production MS row through the real `Reset`
+(restart Fri 08:30, then the 16:00 close) now posts.
+
+---
+
 ## Seven more currencies; the rate array is 32 rows (asked for by CME, report 2026-10-12 §21)
 
 - `Data::Currency` gains GBP 7, CHF 8, CAD 9, AUD 10, NZD 11, MXN 12, ZAR 13, named exactly as CME's secdef tag 15 spells them.

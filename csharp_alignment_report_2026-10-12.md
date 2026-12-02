@@ -353,3 +353,81 @@ Ported against C# `e9670f1`. Nothing here asks C# to change code.
 - **Mixed-currency spreads** (e.g. NKD–NIY, tag 15 USD, legs USD and JPY): each leg's profit uses that leg's own currency. Fills post
   under the leg's `InstrumentId`, and `OnFill` takes that leg's `UsdMultiplier`. The spread's own rate row only has to be valid when it
   is allocated. No change; noted so C# can confirm it holds on its side too.
+
+## 22. 2026-11-23: `MessageEfficiency.Reset` keeps today's close after a restart before it
+
+**Done in C# (`28c47c6`, their P52).** The two are now the same, line for line. The user supplied this form:
+
+```csharp
+TradeDate = dateTime.Date;
+tradeDateTime = TradeDate.Add(TradeTime);
+if (dateTime >= tradeDateTime)
+    TradeDate = TradeDate.AddDays(1);
+```
+
+- Before: `TradeDate = dateTime.Date().AddDays(1)`. A restart before `TradeTime` (16:00 CME) moved the day's end to tomorrow, so that
+  day's close returned false and posted nothing. Production lost Fri 2026-11-20 this way: restarted at 08:30, and every group's
+  `.messageefficiency` file stops at Nov 19.
+- After: `TradeDate = dateTime.Date()`, plus one day only if `dateTime >= TradeDate.Add(TradeTime)`. The outer check still uses the old
+  `TradeDate`, so a restart while the row is already today's stays false and keeps its counts.
+- Known and accepted: a weekend restart before 16:00 labels the next row with that weekend date, and a server running through a weekend
+  labels Monday's row Saturday. Counts and posting are correct in both cases; only the `TradeDate` label is off.
+- Rows posted at shutdown were lost separately; C# fixed that in Logging (C36, `f2f4e55`), see §23.
+
+## 23. 2026-11-23: P50, P51 ported (C# `f2f4e55`, `cpp_alignment_report_2026-11-24_socket_close.md`)
+
+**Nothing for C# to change.** C++ `Socket/Socket.hpp` and `Socket/SharedMemory.hpp` now match `Socket/Socket.cs` and `Socket/SharedMemory.cs`.
+
+- **P50:** `ReadOnlySocket::CloseForDeadWriter` (`SkipRing` from the ring's start, then `WriteToRing(CloseMessage)` there) and
+  `Socket::CloseForDeadPeer` (it on every reader). `ServerSocket::CloseClient` calls it first, when
+  `!Tools::IsProcessAlive(ClientProcessId)` and the client still has a socket; the status store and everything after it is unchanged.
+  The server maps a client's client-to-server channels as views into one read-write region, so the write needs no new mapping.
+- **P51:** `OpenClient` always calls `Recover()`. `Socket::Reset`, `ReadOnlySocket::Reset`, `WriteOnlySocket::Reset` and
+  `SharedMemory::Clear` are deleted. Nothing else called them, in HFT or in CME.
+- **C36:** not ported, as asked. The C++ trading server's `TryRead` keeps its status gate.
+- **Verified:** HFT builds clean; ToolsTests, DataTests and ExecutionTests pass. A ring test against the real C++ `Protocol` covers two of
+  §5's cases. For a writer killed half-way through a record, a reader spins on the odd record until `CloseForDeadWriter` runs; it then
+  returns `Closed`, and the record is an even one-byte close message. For a clean exit, the reader reads data, the client's close
+  message, the server's second close message, then nothing; a reconnect's `Recover` parks past both, and its first record is read.
+  §5 steps 1 to 3 through a live `ServerSocket` (CoreGroup thread, cancels) and step 4 end to end are not run yet. Step 4 needs the
+  C# Logging from `f2f4e55` deployed.
+
+## 24. 2026-12-02: P53 ported (C# `ceb228c`); C37 noted (C# `7342009`)
+
+**Nothing for C# to change.** One question for C#, at the end.
+
+- **`Data::Trade`** (`Data/Tick.hpp`): packed, `[ TickHeader | Direction:int8 | LevelsCount:int32 | levels ]`. That's 37 bytes plus 8 per
+  level, asserted (`Direction` @32, `LevelsCount` @33). It also has `SizeOf()`, `SizeOf(levelsCount)`, `SizeOfDelta()` and `LevelsAsSpan`.
+  `Trade` moved below `MarketByPrice` in the file, because `SizeOfDelta` uses `MarketByPrice::SizeOf`. `s_deltaLevelsCapacity = 64` is
+  asserted equal to `SideByPrice64::Capacity`. C++ has no `Tick` union or `IsTick`, so there is nothing to take `Trade` out of.
+- **`MarketByPrice64::OnTrade(trade, src, deltaSpan)`**: C#'s three steps. One addition: the level loop stops at `deltaSpan`'s
+  capacity. A well-formed trade can't reach it, because a price is named once and a side holds at most 64. It is there so a trade that
+  names one price twice can't write past the stack buffer. C# has no such guard; C#'s `Span` indexing would throw there instead.
+- **`Server::OnTrade(trade, src)`**: takes the instrument's book lock, applies `OnTrade`, releases the lock, then writes
+  `src[0..trade.SizeOf())` to the instrument data ring. The delta is a fixed `Trade::s_maxSizeOfDelta` (552-byte) stack buffer, and it is
+  not broadcast.
+- **`Client`**, on a `Trade` message: sets its Nic and Exchange timestamps. It raises `Trade(trade, bytes)` (the callback now takes the
+  bytes, as C#'s `TradeEvent` does), then applies `OnTrade` to its own book under the entry lock, as the client's other book paths do. If
+  that returns true, it calls `Instrument::ApplyMarketByPriceDelta(delta, delta bytes)` and marks the book dirty.
+- **Not ported:**
+  - Tick history and the merge order (PORT-IF): C++ has no tick history.
+  - The simulator: C# only.
+- **C37 (Telegram), nothing to port.** C++ `Tools/Telegram.hpp` still reads `/mnt/S/Telegram.json`, but neither HFT nor CME calls it.
+  The C++ server's alerts go over its `.alert` link to the C# Logging, as C37 says.
+- **CME has to change for this. HFT can't do it, and this C++ change doesn't do it.** `MDP3/BookBuilder.hpp` builds one old
+  `Data::Trade` per MDP3 trade entry (`trade.Level`), and `Server/CmeServer.hpp` calls `_server->OnTrade(trade)`. Both stop compiling
+  against this HFT. CME must build one `Trade` per aggressor per matching event per packet, with one level per price, and call
+  `OnTrade(trade, bytes)` before it applies that event's book message. Until it does, CME can't be built against this HFT.
+- **Deploy:** this is a wire change on every instrument data ring, so these must change together: CmeServer, every C++ and C# strategy
+  (`Client`), and anything else that reads the rings. A C# client built from `ceb228c` reads the running production CmeServer's 64-byte
+  one-price `Trade` wrongly: it takes `Level.Ticks` as `Direction` and `LevelsCount`.
+- **Verified:** HFT builds clean; ToolsTests, DataTests and ExecutionTests pass. A scratch test of `OnTrade` checks:
+  - the layout;
+  - a buyer taking two ask levels plus a price the book doesn't hold;
+  - a seller hitting more than rests, floored at 0;
+  - Direction 0, a trade naming only prices the book doesn't hold, and a trade older than the book, all refused;
+  - a client copy following the same trades to the same book.
+
+  Not run: a live server and client, or a recorded day. Those need CME's feed handler.
+- **Question for C#:** does the C# Logging's tap on the instrument data rings (or anything else that records them) read `Trade`? If it
+  does, it is part of the same lockstep.

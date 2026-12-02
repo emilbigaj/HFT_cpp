@@ -58,13 +58,17 @@ namespace Execution
 		int32_t QuantityTraded = 0;                                                                // 80, 4
 		double EMTWeightedMessages = 0;                                                            // 84, 8   the EMT's score: as WeightedMessages, without the overnight discount
 
-		// Starts the next day once dateTime reaches the day's end; true when it did.
+		// Starts the next day once dateTime reaches the day's end; true when it did. The new day is today's if dateTime is
+		// before today's TradeTime, else tomorrow's: a restart before the close must not skip that close.
 		bool Reset(Tools::DateTime dateTime)
 		{
 			Tools::DateTime tradeDateTime = TradeDate.Add(TradeTime);
 			if (dateTime >= tradeDateTime)
 			{
-				TradeDate = dateTime.Date().AddDays(1);
+				TradeDate = dateTime.Date();
+				tradeDateTime = TradeDate.Add(TradeTime);
+				if (dateTime >= tradeDateTime)
+					TradeDate = TradeDate.AddDays(1);
 				RawMessages = 0;
 				WeightedMessages = 0;
 				EMTWeightedMessages = 0;
