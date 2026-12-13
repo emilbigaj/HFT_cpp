@@ -44,18 +44,14 @@ public:
             Data::InstrumentHeader& header = header256.AsInstrumentHeader();
 
             // A realtime context holds spreads and unfilled slots too; AsFuture on those is a bad cast.
-            if (header.InstrumentType != Data::InstrumentType::Future)
+            const Data::InstrumentDefinition& definition = header.Definition;
+            if (definition.InstrumentType != Data::InstrumentType::Future || definition.Exchange != exchange || definition.Root != root)
                 continue;
 
-            Data::FutureHeader& future = header256.AsFuture();
-
-            if(header.Exchange == "XCME" && header.Root == "6E")
-            {
-                if (future.MaturityDate >= expiry)
-                {
-                    return header256;
-                }
-            }
+            // A monthly still trading at expiry, as C#'s Scenario.GetFutureHeaderIds: a root may list weeklies or dailies beside its monthlies
+            const Data::FutureDefinition& future = header256.AsFuture().Future;
+            if (future.Contract.PeriodType == Data::PeriodType::Month && future.LastTradeTimestamp >= expiry)
+                return header256;
         }
         throw std::runtime_error("No future instrument found");
     }

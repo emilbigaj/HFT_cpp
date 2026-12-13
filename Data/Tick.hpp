@@ -14,6 +14,7 @@
 #include "Json.hpp"
 #include "Timestamp.hpp"
 #include "Tools.hpp"
+#include "Venue.hpp"
 
 namespace Data
 {
@@ -23,6 +24,46 @@ namespace Data
 		Buy = 1,
 		Sell = -1,
 	};
+	// Who started a trade. Buy, Sell and None keep the +1, -1 and 0 the Trade message carried before this enum, which the C++
+	// server sends too: never renumber (see Spec.md "Who started a trade").
+	enum class AggressorSide : int8_t
+	{
+		Sell = -1,     // a seller hit the bids
+		None = 0,      // no aggressor known
+		Buy = 1,       // a buyer took the asks
+		Auction = 2,   // an auction's uncross: both sides matched at once, no aggressor
+		Hidden = 3,        // against liquidity the book never showed (a hidden or midpoint order): no displayed level was taken
+		ImpliedBuy = 4,    // a buyer's lots that matched through implied liquidity: no outright level here was taken (see Spec.md "Implied trades")
+		ImpliedSell = 5,   // a seller's lots that matched through implied liquidity: no outright level here was taken
+		LegBuy = 6,        // a buyer in another book whose implied match took displayed asks here
+		LegSell = 7,       // a seller in another book whose implied match took displayed bids here
+	};
+
+	struct AggressorSides
+	{
+		// The direction of an aggressor in this book, for order flow: +1 a buyer, -1 a seller, outright or implied; 0 none, auction,
+		// hidden, and a leg (its aggressor was in another book, where it counts). Never what a trade took off the book: see TryGetTakenSide.
+		static constexpr int32_t GetSign(AggressorSide aggressorSide)
+		{
+			return aggressorSide == AggressorSide::Buy || aggressorSide == AggressorSide::ImpliedBuy ? 1
+				: aggressorSide == AggressorSide::Sell || aggressorSide == AggressorSide::ImpliedSell ? -1 : 0;
+		}
+
+		// The book side a trade took displayed lots from: the asks for a buy, the bids for a sell, here or through a leg. Returns
+		// false for a trade that took none: implied, auction, hidden or unknown.
+		static constexpr bool TryGetTakenSide(AggressorSide aggressorSide, Side& takenSide)
+		{
+			takenSide = aggressorSide == AggressorSide::Buy || aggressorSide == AggressorSide::LegBuy ? Side::Sell : Side::Buy;
+			return aggressorSide == AggressorSide::Buy || aggressorSide == AggressorSide::Sell || aggressorSide == AggressorSide::LegBuy || aggressorSide == AggressorSide::LegSell;
+		}
+
+		// True for a seller, here, through other books or through a leg: its print rides a market-by-order message's ask array.
+		static constexpr bool IsSeller(AggressorSide aggressorSide)
+		{
+			return aggressorSide == AggressorSide::Sell || aggressorSide == AggressorSide::ImpliedSell || aggressorSide == AggressorSide::LegSell;
+		}
+	};
+
 	enum class TickType : int8_t
 	{
         Trade = 0,
@@ -32,22 +73,42 @@ namespace Data
         MarketByPriceUpdate = 4,
         MarketByPricePartialUpdate = 5,
         MarketByPriceDelta = 6,
-        Settlement = 7,
-        // 20, not 13: the audit's first-byte switch spans OrderType 10..16, so a tick that is
-        // ever audited must not collide. (C# also holds 8..12 for MarketByOrder.)
-        TradingStatus = 20,
+        // 7 was Settlement, now GenericTickType::Settlement: never reuse
+        // Market by order, as C#'s (Data/Tick.cs). They share values with OrderType 10..16, so an MBO tick must never go
+        // through the audit's first-byte switch; it never does: MBO lives in tick history and the simulator, not on a ring.
+        MarketByOrder = 8,
+        MarketByOrderSnapshot = 9,
+        MarketByOrderUpdate = 10,
+        MarketByOrderPartialUpdate = 11,
+        MarketByOrderDelta = 12,
+        // 20, not 13: the audit's first-byte switch spans OrderType 10..16, so a tick that is ever audited must not collide.
+        // A 64-byte Tick whose TickHeader.GenericTickType says what it holds; 20 was TradingStatus, whose records read as
+        // GenericTickType 0 (see Spec.md "Generic ticks")
+        GenericTick = 20,
 	};
 
-	// Coarse trading-session state, folded down from CME MDP 3.0 SecurityTradingStatus (tag 326).
-	// JSON/glaze reflection is automatic via the generic glz::meta<T> enum specialization in
-	// Json.hpp (serialized by name, e.g. "Open"), so no per-enum glaze block is required.
-	enum class TradingStatus : uint8_t
+	// What a GenericTick holds, in TickHeader.GenericTickType (@2); its record is the struct named after it with "Update"
+	// (GenericTick.hpp). 0 is TradingStatus, so every status record written before GenericTick (TickType 20, byte 2 zero) reads as
+	// one. 1 to 26 are Databento's StatType, except that its upper (17) and lower (18) price limits are one PriceLimit; the StatTypes
+	// not listed are not kept and their numbers are never reused. HFT's own types start at 100 (2026-12-13, were 200; nothing was
+	// ever written with 200-203: never send them). A file and wire value: never renumber.
+	enum class GenericTickType : uint8_t
 	{
-		Unknown = 0,   // uninitialized, CME UnknownorInvalid(20) / NoValue(255)
-		Open,          // ReadyToTrade(17)
-		Closed,        // Close(4), NotAvailableForTrading(18), PostClose(26)
-		Auction,       // PreOpen(21), NewPriceIndication(15), PreCross(24), Cross(25)
-		Halted,        // TradingHalt(2)
+		TradingStatus = 0,
+		OpeningPrice = 1,
+		IndicativeOpeningPrice = 2,
+		Settlement = 3,
+		ClearedVolume = 6,
+		OpenInterest = 9,
+		FixingPrice = 10,
+		ClosePrice = 11,
+		UncrossingPrice = 16,
+		PriceLimit = 17,                // Databento's 17 and 18: PriceLimitUpdate.Side says which; 18 is never written
+		// Not kept (2026-12-11): 4, 5, 7, 8, 12, 13, 19, 21-23, 101, 102; (2026-12-12): 14, 15, 20, 24-26 (see Spec.md "Generic ticks")
+		ImpliedMatchingStatus = 100,    // Databento's status trading_event 3 and 4
+		ShortSaleStatus = 101,          // stocks only, never from CME
+		TradingSessionChange = 102,     // Databento's status trading_event 2
+		TickSize = 103,                 // reserved: live sends none (see Spec.md "No schedule")
 	};
 #pragma pack(push, 1)
 
@@ -73,14 +134,25 @@ namespace Data
 		};
     };
 
+    // 32 bytes
     struct TickHeader
 	{
 		Data::TickType TickType;
-		int8_t Reserved[3] = {0, 0, 0};
+		Data::Venue Venue = Data::Venue::Own;   // @1: where it happened; Own (0) for every CME tick and every file written before venues
+		Data::GenericTickType GenericTickType = Data::GenericTickType::TradingStatus;   // @2: what a GenericTick holds; 0 on every other TickType
+		int8_t Reserved[1] = {0};
 		int32_t InstrumentId;
 		Tools::Timestamp ExchangeTimestamp;
 		Tools::Timestamp SendingTimestamp;
 		Tools::Timestamp NicTimestamp;
+
+		// The header of a generic tick of this type.
+		static TickHeader NewGenericTick(Data::GenericTickType genericTickType, int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, Data::Venue venue = Data::Venue::Own)
+		{
+			return TickHeader{ .TickType = Data::TickType::GenericTick, .Venue = venue, .GenericTickType = genericTickType, .Reserved = {0}, .InstrumentId = instrumentId,
+				.ExchangeTimestamp = exchangeTimestamp, .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp };
+		}
+
 		std::string ToString() const
 		{
 			return Tools::Json::Serialize(*this);
@@ -91,6 +163,8 @@ namespace Data
             using T = TickHeader;
             static constexpr auto value = glz::object(
                 "TickType", &T::TickType,
+                "Venue", &T::Venue,
+                "GenericTickType", &T::GenericTickType,
                 "InstrumentId", &T::InstrumentId,
                 "ExchangeTimestamp", &T::ExchangeTimestamp,
 				"SendingTimestamp", &T::SendingTimestamp,
@@ -145,75 +219,6 @@ namespace Data
             );
 		};
 	};
-
-	struct Settlement
-	{
-		Data::TickHeader TickHeader;
-		double Price;
-		uint8_t _reserved[64 - sizeof(Data::TickHeader) - sizeof(double)] = {};
-
-		Settlement() = default;
-		Settlement(int32_t instrumentId, Tools::Timestamp timestamp, double price)
-			: TickHeader{ .TickType = Data::TickType::Settlement, .InstrumentId = instrumentId, .ExchangeTimestamp = timestamp, .SendingTimestamp = timestamp, .NicTimestamp = timestamp }, Price(price) {}
-
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
-		}
-
-		struct glaze
-		{
-			using T = Settlement;
-			static constexpr auto value = glz::object(
-				"TickHeader", &T::TickHeader,
-				"Price", &T::Price
-			);
-		};
-	};
-
-	static_assert(Tools::PlainOldData<Settlement>);
-	static_assert(sizeof(Settlement) == 64);
-	static_assert(offsetof(Settlement, Price) == 32);
-
-	// Trading-status transition for one instrument, broadcast on its data ring. The convenience
-	// ctor stamps ONE timestamp into all three header clocks - that is the simulator's shortcut,
-	// not the contract: the live path fills exchange/sending/NIC from the SecurityStatus message.
-	struct TradingStatusUpdate
-	{
-		Data::TickHeader TickHeader;
-		Data::TradingStatus TradingStatus;
-		uint8_t _pad[64 - sizeof(Data::TickHeader) - sizeof(Data::TradingStatus)] = {};
-
-		TradingStatusUpdate() = default;
-
-		TradingStatusUpdate(int32_t instrumentId, Tools::Timestamp timestamp, Data::TradingStatus tradingStatus)
-		{
-			TickHeader.TickType = Data::TickType::TradingStatus;
-			TickHeader.InstrumentId = instrumentId;
-			TickHeader.ExchangeTimestamp = timestamp;
-			TickHeader.SendingTimestamp = timestamp;
-			TickHeader.NicTimestamp = timestamp;
-			TradingStatus = tradingStatus;
-		}
-
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
-		}
-
-		struct glaze
-		{
-			using T = TradingStatusUpdate;
-			static constexpr auto value = glz::object(
-				"TickHeader", &T::TickHeader,
-				"TradingStatus", &T::TradingStatus
-			);
-		};
-	};
-
-	static_assert(Tools::PlainOldData<TradingStatusUpdate>);
-	static_assert(sizeof(TradingStatusUpdate) == 64, "TradingStatusUpdate must be 64 bytes");
-	static_assert(offsetof(TradingStatusUpdate, TradingStatus) == 32);
 
 	/// <summary>
 	/// Market-by-Price wire message: header + counts + trailing Level arrays (bids then asks).
@@ -484,23 +489,23 @@ namespace Data
 	};
 
 	// One matching event in one packet: every price one aggressor traded at, with the lots there, one level per price. So a Trade has
-	// one aggressor (Direction), one exchange timestamp and one NIC timestamp. A matching event too big for one packet comes in two
+	// one aggressor (AggressorSide), one exchange timestamp and one NIC timestamp. A matching event too big for one packet comes in two
 	// packets and is two Trades. The live feed sends a Trade ahead of the book message that tells the same change (see Spec.md
 	// "A trade moves the book"). Variable length, like MarketByPrice:
-	// [ TickHeader | Direction:int8_t | LevelsCount:int32_t | levels[0..LevelsCount-1] ]
+	// [ TickHeader | AggressorSide:int8_t | LevelsCount:int32_t | levels[0..LevelsCount-1] ]
 	struct Trade
 	{
 		Data::TickHeader TickHeader;
-		int8_t Direction;      // the aggressor's side: +1 a buyer took asks, -1 a seller hit bids, 0 no aggressor
+		Data::AggressorSide AggressorSide;   // who started it; only a Buy or a Sell took displayed levels
 		int32_t LevelsCount;
 
 		// The most levels a trade's change of the book can hold: one side's capacity (SideByPrice64::Capacity, asserted there)
 		static constexpr int32_t s_deltaLevelsCapacity = 64;
 
 		Trade() = default;
-		Trade(int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, int8_t direction, int32_t levelsCount)
+		Trade(int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, Data::AggressorSide aggressorSide, int32_t levelsCount)
 			: TickHeader{ .TickType = Data::TickType::Trade, .InstrumentId = instrumentId, .ExchangeTimestamp = exchangeTimestamp, .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp },
-			  Direction(direction), LevelsCount(levelsCount) {}
+			  AggressorSide(aggressorSide), LevelsCount(levelsCount) {}
 
 		int32_t SizeOf() const
 		{
@@ -541,7 +546,7 @@ namespace Data
 			using T = Trade;
 			static constexpr auto value = glz::object(
 				"TickHeader", &T::TickHeader,
-				"Direction", &T::Direction,
+				"AggressorSide", &T::AggressorSide,
 				"LevelsCount", &T::LevelsCount
 			);
 		};
@@ -549,9 +554,159 @@ namespace Data
 
 	static_assert(Tools::PlainOldData<Trade>);
 	static_assert(sizeof(Trade) == 37);
-	static_assert(offsetof(Trade, Direction) == 32);
+	static_assert(offsetof(Trade, AggressorSide) == 32);
 	static_assert(offsetof(Trade, LevelsCount) == 33);
+	// What one market-by-order record does to the book (C# Data/Tick.cs MarketByOrderAction).
+	enum class MarketByOrderAction : uint8_t
+	{
+		Add = 0,      // order added to this level
+		Reduce = 1,   // order quantity reduced in place, keeps queue position; Level.Quantity = quantity reduced by. Increases and price changes arrive as Cancel + Add
+		Cancel = 2,   // order removed from this level
+		Trade = 3,
+		// In memory only, never in a file: what C#'s OwnOrderFilter makes of the prints our own live orders took part in (see Spec.md "Own orders")
+		OwnTakerTrade = 4,   // a print whose aggressor was our own order
+		OwnMakerTrade = 5,   // a print some of whose lots filled our own resting orders: how many is in its priority id field, which a print does not use
+	};
+
+	// One market-by-order record, 16 bytes: byte 0 the side, byte 1 the action, bytes 2-7 the 48-bit priority id, then the Level.
+	// The side is the aggressor's on a Trade, the maker's on Add, Reduce and Cancel.
+	struct Order
+	{
+		// Read through PriorityId(), OrderAction() and Side(). Why public: a private member beside the public Level would make the
+		// struct non-standard-layout, and it is copied as bytes.
+		uint64_t _packedPriorityIdAndAction = 0;
+		Data::Level Level{ 0, 0 };
+
+		Order() = default;
+		Order(uint64_t priorityId, MarketByOrderAction mboAction, Data::Side sideOfMaker, int32_t ticks, int32_t quantity)
+			: _packedPriorityIdAndAction((priorityId << 16) | (static_cast<uint64_t>(mboAction) << 8) | static_cast<uint8_t>(sideOfMaker)),
+			  Level{ ticks, quantity } {}
+
+		uint64_t PriorityId() const { return _packedPriorityIdAndAction >> 16; }
+		MarketByOrderAction OrderAction() const { return static_cast<MarketByOrderAction>((_packedPriorityIdAndAction >> 8) & 0xFF); }
+		// Byte 0: the resting order's side for an add, a reduce or a cancel
+		Data::Side Side() const { return static_cast<Data::Side>(static_cast<int8_t>(_packedPriorityIdAndAction & 0xFF)); }
+		// Byte 0 again, for a print: who started it and whether it took levels in this book. A file before 2026-12-07 holds only Buy,
+		// Sell and None, the same numbers its side byte had (see Spec.md "Implied trades"). Not in the JSON: Side already shows the byte
+		Data::AggressorSide AggressorSide() const { return static_cast<Data::AggressorSide>(static_cast<int8_t>(_packedPriorityIdAndAction & 0xFF)); }
+
+		// A print of this kind: lots at one price.
+		static Order NewTrade(Data::AggressorSide aggressorSide, int32_t ticks, int32_t quantity)
+		{
+			Order order;
+			order._packedPriorityIdAndAction = (static_cast<uint64_t>(MarketByOrderAction::Trade) << 8) | static_cast<uint8_t>(aggressorSide);
+			order.Level = Data::Level{ ticks, quantity };
+			return order;
+		}
+
+		// A print, as recorded or as C#'s OwnOrderFilter marked it: it says what traded and moves no order.
+		bool IsPrint() const
+		{
+			MarketByOrderAction action = OrderAction();
+			return action == MarketByOrderAction::Trade || action == MarketByOrderAction::OwnTakerTrade || action == MarketByOrderAction::OwnMakerTrade;
+		}
+
+		// How many of this print's lots filled our own resting live orders: 0 on anything but an OwnMakerTrade.
+		int32_t OwnFillQuantity() const { return OrderAction() == MarketByOrderAction::OwnMakerTrade ? static_cast<int32_t>(PriorityId()) : 0; }
+
+		// This print as one whose aggressor was our own live order.
+		Order NewOwnTakerTrade() const { return Order(0, MarketByOrderAction::OwnTakerTrade, Side(), Level.Ticks, Level.Quantity); }
+
+		// This print as one ownFillQuantity of whose lots filled our own resting live orders.
+		Order NewOwnMakerTrade(int32_t ownFillQuantity) const { return Order(static_cast<uint64_t>(ownFillQuantity), MarketByOrderAction::OwnMakerTrade, Side(), Level.Ticks, Level.Quantity); }
+
+		std::string ToString() const
+		{
+			return Tools::Json::Serialize(*this);
+		}
+
+		struct glaze
+		{
+			static uint64_t GetPriorityId(const Order& order) { return order.PriorityId(); }
+			static MarketByOrderAction GetOrderAction(const Order& order) { return order.OrderAction(); }
+			static Data::Side GetSide(const Order& order) { return order.Side(); }
+
+			using T = Order;
+			static constexpr auto value = glz::object(
+				"PriorityId", glz::custom<glz::skip{}, &GetPriorityId>,
+				"OrderAction", glz::custom<glz::skip{}, &GetOrderAction>,
+				"Side", glz::custom<glz::skip{}, &GetSide>,
+				"Level", &T::Level
+			);
+		};
+	};
+
+	static_assert(Tools::PlainOldData<Order>);
+	static_assert(sizeof(Order) == 16);
+	static_assert(offsetof(Order, Level) == 8);
+
+	// Market-by-order wire message, variable length:
+	// [ TickHeader | BidsCount:int32_t | AsksCount:int32_t | bidOrders[0..BidsCount-1] | askOrders[0..AsksCount-1] ]
+	struct MarketByOrder
+	{
+		Data::TickHeader TickHeader;
+		int32_t BidsCount;
+		int32_t AsksCount;
+
+		MarketByOrder() = default;
+		MarketByOrder(Data::TickType mboType, int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, int32_t bidsCount, int32_t asksCount)
+			: TickHeader{ .TickType = mboType, .InstrumentId = instrumentId, .ExchangeTimestamp = exchangeTimestamp, .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp },
+			  BidsCount(bidsCount), AsksCount(asksCount)
+		{
+			if (!(mboType == Data::TickType::MarketByOrderSnapshot || mboType == Data::TickType::MarketByOrderUpdate || mboType == Data::TickType::MarketByOrderPartialUpdate || mboType == Data::TickType::MarketByOrderDelta))
+				throw std::invalid_argument("Invalid mboType: " + Tools::EnumName(mboType));
+		}
+
+		int32_t SizeOf() const { return SizeOf(BidsCount, AsksCount); }
+
+		int32_t SizeOfOrders() const { return (BidsCount + AsksCount) * static_cast<int32_t>(sizeof(Order)); }
+
+		static constexpr int32_t SizeOf(int32_t bidsCount, int32_t asksCount)
+		{
+			return static_cast<int32_t>(sizeof(MarketByOrder) + static_cast<size_t>(bidsCount + asksCount) * sizeof(Order));
+		}
+
+		// Span over the bid orders stored immediately after the header.
+		std::span<Order> BidsAsSpan(std::span<uint8_t> src) const
+		{
+			return std::span<Order>(reinterpret_cast<Order*>(src.data() + sizeof(MarketByOrder)), static_cast<size_t>(BidsCount));
+		}
+
+		std::span<const Order> BidsAsSpan(std::span<const uint8_t> src) const
+		{
+			return std::span<const Order>(reinterpret_cast<const Order*>(src.data() + sizeof(MarketByOrder)), static_cast<size_t>(BidsCount));
+		}
+
+		// Span over the ask orders stored after the bids block.
+		std::span<Order> AsksAsSpan(std::span<uint8_t> src) const
+		{
+			return std::span<Order>(reinterpret_cast<Order*>(src.data() + sizeof(MarketByOrder) + static_cast<size_t>(BidsCount) * sizeof(Order)), static_cast<size_t>(AsksCount));
+		}
+
+		std::span<const Order> AsksAsSpan(std::span<const uint8_t> src) const
+		{
+			return std::span<const Order>(reinterpret_cast<const Order*>(src.data() + sizeof(MarketByOrder) + static_cast<size_t>(BidsCount) * sizeof(Order)), static_cast<size_t>(AsksCount));
+		}
+
+		std::string ToString() const
+		{
+			return Tools::Json::Serialize(*this);
+		}
+
+		struct glaze
+		{
+			using T = MarketByOrder;
+			static constexpr auto value = glz::object(
+				"TickHeader", &T::TickHeader,
+				"BidsCount", &T::BidsCount,
+				"AsksCount", &T::AsksCount
+			);
+		};
+	};
+
+	static_assert(Tools::PlainOldData<MarketByOrder>);
+	static_assert(sizeof(MarketByOrder) == 40);
+	static_assert(offsetof(MarketByOrder, BidsCount) == 32 && offsetof(MarketByOrder, AsksCount) == 36);
 #pragma pack(pop)
 }
-
 //END_FILE HFT/Data/Tick.hpp

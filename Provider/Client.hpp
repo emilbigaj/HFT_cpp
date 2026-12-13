@@ -170,7 +170,7 @@ public:
         // if needed). The early-return above makes it exactly-once: rolling with a spread whose
         // leg is already traded onboards nothing twice. Header-based - the instrument may not
         // exist yet - and runs on the allocated-but-not-onboarded path too.
-        if (ClientContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentType == Data::InstrumentType::Spread)
+        if (ClientContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().Definition.InstrumentType == Data::InstrumentType::Spread)
         {
             Data::LeggedHeader leggedHeader = ClientContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsLegged();
             // Only a two-leg +1/-1 calendar is modelled (Spread builds its risk legs that way); refused here so the request never reaches the server.
@@ -197,6 +197,19 @@ public:
 
             allocateInstrument = *reinterpret_cast<const Provider::AllocateInstrument*>(rdst.data());
             instrumentId = allocateInstrument.InstrumentId;
+        }
+
+        // A position is asked for apart from its instrument (see Spec.md). Why here, for every instrument: this client trades
+        // what it reads, and without the position the server refuses its orders with PositionNotAllocated.
+        if (!ClientContext.PositionIds()[instrumentId])
+        {
+            Provider::AllocatePosition allocatePosition;
+            allocatePosition.ClientId = ClientId;
+            allocatePosition.InstrumentHeaderId = instrumentHeaderId;
+            allocatePosition.InstrumentId = instrumentId;
+
+            _socket.Write(Socket::SocketChannel::Admin, allocatePosition);
+            ReadAdmin();   // the echo: the rows are written before it is sent
         }
 
         return OnInstrumentAllocated(instrumentId);
@@ -226,14 +239,18 @@ public:
         std::string name = Socket::SocketChannel::GetInstrumentDataName(ServerName.string(), symbol);
         _instrumentData[static_cast<size_t>(instrumentId)] = std::make_unique<Socket::ReadOnlySocket>(name, Socket::SharedMemory::CreateOrOpen(name, Socket::SocketChannel::InstrumentDataChannelLength));
 
-        // Drain to protect against lapping.
+        // Drain to protect against lapping, then seed our replica with a torn-safe copy of the server's book; live ring messages
+        // apply on top. Why the loop: the server writes the ring inside the book row's lock (P54), so a message that arrived during
+        // the copy may already be in it, and a delta applied twice is not refused (TrySet drops only an older ExchangeTimestamp, not
+        // an equal one). So drain and copy again until none arrived (see Spec.md "A strategy's book starts exactly at the server's").
         Socket::ReadOnlySocket* reader = _instrumentData[static_cast<size_t>(instrumentId)].get();
         std::span<const uint8_t> bytes;
-        while (reader->TryRead(bytes) == Socket::ReadStatus::New) { }
-
-        // Seed our replica with a one-shot torn-safe read of the server's authoritative book. Live ring
-        // deltas then apply on top (the ExchangeTimestamp guard in TrySet drops anything <= the seed).
-        Data::MarketByPrice64 snapshot = _serverMarketsByPrice[instrumentId].Read();
+        Data::MarketByPrice64 snapshot;
+        do
+        {
+            while (reader->TryRead(bytes) == Socket::ReadStatus::New) { }
+            snapshot = _serverMarketsByPrice[instrumentId].Read();
+        } while (reader->TryRead(bytes) == Socket::ReadStatus::New);
         ClientContext.GetMarketByPrice64(instrumentId).Write(snapshot);
     }
 
@@ -278,19 +295,13 @@ public:
                 OnTrade(instrumentId, trade, bytes);
                 break;
             }
-            case static_cast<uint8_t>(Data::TickType::Settlement):
+            case static_cast<uint8_t>(Data::TickType::GenericTick):
             {
-                const Data::Settlement& settlement = *reinterpret_cast<const Data::Settlement*>(bytes.data());
-                ClientContext.GetInstrument(instrumentId).OnSettlement(settlement);
-                break;
-            }
-            case static_cast<uint8_t>(Data::TickType::TradingStatus):
-            {
-                const Data::TradingStatusUpdate& tradingStatusUpdate = *reinterpret_cast<const Data::TradingStatusUpdate*>(bytes.data());
-                ClientContext.GetInstrument(instrumentId).OnTradingStatusUpdate(tradingStatusUpdate);
-                // As on the server: the instrument's close starts its fills count again in this client's copy
-                if (tradingStatusUpdate.TradingStatus == Data::TradingStatus::Closed)
-                    _riskLayer.OnSessionClosed(instrumentId);
+                const Data::Tick& tick = *reinterpret_cast<const Data::Tick*>(bytes.data());
+                ClientContext.GetInstrument(instrumentId).OnGenericTick(tick);
+                // As on the server: any closed state starts the instrument's fills count again in this client's copy
+                if (tick.TickHeader.GenericTickType == Data::GenericTickType::TradingStatus)
+                    _riskLayer.OnTradingStatusUpdate(tick.As<Data::TradingStatusUpdate>());
                 break;
             }
             default:
@@ -508,7 +519,7 @@ private:
             _riskLayer.OnOrderRejected(orderRejected);
 
         // Non-discarded rejections raise the event regardless of source, so exchange/server
-        // rejections severe enough to pause the algo reach the alert layer too.
+        // rejections severe enough to stop the algo reach the alert layer too.
         if (orderRejected.IsDiscarded())
             return;
 
@@ -606,9 +617,11 @@ private:
                 OnPositionHeader(rsrc);
                 break;
             }
-            case static_cast<uint8_t>(Execution::OrderType::OrderTarget):   // a cancel the server sent (a user's pause, or this client's previous process): recorded by the audit, nothing to apply
+            case static_cast<uint8_t>(Execution::OrderType::OrderTarget):   // a cancel the server sent (a user's stop, or this client's previous process): recorded by the audit, nothing to apply
                 break;
             case static_cast<uint8_t>(Execution::OrderType::RiskLimit):     // an edit of this strategy's limit, sent so the audit keeps its file: the row itself is in shared memory
+                break;
+            case static_cast<uint8_t>(Execution::OrderType::PositionOrderTarget):   // a target for this strategy's algo, sent so the audit keeps it: the algo reads the row in shared memory
                 break;
             default:
                 throw std::runtime_error("Unknown message type: " + std::to_string(type));

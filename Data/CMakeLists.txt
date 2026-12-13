@@ -3,6 +3,12 @@ project(Data)
 add_library(DataLib STATIC 
     "Tick.hpp"
     "MarketByPrice.hpp"
+    "MarketByOrder.hpp"
+    "MarketByPriceFromOrders.hpp"
+    "Fees.hpp"
+    "Venue.hpp"
+    "GenericTick.hpp"
+    "Symbology.hpp"
     "Instrument.hpp"
     "Empty.cpp"
 )

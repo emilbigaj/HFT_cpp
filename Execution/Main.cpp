@@ -1,5 +1,7 @@
 #include "Order.hpp"
 #include <algorithm>
+#include <cmath>
+#include <new>
 #include <cstring>
 #include <iostream>
 #include <random>
@@ -34,7 +36,7 @@ int main()
     CHECK(offsetof(Execution::Fill, Price) == 40);
     CHECK(sizeof(Execution::OrderRejected) == 52);
     CHECK(sizeof(Execution::OrderTarget) == 52);
-    CHECK(sizeof(Execution::PositionHeader) == 57);
+    CHECK(sizeof(Execution::PositionHeader) == 128);
     CHECK(sizeof(Execution::RiskLimit) == 28);
     CHECK(sizeof(Execution::WorkingRisk) == 24);
     CHECK(sizeof(Execution::OrderRisk) == 64);
@@ -49,7 +51,7 @@ int main()
     CHECK(static_cast<uint8_t>(Execution::OrderTargetAction::Replace) == 1);
     CHECK(static_cast<uint8_t>(Execution::OrderTargetAction::Cancel) == 2);
     CHECK(static_cast<uint8_t>(Execution::OrderTargetAction::Reduce) == 3);
-    CHECK(Execution::OrderRejected::OrderDiscarded.Raw() == 0x0100FF0000000000ULL); // bits 40..47 and 56
+    CHECK(Execution::OrderRejected::OrderDiscarded.Raw() == 0x0101FF0000000000ULL); // bits 40..47, 48 (PositionNotReduced) and 56
 
     // ---------------------------------------------------------------------
     // OrderRisk against a reference model: an in-flight multiset capped at 29 plus the acked quantity
@@ -351,6 +353,118 @@ int main()
         Execution::PositionHeader positionHeader2 = Tools::Json::Deserialize<Execution::PositionHeader>(json);
         CHECK(positionHeader2.OrderHeader.OrderId == positionHeader.OrderHeader.OrderId);
         CHECK(positionHeader2.Quantity == 10);
+    }
+
+
+    // Fees at each fill (P60, P63): C#'s own examples, through a Future over local rows
+    {
+        struct alignas(64) Row { uint8_t Bytes[64 + 704] = {}; };   // a row header and the largest value here (MarketByPrice64)
+        auto newFuture = [](Row& headerRow, Row& bookRow, Row& rateRow, double pointValue, double usdRate, Data::Fee maker, Data::Fee taker, Data::Fee clearing)
+        {
+            Data::FutureHeader& header = *reinterpret_cast<Data::FutureHeader*>(headerRow.Bytes + 64);
+            header.InstrumentHeader = Data::InstrumentHeader{};
+            header.InstrumentHeader.Definition.InstrumentType = Data::InstrumentType::Future;
+            header.InstrumentHeader.Definition.Exchange = "XCME";
+            header.InstrumentHeader.Definition.Root = "ES";
+            header.InstrumentHeader.Definition.PointValue = pointValue;
+            header.InstrumentHeader.SetTickSize(0.25);
+            header.InstrumentHeader.ExchangeMakerFee = maker;
+            header.InstrumentHeader.ExchangeTakerFee = taker;
+            header.InstrumentHeader.ClearingFee = clearing;
+            header.Future.Contract = Data::ContractPeriod::FromString("2026-12");
+            *reinterpret_cast<double*>(rateRow.Bytes + 64) = usdRate;
+            new (bookRow.Bytes + 64) Data::MarketByPrice64();
+            return Data::Future(0, Socket::SharedArrayEntry<Data::FutureHeader>(headerRow.Bytes, Tools::Access::Write), Socket::SharedArrayEntry<Data::MarketByPrice64>(bookRow.Bytes, Tools::Access::Write), Socket::SharedArrayEntry<double>(rateRow.Bytes, Tools::Access::Write));
+        };
+        auto fill = [](double price, int32_t quantity, Execution::FillType fillType)
+        {
+            Execution::Fill result;
+            result.Price = price;
+            result.Quantity = quantity;
+            result.FillType = fillType;
+            return result;
+        };
+        auto near = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
+
+        Row headerRow, bookRow, rateRow;
+        Data::Future es = newFuture(headerRow, bookRow, rateRow, 50, 1, Data::Fee{ 0.40, Data::FeeType::PerContract }, Data::Fee{ 1.38, Data::FeeType::PerContract }, Data::Fee{ 0.25, Data::FeeType::PerContract });
+        CHECK(es.Symbol() == "Future XCME ES 2026-12");
+        Execution::PositionHeader position;
+        position.OnFill(fill(6000, 2, Execution::FillType::Maker), es);
+        CHECK(near(position.ExchangeFees, 0.80) && near(position.ClearingFees, 0.50) && near(position.RealizedProfit, -1.30));
+        position.OnFill(fill(6001, -2, Execution::FillType::Taker), es);
+        CHECK(near(position.ExchangeFees, 3.56) && near(position.ClearingFees, 1.00) && near(position.RealizedProfit, 95.44));
+        position.OnFill(fill(6001, 3, Execution::FillType::Transfer), es);
+        CHECK(near(position.ExchangeFees, 3.56) && near(position.ClearingFees, 1.00) && near(position.RealizedProfit, 95.44) && position.Quantity == 3);
+        position.OnFill(fill(6001, -3, Execution::FillType::Auction), es);
+        CHECK(near(position.ExchangeFees, 7.70) && near(position.ClearingFees, 1.75) && near(position.RealizedProfit, 90.55));
+
+        Row yenHeaderRow, yenBookRow, yenRateRow;
+        Data::Future yen = newFuture(yenHeaderRow, yenBookRow, yenRateRow, 500, 0.0064, Data::Fee{ -0.30, Data::FeeType::PerContract }, Data::Fee{ 0.95, Data::FeeType::PerContract }, Data::Fee{ 0.20, Data::FeeType::PerContract });
+        Execution::PositionHeader yenPosition;
+        yenPosition.OnFill(fill(50000, 1, Execution::FillType::Maker), yen);
+        CHECK(near(yenPosition.ExchangeFees, -0.30) && near(yenPosition.ClearingFees, 0.20) && near(yenPosition.RealizedProfit, 0.10));
+        yenPosition.OnFill(fill(50010, -1, Execution::FillType::Taker), yen);
+        CHECK(near(yenPosition.ExchangeFees, 0.65) && near(yenPosition.ClearingFees, 0.40) && near(yenPosition.RealizedProfit, 30.95));
+
+        Row eurHeaderRow, eurBookRow, eurRateRow;
+        Data::Future eur = newFuture(eurHeaderRow, eurBookRow, eurRateRow, 125000, 1, Data::Fee{ 0.2, Data::FeeType::BasisPoints }, Data::Fee{ 0, Data::FeeType::PerContract }, Data::Fee{ 0, Data::FeeType::PerContract });
+        Execution::PositionHeader eurPosition;
+        eurPosition.OnFill(fill(1.0850, 3, Execution::FillType::Maker), eur);
+        CHECK(near(eurPosition.ExchangeFees, 8.1375) && near(eurPosition.RealizedProfit, -8.1375));
+
+        // The fee totals survive a position line; a line without them reads 0
+        Execution::PositionHeader restored = Tools::Json::Deserialize<Execution::PositionHeader>(Tools::Json::SerializeToLine(position));
+        CHECK(near(restored.ExchangeFees, 7.70) && near(restored.ClearingFees, 1.75));
+        CHECK(Tools::Json::Deserialize<Execution::PositionHeader>(R"({"Quantity":1})").ExchangeFees == 0);
+    }
+
+    // ---------------------------------------------------------------------
+    // P67 reduce-only switch, P72 position orders, P75 algo behaviours (C# report 2026-10-12)
+    // ---------------------------------------------------------------------
+    {
+        // AlgoStatus: Stopped is 0 and a fresh row's; "Paused" (records before 2026-12-07) reads as Stopped
+        CHECK(static_cast<int>(Execution::AlgoStatus::Stopped) == 0 && static_cast<int>(Execution::AlgoStatus::Live) == 1 && static_cast<int>(Execution::AlgoStatus::ReduceOnly) == 2);
+        Execution::PositionHeader position;
+        CHECK(position.AlgoStatus == Execution::AlgoStatus::Stopped && Tools::Json::SerializeToLine(position).find("\"AlgoStatus\":\"Stopped\"") != std::string::npos);
+        CHECK(Tools::Json::Deserialize<Execution::PositionHeader>(R"({"AlgoStatus":"Paused"})").AlgoStatus == Execution::AlgoStatus::Stopped);
+        CHECK(Tools::Json::Deserialize<Execution::PositionHeader>(R"({"AlgoStatus":"ReduceOnly"})").AlgoStatus == Execution::AlgoStatus::ReduceOnly);
+        CHECK(static_cast<int>(Execution::OrderRejectedReason::AlgoIsStopped) == 46 && static_cast<int>(Execution::OrderRejectedReason::PositionNotReduced) == 48);
+        CHECK(Execution::OrderRejected::OrderDiscarded[static_cast<int32_t>(Execution::OrderRejectedReason::PositionNotReduced)]);
+
+        // The new rows' types and sizes
+        CHECK(static_cast<int>(Execution::OrderType::PositionOrderTarget) == 19 && static_cast<int>(Execution::OrderType::PositionOrderState) == 20 && static_cast<int>(Execution::OrderType::AlgoState) == 21);
+        CHECK(sizeof(Execution::PositionOrderTarget) == 64 && sizeof(Execution::PositionOrderState) == 64 && sizeof(Execution::AlgoState) == 192);
+
+        // A position order target: a cancel is always valid, a working one needs lots, an interval and a distance of 0 or more
+        Execution::PositionOrderTarget positionOrderTarget;
+        CHECK(positionOrderTarget.Header.Type == Execution::OrderType::PositionOrderTarget && positionOrderTarget.IsValid());
+        positionOrderTarget.PositionOrderTargetStatus = Execution::OrderStateStatus::Active;
+        CHECK(!positionOrderTarget.IsValid());
+        positionOrderTarget.QuantityPerLevel = 2;
+        positionOrderTarget.CreepInterval = Tools::Duration::FromSeconds(int64_t{1});
+        CHECK(positionOrderTarget.IsValid());
+        positionOrderTarget.TicksFrom = -1;
+        CHECK(!positionOrderTarget.IsValid());
+        positionOrderTarget.TicksFrom = 0;
+        positionOrderTarget.TargetPositionQuantity = -3;
+        positionOrderTarget.OrderHeader.Seq = 5;
+        Execution::PositionOrderState positionOrderState;
+        positionOrderState.OrderHeader.Seq = 4;
+        CHECK(!positionOrderTarget.IsConfirmedBy(positionOrderState) && positionOrderTarget.IsReached(-3) && !positionOrderTarget.IsReached(3));
+        positionOrderState.OrderHeader.Seq = 5;
+        CHECK(positionOrderTarget.IsConfirmedBy(positionOrderState));
+        Execution::PositionOrderTarget readBack = Tools::Json::Deserialize<Execution::PositionOrderTarget>(Tools::Json::SerializeToLine(positionOrderTarget));
+        CHECK(std::memcmp(&readBack, &positionOrderTarget, sizeof(readBack)) == 0);
+
+        // An algo's behaviours: each that is on with its reasons, in the JSON ahead of the row
+        Execution::AlgoState algoState;
+        CHECK(algoState.BehavioursString().empty());
+        algoState.ReasonsByBehaviour[static_cast<size_t>(Execution::AlgoBehaviour::Pull)].Set(static_cast<int32_t>(Execution::AlgoBehaviourReason::InvalidQuote));
+        algoState.ReasonsByBehaviour[static_cast<size_t>(Execution::AlgoBehaviour::WidenExits)].Set(static_cast<int32_t>(Execution::AlgoBehaviourReason::VolatilitySpike));
+        algoState.ReasonsByBehaviour[static_cast<size_t>(Execution::AlgoBehaviour::WidenExits)].Set(static_cast<int32_t>(Execution::AlgoBehaviourReason::EconomicEvent));
+        CHECK(algoState.BehavioursString() == "Pull(InvalidQuote) | WidenExits(VolatilitySpike, EconomicEvent)");
+        CHECK(Tools::Json::SerializeToLine(algoState).rfind("{\"BehavioursString\":\"Pull(InvalidQuote) | WidenExits(VolatilitySpike, EconomicEvent)\"", 0) == 0);
     }
 
     if (s_failures == 0)

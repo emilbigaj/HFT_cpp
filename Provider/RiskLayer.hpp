@@ -14,6 +14,14 @@
 
 namespace Provider
 {
+// Which room RiskLayer::GetAbsAllowedOrderQuantity measures on each leg.
+enum class RiskRoom : uint8_t
+{
+    Position,   // up to the risk limit's MaxPositionQuantity
+    Fills,      // up to the risk limit's MaxFillsPerSession, both sides; algo orders only
+    Reduce,     // toward flat and no further: a reduce-only switch's
+};
+
 
 // This class is not thread safe. Only one thread should ever use it.
 class RiskLayer
@@ -29,7 +37,7 @@ private:
     // server must NOT run this check: ids come from one per-client counter but travel on per-core-
     // group rings read by different threads, so two same-instant creates on different instruments
     // can legitimately arrive out of allocation order — the old per-client vector rejected the
-    // slower one (ClientOrderIdOutOfOrder) and paused the algo, nondeterministically.
+    // slower one (ClientOrderIdOutOfOrder) and stopped the algo, nondeterministically.
     Execution::OrderId _maxClientOrderId;
     Execution::OrderRejectedSource _orderRejectedSource;
 
@@ -76,7 +84,7 @@ public:
         return orderRejectedReasons;
     }
 
-    ALWAYS_INLINE Tools::Bitset64 ValidateInstrument(int32_t strategyId, int32_t instrumentId)
+    ALWAYS_INLINE Tools::Bitset64 ValidateInstrument(int32_t strategyId, int32_t instrumentId, Data::Venue venue)
     {
         Tools::Bitset64 orderRejectedReasons;
         const ServerHeader& serverHeader = _context.ServerHeader().GetReadonlyRef();
@@ -88,16 +96,17 @@ public:
             return orderRejectedReasons;
         }
 
-        if (!_context.GetInstrumentIdsByClientId(strategyId).GetReadonlyRef()[instrumentId])
+        // Why the position alone: a position is never allocated before its instrument, so this is the stronger check (see Spec.md)
+        if (!_context.GetPositionIdsByClientId(strategyId).GetReadonlyRef()[instrumentId])
         {
-            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::InstrumentNotAllocated));
+            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::PositionNotAllocated));
         }
 
         Data::Instrument& instrument = _context.GetInstrument(instrumentId);
 
         // Session state IS the exchange's TradingStatus; Unknown counts as closed. The server must
         // publish each instrument's status at startup or nothing trades (see Spec.md).
-        if (!MaySend(instrument.Header().TradingStatus, Execution::OrderTargetAction::Create))
+        if (!MaySend(instrument.Header().TradingStatus, venue, Execution::OrderTargetAction::Create))
         {
             orderRejectedReasons.Set(static_cast<int32_t>(GetNotInSessionReason(instrument.Header())));
         }
@@ -105,18 +114,18 @@ public:
         return orderRejectedReasons;
     }
 
-    // Whether an exchange in this status takes this action: Open and Auction anything, Halted a cancel only, Closed and Unknown nothing (see Spec.md).
-    ALWAYS_INLINE static bool MaySend(Data::TradingStatus tradingStatus, Execution::OrderTargetAction orderTargetAction)
+    // Whether this venue in this status takes this action: its row of TradingRules (see Spec.md "Trading status").
+    ALWAYS_INLINE static bool MaySend(Data::TradingStatus tradingStatus, Data::Venue venue, Execution::OrderTargetAction orderTargetAction)
     {
-        switch (tradingStatus)
+        const Data::TradingRules& tradingRules = Data::s_tradingRulesByVenue[static_cast<uint8_t>(venue)];
+        switch (orderTargetAction)
         {
-            case Data::TradingStatus::Open:
-            case Data::TradingStatus::Auction:
-                return true;
-            case Data::TradingStatus::Halted:
-                return orderTargetAction == Execution::OrderTargetAction::Cancel;
+            case Execution::OrderTargetAction::Create:
+                return tradingRules.CanSendOrder(tradingStatus);
+            case Execution::OrderTargetAction::Cancel:
+                return tradingRules.CanCancelOrder(tradingStatus);
             default:
-                return false;
+                return tradingRules.CanModifyOrder(tradingStatus);   // Replace and Reduce
         }
     }
 
@@ -283,10 +292,10 @@ public:
     }
 
     // The largest |order quantity| (filled included) this order may carry and still pass one limit: its current worst plus the
-    // room left on every leg, the position's or (isFillsRoom, algo orders only) the session's fills', where every working algo lot
-    // on both sides may fill. Past the limit ValidateOrder lets it keep its worst (a cut always passes); isWithinLimit cuts it back to what fits
-    // the limit instead, which the server always accepts (see Spec.md).
-    ALWAYS_INLINE int32_t GetAbsAllowedOrderQuantity(const Execution::OrderTarget& orderTarget, bool isFillsRoom, bool isWithinLimit = false)
+    // room left on every leg, the position's, (algo orders only) the session's fills', where every working algo lot on both sides
+    // may fill, or a reduce-only switch's, toward a flat position. Past the limit ValidateOrder lets it keep its worst (a cut always
+    // passes); isWithinLimit cuts it back to what fits the limit instead, which the server always accepts (see Spec.md).
+    ALWAYS_INLINE int32_t GetAbsAllowedOrderQuantity(const Execution::OrderTarget& orderTarget, RiskRoom riskRoom, bool isWithinLimit = false)
     {
         // A Create's row still holds the previous order's values until ValidateOrder resets it.
         int32_t worstOrderQuantity = orderTarget.OrderTargetAction == Execution::OrderTargetAction::Create ? 0
@@ -300,9 +309,11 @@ public:
             int32_t legSide = sign * ((leg.Weight > 0) - (leg.Weight < 0));
             const Execution::RiskLimit& riskLimit = _context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef();
             const Execution::WorkingRisk& workingRisk = _context.GetWorkingRisk(leg.InstrumentId).GetReadonlyRef();
-            int64_t room = isFillsRoom ? static_cast<int64_t>(riskLimit.MaxFillsPerSession) - workingRisk.FillsThisSession - workingRisk.WorstWorkingFills
-                : legSide > 0 ? static_cast<int64_t>(riskLimit.MaxPositionQuantity) - workingRisk.Position - workingRisk.WorstWorkingLongQuantity
-                : static_cast<int64_t>(riskLimit.MaxPositionQuantity) + workingRisk.Position + workingRisk.WorstWorkingShortQuantity;
+            int64_t room = riskRoom == RiskRoom::Fills ? static_cast<int64_t>(riskLimit.MaxFillsPerSession) - workingRisk.FillsThisSession - workingRisk.WorstWorkingFills
+                : riskRoom == RiskRoom::Position ? (legSide > 0 ? static_cast<int64_t>(riskLimit.MaxPositionQuantity) - workingRisk.Position - workingRisk.WorstWorkingLongQuantity
+                    : static_cast<int64_t>(riskLimit.MaxPositionQuantity) + workingRisk.Position + workingRisk.WorstWorkingShortQuantity)
+                : legSide > 0 ? static_cast<int64_t>(std::max(-workingRisk.Position, 0)) - workingRisk.WorstWorkingLongQuantity
+                : static_cast<int64_t>(std::max(workingRisk.Position, 0)) + workingRisk.WorstWorkingShortQuantity;
             // Past the limit nothing may grow: keep the worst, or within the limit cut by the overshoot rounded up to whole orders.
             int64_t absWeight = std::abs(leg.Weight);
             int64_t roomOrderQuantity = room >= 0 ? room / absWeight : isWithinLimit ? -((absWeight - 1 - room) / absWeight) : 0;
@@ -311,10 +322,27 @@ public:
         return static_cast<int32_t>(absAllowedOrderQuantity);
     }
 
-    // ValidateOrder's position and fills checks: what TryAdd would add must fit that room on every leg.
-    ALWAYS_INLINE bool IsWithinRiskLimit(const Execution::OrderTarget& orderTarget, bool isFillsRoom)
+    // ValidateOrder's position, fills and reduce-only checks: what TryAdd would add must fit that room on every leg.
+    ALWAYS_INLINE bool IsWithinRiskLimit(const Execution::OrderTarget& orderTarget, RiskRoom riskRoom)
     {
-        return std::abs(orderTarget.OrderProfile.Quantity) <= GetAbsAllowedOrderQuantity(orderTarget, isFillsRoom);
+        return std::abs(orderTarget.OrderProfile.Quantity) <= GetAbsAllowedOrderQuantity(orderTarget, riskRoom);
+    }
+
+    // An algo order that may only take its position toward flat. Why the copies differ: a client's room is its strategy's own position,
+    // which either switch reduces; the server's is the firm's, which only the master governs (see Spec.md "Algo stop"). Hot path: byte reads.
+    ALWAYS_INLINE bool IsReduceOnly(const Execution::OrderTarget& orderTarget)
+    {
+        Execution::OrderId orderId = orderTarget.OrderHeader.OrderId;
+        return orderId.IsAlgoOrder() && (_orderRejectedSource == Execution::OrderRejectedSource::Server
+            ? _context.GetPositionHeader(orderId.InstrumentId()).GetReadonlyRef().AlgoStatus == Execution::AlgoStatus::ReduceOnly
+            : _context.IsAlgoReduceOnly(orderId.StrategyId(), orderId.InstrumentId()));
+    }
+
+    // An algo client's subscription to each of its instruments' status: as on the server, any closed state starts its fills count again.
+    void OnTradingStatusUpdate(const Data::TradingStatusUpdate& tradingStatusUpdate)
+    {
+        if (Data::TradingStatuses::IsClosed(tradingStatusUpdate.TradingStatus))
+            OnSessionClosed(tradingStatusUpdate.TickHeader.InstrumentId);
     }
 
     // The instrument's session closed: its fills count starts again, as message efficiency's day does. The WorkingRisk row's writer only.
@@ -338,7 +366,9 @@ public:
         int32_t absQuantityFilled = orderTarget.OrderTargetAction != Execution::OrderTargetAction::Create && orderState.OrderHeader.OrderId == orderId ? std::abs(orderState.QuantityFilled) : 0;
 
         // Position room, TryAdd's cap, and the per-order limit ValidateOrder applies to the working quantity on each leg.
-        int64_t absAllowedOrderQuantity = std::min<int64_t>(std::min(GetAbsAllowedOrderQuantity(orderTarget, false, true), GetAbsAllowedOrderQuantity(orderTarget, true, true)), Execution::OrderRisk::MaxOrderQuantity);
+        int64_t absAllowedOrderQuantity = std::min<int64_t>(std::min(GetAbsAllowedOrderQuantity(orderTarget, RiskRoom::Position, true), GetAbsAllowedOrderQuantity(orderTarget, RiskRoom::Fills, true)), Execution::OrderRisk::MaxOrderQuantity);
+        if (IsReduceOnly(orderTarget))
+            absAllowedOrderQuantity = std::min<int64_t>(absAllowedOrderQuantity, GetAbsAllowedOrderQuantity(orderTarget, RiskRoom::Reduce, true));
         for (const Data::InstrumentLeg& leg : _context.GetInstrument(orderId.InstrumentId()).Legs())
             absAllowedOrderQuantity = std::min<int64_t>(absAllowedOrderQuantity, absQuantityFilled + static_cast<int64_t>(_context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef().MaxOrderQuantity) / std::abs(leg.Weight));
 
@@ -367,7 +397,7 @@ public:
             // 3. Validate Creation Logic
             if (orderTarget.OrderTargetAction == Execution::OrderTargetAction::Create) // check slot is vacant
             {
-                orderRejectedReasons = ValidateInstrument(strategyId, instrumentId);
+                orderRejectedReasons = ValidateInstrument(strategyId, instrumentId, orderTarget.Venue);
                 if (!orderRejectedReasons.IsEmpty())
                 {
                     return false;
@@ -451,11 +481,11 @@ public:
                 }
             }
 
-            // Why both switches: the strategy's own, and the server's master for the instrument (see Spec.md "Algo pause")
+            // Why both switches: the strategy's own, and the server's master for the instrument (see Spec.md "Algo stop")
             bool isCancel = orderTarget.OrderTargetAction == Execution::OrderTargetAction::Cancel;
-            if (!isCancel && orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !_context.IsAlgoLive(orderTarget.OrderHeader.OrderId.StrategyId(), orderTarget.OrderHeader.OrderId.InstrumentId()))
+            if (!isCancel && orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !_context.CanAlgoTrade(orderTarget.OrderHeader.OrderId.StrategyId(), orderTarget.OrderHeader.OrderId.InstrumentId()))
             {
-                orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::AlgoIsPaused));
+                orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::AlgoIsStopped));
                 return false;
             }
 
@@ -497,6 +527,13 @@ public:
                 int32_t quantityFilled = orderState.OrderHeader.OrderId == orderTarget.OrderHeader.OrderId ? orderState.QuantityFilled : 0;
                 int32_t workingQuantity = orderTarget.OrderProfile.Quantity - quantityFilled;
 
+                // Why first: a reduce-only refusal is discarded, so an order the switch stops never stops its algo for another reason
+                if (IsReduceOnly(orderTarget) && !IsWithinRiskLimit(orderTarget, RiskRoom::Reduce))
+                {
+                    orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::PositionNotReduced));
+                    return false;
+                }
+
                 // Max order quantity per leg, in LEG units - before TryAdd, so rejects need no back-out.
                 for (const Data::InstrumentLeg& leg : instrument.Legs())
                 {
@@ -508,13 +545,13 @@ public:
                 }
 
                 // Phase 1 - pure: check every leg, write nothing.
-                if (!IsWithinRiskLimit(orderTarget, false))
+                if (!IsWithinRiskLimit(orderTarget, RiskRoom::Position))
                 {
                     orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::PositionExceedsRiskLimit));
                     return false;
                 }
                 // Why algo only: a manual order is how an operator exits an algo that used up the fills, so it must never be refused for them
-                if (orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !IsWithinRiskLimit(orderTarget, true))
+                if (orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !IsWithinRiskLimit(orderTarget, RiskRoom::Fills))
                 {
                     orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::TooManyFillsPerSession));
                     return false;

@@ -1,8 +1,18 @@
+#include "MarketByOrder.hpp"
+#include "MarketByPriceFromOrders.hpp"
+#include "Instrument.hpp"
+#include <climits>
+#include <cmath>
+#include <tuple>
 #include "MarketByPrice.hpp"
 #include "Tick.hpp"
+#include <algorithm>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <random>
+#include <unordered_map>
+#include <vector>
 
 // Minimal check harness: prints each failure, returns non-zero if any check failed.
 static int32_t s_failures = 0;
@@ -56,6 +66,800 @@ static void CheckQuantityInvariant(Data::Side sideValue, uint32_t seed)
     CHECK(mismatches == 0);
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MarketByOrder: a port of C#'s MarketByOrderBookTest (fuzz against a naive reference model, then a snapshot round trip),
+// plus every refusal and hook checked on its own.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// The message text of what f throws, or "" when it does not throw.
+template <typename F>
+static std::string ThrownMessage(F&& f)
+{
+    try { f(); }
+    catch (const std::exception& e) { return e.what(); }
+    return "";
+}
+
+static std::vector<uint8_t> Snapshot(const Data::MarketByOrderBook& book)
+{
+    std::vector<uint8_t> bytes(static_cast<size_t>(book.SnapshotSizeOf()));
+    book.CopyToSnapshot(7, bytes);
+    return bytes;
+}
+
+static std::vector<uint8_t> PriceSnapshot(const Data::MarketByOrderBook& book, int32_t maxLevels = INT32_MAX)
+{
+    std::vector<uint8_t> bytes(static_cast<size_t>(book.MarketByPriceSizeOf(maxLevels)));
+    book.CopyToMarketByPriceSnapshot(7, bytes, maxLevels);
+    return bytes;
+}
+
+// A side's levels, best first, within 64 ticks of its best (C#'s MarketByOrderBookTest.Window)
+static std::vector<Data::Level> Window(std::span<const Data::Level> levelsBestFirst)
+{
+    std::vector<Data::Level> window;
+    for (const Data::Level& level : levelsBestFirst)
+        if (std::abs(level.Ticks - levelsBestFirst[0].Ticks) < Data::SideByPrice64::Capacity)
+            window.push_back(level);
+    return window;
+}
+
+static std::vector<Data::Level> Levels(Data::SideByPrice64::Enumerator enumerator)
+{
+    std::vector<Data::Level> levels;
+    while (enumerator.MoveNext())
+        levels.push_back(enumerator.Current());
+    return levels;
+}
+
+static bool LevelsEqual(const std::vector<Data::Level>& left, const std::vector<Data::Level>& right)
+{
+    return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(), [](const Data::Level& a, const Data::Level& b) { return a.Ticks == b.Ticks && a.Quantity == b.Quantity; });
+}
+
+// The book's levels within 64 ticks of each side's best must be exactly the 64-tick book's, best first
+static bool WindowMatches(const Data::MarketByOrderBook& book, const Data::MarketByPrice64& marketByPrice64)
+{
+    std::vector<uint8_t> fullDepthBytes = PriceSnapshot(book);
+    const Data::MarketByPrice& fullDepth = *reinterpret_cast<const Data::MarketByPrice*>(fullDepthBytes.data());
+    std::vector<Data::Level> expectedBids = Window(fullDepth.BidsAsSpan(std::span<const uint8_t>(fullDepthBytes)));
+    std::vector<Data::Level> expectedAsks = Window(fullDepth.AsksAsSpan(std::span<const uint8_t>(fullDepthBytes)));
+    return LevelsEqual(expectedBids, Levels(marketByPrice64.EnumerateBids())) && LevelsEqual(expectedAsks, Levels(marketByPrice64.EnumerateAsks()));
+}
+
+static std::vector<uint8_t> Message(Data::TickType tickType, const std::vector<Data::Order>& bids, const std::vector<Data::Order>& asks, int64_t exchangeNanos = 1000)
+{
+    std::vector<uint8_t> bytes(static_cast<size_t>(Data::MarketByOrder::SizeOf(static_cast<int32_t>(bids.size()), static_cast<int32_t>(asks.size()))));
+    Data::MarketByOrder& mbo = *reinterpret_cast<Data::MarketByOrder*>(bytes.data());
+    mbo = Data::MarketByOrder(tickType, 3, Tools::Timestamp(exchangeNanos), Tools::Timestamp(exchangeNanos + 1), Tools::Timestamp(exchangeNanos + 2), static_cast<int32_t>(bids.size()), static_cast<int32_t>(asks.size()));
+    std::copy(bids.begin(), bids.end(), mbo.BidsAsSpan(std::span<uint8_t>(bytes)).begin());
+    std::copy(asks.begin(), asks.end(), mbo.AsksAsSpan(std::span<uint8_t>(bytes)).begin());
+    return bytes;
+}
+
+class MarketByOrderFuzz
+{
+    struct RefOrder { uint64_t Id; Data::Side Side; int32_t Ticks; int32_t Quantity; int64_t Seq; };
+
+    std::mt19937_64 _random{ 1 };
+    std::unordered_map<uint64_t, RefOrder> _reference;
+    std::vector<uint64_t> _liveIds;
+    std::unordered_map<uint64_t, size_t> _liveIndex;
+    uint64_t _nextId = 1;
+    int64_t _seq = 0;
+
+    double NextDouble() { return std::uniform_real_distribution<double>(0.0, 1.0)(_random); }
+    int32_t Next(int32_t lo, int32_t hiExclusive) { return std::uniform_int_distribution<int32_t>(lo, hiExclusive - 1)(_random); }
+    uint64_t PickLiveId() { return _liveIds[static_cast<size_t>(Next(0, static_cast<int32_t>(_liveIds.size())))]; }
+
+    void RemoveLiveId(uint64_t id)
+    {
+        size_t index = _liveIndex[id];
+        uint64_t last = _liveIds.back();
+        _liveIds[index] = last;
+        _liveIndex[last] = index;
+        _liveIds.pop_back();
+        _liveIndex.erase(id);
+    }
+
+    Data::MarketByPrice64 _marketByPrice64;   // the converter's book
+
+    // every event goes to the book and to the converter in lockstep
+    void Apply(Data::MarketByOrderBook& book, Data::MarketByPriceFromOrders& byOrder, Data::Side side, const Data::Order& order)
+    {
+        book.Apply(side, order);
+        Data::NoPriceLevelChanged noPriceLevelChanged;
+        byOrder.ApplyOrders(side, std::span<const Data::Order>(&order, 1), _marketByPrice64, noPriceLevelChanged);
+    }
+
+    void Step(Data::MarketByOrderBook& book, Data::MarketByPriceFromOrders& byOrder)
+    {
+        double roll = NextDouble();
+        if (_liveIds.size() < 50 || roll < 0.45)
+        {
+            uint64_t id = _nextId++;
+            Data::Side side = NextDouble() < 0.5 ? Data::Side::Buy : Data::Side::Sell;
+            int32_t ticks = Next(1000, 1101);
+            int32_t quantity = Next(1, 1000);
+            Apply(book, byOrder, side, Data::Order(id, Data::MarketByOrderAction::Add, side, ticks, quantity));
+            _reference[id] = RefOrder{ id, side, ticks, quantity, ++_seq };
+            _liveIndex[id] = _liveIds.size();
+            _liveIds.push_back(id);
+        }
+        else if (roll < 0.70)
+        {
+            RefOrder& reference = _reference[PickLiveId()];
+            double kind = NextDouble();
+            if (kind < 0.5 && reference.Quantity > 1)
+            {
+                int32_t quantityReduced = Next(1, reference.Quantity);
+                Apply(book, byOrder, reference.Side, Data::Order(reference.Id, Data::MarketByOrderAction::Reduce, reference.Side, reference.Ticks, quantityReduced));
+                reference.Quantity -= quantityReduced;
+            }
+            else
+            {
+                int32_t newTicks = kind < 0.75 ? reference.Ticks : Next(1000, 1101);
+                int32_t newQuantity = kind < 0.75 ? reference.Quantity + Next(1, 500) : reference.Quantity;
+                Apply(book, byOrder, reference.Side, Data::Order(reference.Id, Data::MarketByOrderAction::Cancel, reference.Side, reference.Ticks, reference.Quantity));
+                Apply(book, byOrder, reference.Side, Data::Order(reference.Id, Data::MarketByOrderAction::Add, reference.Side, newTicks, newQuantity));
+                reference.Ticks = newTicks;
+                reference.Quantity = newQuantity;
+                reference.Seq = ++_seq;
+            }
+        }
+        else if (roll < 0.90)
+        {
+            RefOrder reference = _reference[PickLiveId()];
+            Apply(book, byOrder, reference.Side, Data::Order(reference.Id, Data::MarketByOrderAction::Cancel, reference.Side, reference.Ticks, reference.Quantity));
+            RemoveLiveId(reference.Id);
+            _reference.erase(reference.Id);
+        }
+        else
+        {
+            // a print: informational, must not mutate; a junk id on purpose
+            Data::Side side = NextDouble() < 0.5 ? Data::Side::Buy : Data::Side::Sell;
+            Apply(book, byOrder, side, Data::Order(_random() & 0xFFFFFFFFFFFFull, Data::MarketByOrderAction::Trade, side, Next(1000, 1101), Next(1, 100)));
+        }
+    }
+
+    bool VerifySide(std::span<const Data::Order> actual, Data::Side side)
+    {
+        std::vector<RefOrder> expected;
+        for (const auto& [id, reference] : _reference)
+            if (reference.Side == side)
+                expected.push_back(reference);
+        std::sort(expected.begin(), expected.end(), [side](const RefOrder& a, const RefOrder& b)
+        {
+            int32_t ka = side == Data::Side::Buy ? -a.Ticks : a.Ticks, kb = side == Data::Side::Buy ? -b.Ticks : b.Ticks;
+            return ka != kb ? ka < kb : a.Seq < b.Seq;
+        });
+        if (actual.size() != expected.size())
+            return false;
+        for (size_t i = 0; i < expected.size(); i++)
+        {
+            const Data::Order& order = actual[i];
+            if (order.PriorityId() != expected[i].Id || order.Level.Ticks != expected[i].Ticks || order.Level.Quantity != expected[i].Quantity
+                || order.OrderAction() != Data::MarketByOrderAction::Add || order.Side() != side)
+                return false;
+        }
+        return true;
+    }
+
+public:
+    int32_t Failures = 0;
+
+    void Verify(const Data::MarketByOrderBook& book, const Data::MarketByPriceFromOrders& byOrder)
+    {
+        std::vector<uint8_t> bytes = Snapshot(book);
+        const Data::MarketByOrder& snapshot = *reinterpret_cast<const Data::MarketByOrder*>(bytes.data());
+        if (!VerifySide(snapshot.BidsAsSpan(std::span<const uint8_t>(bytes)), Data::Side::Buy) || !VerifySide(snapshot.AsksAsSpan(std::span<const uint8_t>(bytes)), Data::Side::Sell))
+            Failures++;
+        // the converter's 64-tick book must hold exactly the book's levels within 64 ticks of each side's best
+        if (!byOrder.IsValid() || !WindowMatches(book, _marketByPrice64))
+            Failures++;
+    }
+
+    void Run(int32_t iterations, int32_t verifyEvery)
+    {
+        Data::MarketByOrderBook book(16, 4);   // tiny: forces pool and map growth
+        Data::MarketByPriceFromOrders byOrder(64, 256);   // tiny: forces the far-price list
+        for (int32_t i = 0; i < iterations; i++)
+        {
+            Step(book, byOrder);
+            if (i % verifyEvery == 0)
+                Verify(book, byOrder);
+        }
+        Verify(book, byOrder);
+
+        // Snapshot -> Apply -> Snapshot is byte-identical; the snapshot also rebuilds the converter's book to the same window
+        std::vector<uint8_t> bytes = Snapshot(book);
+        Data::MarketByOrderBook copy;
+        copy.Apply(bytes);
+        if (Snapshot(copy) != bytes)
+            Failures++;
+        Data::MarketByPriceFromOrders copyByOrder;
+        Data::MarketByPrice64 copyMarketByPrice64;
+        copyByOrder.Apply(bytes, copyMarketByPrice64);
+        if (!WindowMatches(book, copyMarketByPrice64))
+            Failures++;
+        std::cout << "MarketByOrder fuzz: " << iterations << " ops, final " << book.ToString() << std::endl;
+    }
+};
+
+static void MarketByOrderTests()
+{
+    using Data::MarketByOrderAction;
+    using Data::Order;
+    using Data::Side;
+
+    // Wire layout and packing, as C#'s
+    CHECK(sizeof(Order) == 16 && sizeof(Data::MarketByOrder) == 40);
+    {
+        Order order(0x123456789ABCull, MarketByOrderAction::Cancel, Side::Sell, 1005, 7);
+        uint64_t packed;
+        std::memcpy(&packed, &order, 8);
+        CHECK(packed == ((0x123456789ABCull << 16) | (2ull << 8) | 0xFFull));
+        CHECK(order.PriorityId() == 0x123456789ABCull && order.OrderAction() == MarketByOrderAction::Cancel && order.Side() == Side::Sell);
+        CHECK(Order(1ull << 50, MarketByOrderAction::Add, Side::Buy, 1, 1).PriorityId() == 0);   // the id is 48 bits
+        CHECK(Order(9, MarketByOrderAction::OwnMakerTrade, Side::Buy, 1, 1).OwnFillQuantity() == 9 && Order(9, MarketByOrderAction::Trade, Side::Buy, 1, 1).OwnFillQuantity() == 0);
+        CHECK(Order(9, MarketByOrderAction::Trade, Side::Buy, 4, 5).NewOwnTakerTrade().OrderAction() == MarketByOrderAction::OwnTakerTrade);
+        CHECK(Order(9, MarketByOrderAction::Trade, Side::Sell, 4, 5).NewOwnMakerTrade(3).OwnFillQuantity() == 3);
+        CHECK(Order(1, MarketByOrderAction::Trade, Side::Buy, 1, 1).IsPrint() && !Order(1, MarketByOrderAction::Reduce, Side::Buy, 1, 1).IsPrint());
+        CHECK(ThrownMessage([] { Data::MarketByOrder(Data::TickType::MarketByOrder, 0, Tools::Timestamp(0), Tools::Timestamp(0), Tools::Timestamp(0), 0, 0); }) == "Invalid mboType: MarketByOrder");
+    }
+
+    // Queue order: Add appends at the tail; a Reduce keeps position; an increase (Cancel + Add) goes to the back
+    {
+        Data::MarketByOrderBook book;
+        book.Apply(Side::Buy, Order(1, MarketByOrderAction::Add, Side::Buy, 100, 5));
+        book.Apply(Side::Buy, Order(2, MarketByOrderAction::Add, Side::Buy, 100, 6));
+        book.Apply(Side::Buy, Order(3, MarketByOrderAction::Add, Side::Flat, 101, 1));   // Flat is accepted
+        book.Apply(Side::Buy, Order(1, MarketByOrderAction::Reduce, Side::Buy, 100, 2));
+        std::vector<uint8_t> bytes = Snapshot(book);
+        const Data::MarketByOrder& mbo = *reinterpret_cast<const Data::MarketByOrder*>(bytes.data());
+        std::span<const Order> bids = mbo.BidsAsSpan(std::span<const uint8_t>(bytes));
+        CHECK(bids.size() == 3 && bids[0].PriorityId() == 3 && bids[1].PriorityId() == 1 && bids[1].Level.Quantity == 3 && bids[2].PriorityId() == 2);
+        book.Apply(Side::Buy, Order(1, MarketByOrderAction::Cancel, Side::Buy, 0, 0));   // Ticks 0: any price
+        book.Apply(Side::Buy, Order(1, MarketByOrderAction::Add, Side::Buy, 100, 9));
+        bytes = Snapshot(book);
+        bids = reinterpret_cast<const Data::MarketByOrder*>(bytes.data())->BidsAsSpan(std::span<const uint8_t>(bytes));
+        CHECK(bids[1].PriorityId() == 2 && bids[2].PriorityId() == 1);
+        CHECK(book.BidsCount() == 3 && book.BidLevelsCount() == 2 && book.AsksCount() == 0);
+        std::vector<uint8_t> top = PriceSnapshot(book, 1);
+        const Data::MarketByPrice& mbp = *reinterpret_cast<const Data::MarketByPrice*>(top.data());
+        CHECK(mbp.BidsCount == 1 && mbp.BidsAsSpan(std::span<const uint8_t>(top))[0].Ticks == 101 && mbp.TickHeader.TickType == Data::TickType::MarketByPriceSnapshot);
+        CHECK(book.ToString() == "MarketByOrderBook Bids: 3 orders / 2 levels, Asks: 0 orders / 0 levels");
+    }
+
+    // PriceLevelChanged reports the level total after each change, 0 when it goes
+    {
+        Data::MarketByOrderBook book;
+        std::vector<std::tuple<Side, int32_t, int64_t>> seen;
+        book.PriceLevelChanged = [&seen](Side side, int32_t ticks, int64_t total) { seen.emplace_back(side, ticks, total); };
+        book.Apply(Side::Sell, Order(1, MarketByOrderAction::Add, Side::Sell, 200, 4));
+        book.Apply(Side::Sell, Order(2, MarketByOrderAction::Add, Side::Sell, 200, 3));
+        book.Apply(Side::Sell, Order(1, MarketByOrderAction::Reduce, Side::Sell, 200, 1));
+        book.Apply(Side::Sell, Order(1, MarketByOrderAction::Cancel, Side::Sell, 200, 3));
+        book.Apply(Side::Sell, Order(2, MarketByOrderAction::Cancel, Side::Sell, 200, 3));
+        book.Apply(Side::Sell, Order(5, MarketByOrderAction::Trade, Side::Sell, 200, 3));   // a print: no change, no call
+        CHECK(seen.size() == 5);
+        CHECK(seen[0] == std::make_tuple(Side::Sell, 200, int64_t(4)) && seen[1] == std::make_tuple(Side::Sell, 200, int64_t(7)) && seen[2] == std::make_tuple(Side::Sell, 200, int64_t(6))
+            && seen[3] == std::make_tuple(Side::Sell, 200, int64_t(3)) && seen[4] == std::make_tuple(Side::Sell, 200, int64_t(0)));
+        CHECK(book.AskLevelsCount() == 0 && book.AsksCount() == 0);
+    }
+
+    // Every refusal, with C#'s text
+    {
+        Data::MarketByOrderBook book;
+        book.Apply(Side::Buy, Order(1, MarketByOrderAction::Add, Side::Buy, 100, 5));
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(2, MarketByOrderAction::Add, Side::Buy, 100, 0)); }) == "MarketByOrderBook.Add non-positive quantity 0, PriorityId 2");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(1, MarketByOrderAction::Add, Side::Buy, 100, 1)); }) == "MarketByOrderBook.Add duplicate PriorityId 1");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(9, MarketByOrderAction::Reduce, Side::Buy, 100, 1)); }) == "MarketByOrderBook.Reduce unknown PriorityId 9");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(1, MarketByOrderAction::Reduce, Side::Buy, 100, 0)); }) == "MarketByOrderBook.Reduce non-positive quantity 0, PriorityId 1");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(1, MarketByOrderAction::Reduce, Side::Buy, 101, 1)); }) == "MarketByOrderBook.Reduce price change must arrive as Cancel + Add: booked 100, event 101, PriorityId 1");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(1, MarketByOrderAction::Reduce, Side::Buy, 100, 5)); }) == "MarketByOrderBook.Reduce must leave quantity resting: booked 5, reduced by 5, PriorityId 1");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(9, MarketByOrderAction::Cancel, Side::Buy, 100, 1)); }) == "MarketByOrderBook.Cancel unknown PriorityId 9");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Sell, Order(1, MarketByOrderAction::Add, Side::Buy, 100, 1)); }) == "MarketByOrderBook.Apply side mismatch: packed Buy, applied as Sell, PriorityId 1");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(1, static_cast<MarketByOrderAction>(7), Side::Buy, 100, 1)); }) == "MarketByOrderBook.Apply unknown action 7");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Flat, Order(3, MarketByOrderAction::Add, Side::Flat, 100, 1)); }) == "MarketByOrderBook invalid side Flat");
+        CHECK(book.BidsCount() == 1 && Snapshot(book).size() == static_cast<size_t>(Data::MarketByOrder::SizeOf(1, 0)));   // nothing above changed the book
+        // A cancel at the wrong price removes the id first and then throws, as C# does
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(1, MarketByOrderAction::Cancel, Side::Buy, 101, 5)); }) == "MarketByOrderBook.Cancel ticks mismatch: booked 100, event 101, PriorityId 1");
+        CHECK(ThrownMessage([&] { book.Apply(Side::Buy, Order(1, MarketByOrderAction::Cancel, Side::Buy, 100, 5)); }) == "MarketByOrderBook.Cancel unknown PriorityId 1");
+        std::vector<uint8_t> partial = Message(Data::TickType::MarketByOrderPartialUpdate, {}, {});
+        CHECK(ThrownMessage([&] { book.Apply(partial); }) == "MarketByOrderBook.Apply does not support TickType MarketByOrderPartialUpdate");
+
+    }
+
+    // The wire path: a snapshot rebuilds, an update applies bids then asks and stamps the times
+    {
+        Data::MarketByOrderBook book;
+        book.Apply(Side::Buy, Order(99, MarketByOrderAction::Add, Side::Buy, 50, 1));
+        std::vector<uint8_t> snapshot = Message(Data::TickType::MarketByOrderSnapshot, { Order(1, MarketByOrderAction::Add, Side::Buy, 100, 5) }, { Order(2, MarketByOrderAction::Add, Side::Sell, 102, 6) }, 5000);
+        book.Apply(snapshot);
+        CHECK(book.BidsCount() == 1 && book.ExchangeTimestamp == Tools::Timestamp(5000) && book.SendingTimestamp == Tools::Timestamp(5001) && book.NicTimestamp == Tools::Timestamp(5002));
+        std::vector<uint8_t> update = Message(Data::TickType::MarketByOrderUpdate, { Order(3, MarketByOrderAction::Add, Side::Buy, 101, 2), Order(7, MarketByOrderAction::Trade, Side::Sell, 102, 1) }, { Order(2, MarketByOrderAction::Reduce, Side::Sell, 102, 1) }, 6000);
+        book.Apply(update);
+        CHECK(Snapshot(book).size() == static_cast<size_t>(Data::MarketByOrder::SizeOf(2, 1)));
+    }
+
+    // HashMap against std::unordered_map, through growth, removal and reuse
+    {
+        Tools::HashMap<uint64_t, int32_t> map(4);
+        std::unordered_map<uint64_t, int32_t> reference;
+        std::mt19937_64 rng(7);
+        int32_t mismatches = 0;
+        for (int32_t i = 0; i < 300000; i++)
+        {
+            uint64_t key = rng() % 5000;
+            int32_t op = static_cast<int32_t>(rng() % 3);
+            int32_t value = static_cast<int32_t>(rng() % 1000000);
+            if (op == 0)
+            {
+                if (map.TryAdd(key, value) != reference.emplace(key, value).second) mismatches++;
+            }
+            else if (op == 1)
+            {
+                int32_t removed = 0;
+                bool had = reference.count(key) != 0;
+                if (map.TryRemove(key, removed) != had || (had && removed != reference[key])) mismatches++;
+                reference.erase(key);
+            }
+            else
+            {
+                int32_t got = 0;
+                bool had = reference.count(key) != 0;
+                if (map.TryGetValue(key, got) != had || (had && got != reference[key])) mismatches++;
+            }
+            if (map.Count() != static_cast<int32_t>(reference.size())) mismatches++;
+        }
+        std::vector<uint64_t> keys;
+        map.CopyKeys(keys);
+        std::sort(keys.begin(), keys.end());
+        std::vector<uint64_t> expected;
+        for (const auto& [key, value] : reference) expected.push_back(key);
+        std::sort(expected.begin(), expected.end());
+        CHECK(mismatches == 0 && keys == expected);
+        using IntMap = Tools::HashMap<int32_t, int32_t>;
+        CHECK(IntMap::MixHash(0) == 0 && IntMap::MixHash(1) >= 0);
+    }
+
+    MarketByOrderFuzz fuzz;
+    fuzz.Run(100000, 1000);
+    CHECK(fuzz.Failures == 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MarketByPriceFromOrders (C# Data/MarketByPriceFromOrders.cs, P66): the refill, the far-price list, Reset, the snapshot in parts.
+// ---------------------------------------------------------------------------------------------------------------------
+
+struct RecordingReceiver
+{
+    std::vector<std::tuple<Data::Side, int32_t, int32_t>> Calls;
+    void OnPriceLevelChanged(Data::Side side, int32_t ticks, int32_t quantity) { Calls.emplace_back(side, ticks, quantity); }
+};
+
+static void MarketByPriceFromOrdersTests()
+{
+    using Data::MarketByOrderAction;
+    using Data::Order;
+    using Data::Side;
+    static_assert(Data::PriceLevelChanged<Data::NoPriceLevelChanged> && Data::PriceLevelChanged<RecordingReceiver>);
+
+    // A one-message snapshot fills each side's best and the 63 ticks behind it; an emptied best refills the window from full depth
+    {
+        std::vector<Order> bids;
+        for (int32_t ticks = 100; ticks >= 30; ticks--)
+            bids.push_back(Order(static_cast<uint64_t>(ticks), MarketByOrderAction::Add, Side::Buy, ticks, ticks));
+        std::vector<uint8_t> snapshot = Message(Data::TickType::MarketByOrderSnapshot, bids, { Order(1000, MarketByOrderAction::Add, Side::Sell, 105, 7) }, 5000);
+        Data::MarketByPriceFromOrders converter;
+        Data::MarketByPrice64 book;
+        converter.Apply(snapshot, book);
+        CHECK(converter.IsValid() && book.BidsCount() == 64 && book.Bids.BestTicks() == 100 && book.GetBidQuantity(37) == 37 && book.GetBidQuantity(36) == 0);
+        CHECK(book.AsksCount() == 1 && book.ExchangeTimestamp == Tools::Timestamp(5000) && book.NicTimestamp == Tools::Timestamp(5002));
+        CHECK(converter.GetQuantity(Side::Buy, 30) == 30 && converter.HasLevels(Side::Sell));
+
+        RecordingReceiver receiver;
+        std::vector<uint8_t> update = Message(Data::TickType::MarketByOrderUpdate, { Order(100, MarketByOrderAction::Cancel, Side::Buy, 100, 100) }, {}, 6000);
+        converter.Apply(update, book, receiver);
+        CHECK(book.Bids.BestTicks() == 99 && book.GetBidQuantity(36) == 36 && book.BidsCount() == 64);
+        CHECK(receiver.Calls.size() == 2 && receiver.Calls[0] == std::make_tuple(Side::Buy, 100, 0) && receiver.Calls[1] == std::make_tuple(Side::Buy, 36, 36));
+
+        // A level that only moves its total: one call, no refill
+        receiver.Calls.clear();
+        converter.Apply(Message(Data::TickType::MarketByOrderUpdate, { Order(99, MarketByOrderAction::Reduce, Side::Buy, 99, 9) }, {}), book, receiver);
+        CHECK(receiver.Calls.size() == 1 && receiver.Calls[0] == std::make_tuple(Side::Buy, 99, 90) && book.GetBidQuantity(99) == 90);
+    }
+
+    // The best empties with nothing left in the old window: the next best comes from full depth, far behind
+    {
+        Data::MarketByPriceFromOrders converter;
+        Data::MarketByPrice64 book;
+        converter.Apply(Message(Data::TickType::MarketByOrderSnapshot, {}, { Order(1, MarketByOrderAction::Add, Side::Sell, 200, 5), Order(2, MarketByOrderAction::Add, Side::Sell, 400, 6), Order(3, MarketByOrderAction::Add, Side::Sell, 420, 2) }), book);
+        CHECK(book.AsksCount() == 1 && book.Asks.BestTicks() == 200);
+        RecordingReceiver receiver;
+        converter.Apply(Message(Data::TickType::MarketByOrderUpdate, {}, { Order(1, MarketByOrderAction::Cancel, Side::Sell, 200, 5) }), book, receiver);
+        CHECK(book.AsksCount() == 2 && book.Asks.BestTicks() == 400 && book.GetAskQuantity(420) == 2);
+        CHECK(receiver.Calls.size() == 3 && receiver.Calls[1] == std::make_tuple(Side::Sell, 400, 6) && receiver.Calls[2] == std::make_tuple(Side::Sell, 420, 2));
+    }
+
+    // Far prices: the short list holds them; one too many, a level going negative or an unknown action resets the book
+    {
+        Data::MarketByPriceFromOrders converter(64, 2);
+        Data::MarketByPrice64 book;
+        Data::NoPriceLevelChanged none;
+        auto apply = [&](Side side, Order order) { converter.ApplyOrders(side, std::span<const Order>(&order, 1), book, none); };
+        apply(Side::Buy, Order(1, MarketByOrderAction::Add, Side::Buy, 1000, 3));   // anchors the window on 1000: [968, 1032)
+        apply(Side::Buy, Order(2, MarketByOrderAction::Add, Side::Buy, 5000, 4));   // outside: the list
+        apply(Side::Buy, Order(3, MarketByOrderAction::Add, Side::Buy, -5000, 5));  // outside: the list, now full
+        CHECK(converter.IsValid() && converter.GetQuantity(Side::Buy, 5000) == 4 && converter.GetQuantity(Side::Buy, -5000) == 5 && book.Bids.BestTicks() == 5000);
+        apply(Side::Buy, Order(2, MarketByOrderAction::Cancel, Side::Buy, 5000, 4));   // leaves the list; the best empties and refills from 1000
+        CHECK(converter.IsValid() && book.Bids.BestTicks() == 1000 && converter.GetQuantity(Side::Buy, 5000) == 0);
+        apply(Side::Buy, Order(4, MarketByOrderAction::Add, Side::Buy, 7000, 1));
+        apply(Side::Buy, Order(5, MarketByOrderAction::Add, Side::Buy, 8000, 1));   // a third far price: no room
+        CHECK(!converter.IsValid() && book.IsEmpty());
+        apply(Side::Buy, Order(6, MarketByOrderAction::Add, Side::Buy, 1001, 1));   // not valid: nothing goes in until a snapshot
+        CHECK(book.IsEmpty() && converter.GetQuantity(Side::Buy, 1001) == 0);
+
+        Data::MarketByPriceFromOrders negative;
+        Data::MarketByPrice64 negativeBook;
+        negative.ApplyOrders(Side::Sell, std::span<const Order>(std::vector<Order>{ Order(1, MarketByOrderAction::Add, Side::Sell, 10, 2), Order(1, MarketByOrderAction::Cancel, Side::Sell, 10, 3) }), negativeBook, none);
+        CHECK(!negative.IsValid() && negativeBook.IsEmpty() && negative.GetQuantity(Side::Sell, 10) == 2);   // the refused change left full depth as it was
+
+        Data::MarketByPriceFromOrders unknown;
+        Data::MarketByPrice64 unknownBook;
+        Order prints[] = { Order(1, MarketByOrderAction::Trade, Side::Sell, 10, 2), Order(1, MarketByOrderAction::OwnTakerTrade, Side::Sell, 10, 2) };
+        unknown.ApplyOrders(Side::Sell, std::span<const Order>(prints), unknownBook, none);
+        CHECK(unknown.IsValid() && !unknown.HasLevels(Side::Sell));   // prints move nothing
+        Order odd = Order(1, static_cast<MarketByOrderAction>(7), Side::Sell, 10, 2);
+        unknown.ApplyOrders(Side::Sell, std::span<const Order>(&odd, 1), unknownBook, none);
+        CHECK(!unknown.IsValid());
+
+        Data::MarketByPriceFromOrders partial;
+        Data::MarketByPrice64 partialBook;
+        partial.Apply(Message(Data::TickType::MarketByOrderPartialUpdate, {}, {}), partialBook);
+        CHECK(!partial.IsValid());
+    }
+
+    // The snapshot in parts equals the one-message snapshot; a spoiled one, or one a Reset interrupted, stays not valid
+    {
+        std::vector<Order> bids, asks;
+        for (int32_t index = 0; index < 300; index++)
+        {
+            bids.push_back(Order(static_cast<uint64_t>(index + 1), MarketByOrderAction::Add, Side::Buy, 1000 - index % 90, 1 + index % 7));
+            asks.push_back(Order(static_cast<uint64_t>(index + 1000), MarketByOrderAction::Add, Side::Sell, 1001 + index % 90, 1 + index % 5));
+        }
+        Data::MarketByPriceFromOrders whole;
+        Data::MarketByPrice64 wholeBook;
+        whole.Apply(Message(Data::TickType::MarketByOrderSnapshot, bids, asks, 7000), wholeBook);
+
+        Data::MarketByPriceFromOrders parts;
+        Data::MarketByPrice64 partsBook;
+        parts.BeginSnapshot(partsBook, 1000, 1001);
+        CHECK(!parts.IsValid());
+        parts.AddSnapshotOrders(Side::Buy, std::span<const Order>(bids).subspan(0, 120));
+        parts.AddSnapshotOrders(Side::Sell, std::span<const Order>(asks));
+        parts.AddSnapshotOrders(Side::Buy, std::span<const Order>(bids).subspan(120));
+        CHECK(!parts.IsValid() && partsBook.IsEmpty());
+        parts.EndSnapshot(partsBook);
+        CHECK(parts.IsValid() && LevelsEqual(Levels(wholeBook.EnumerateBids()), Levels(partsBook.EnumerateBids())) && LevelsEqual(Levels(wholeBook.EnumerateAsks()), Levels(partsBook.EnumerateAsks())));
+        CHECK(wholeBook.BidsCount() == 64 && wholeBook.AsksCount() == 64);
+
+        Data::MarketByPriceFromOrders spoiled(64, 1);
+        Data::MarketByPrice64 spoiledBook;
+        spoiled.BeginSnapshot(spoiledBook, 1000, std::nullopt);
+        Order far[] = { Order(1, MarketByOrderAction::Add, Side::Buy, 9000, 1), Order(2, MarketByOrderAction::Add, Side::Buy, 9500, 1) };   // two far prices, room for one
+        spoiled.AddSnapshotOrders(Side::Buy, std::span<const Order>(far));
+        spoiled.EndSnapshot(spoiledBook);
+        CHECK(!spoiled.IsValid() && spoiledBook.IsEmpty());
+
+        Data::MarketByPriceFromOrders interrupted;
+        Data::MarketByPrice64 interruptedBook;
+        interrupted.BeginSnapshot(interruptedBook, std::nullopt, std::nullopt);
+        interrupted.AddSnapshotOrders(Side::Buy, std::span<const Order>(bids));
+        interrupted.Reset(interruptedBook);
+        interrupted.EndSnapshot(interruptedBook);
+        CHECK(!interrupted.IsValid() && interruptedBook.IsEmpty());
+        interrupted.Apply(Message(Data::TickType::MarketByOrderSnapshot, bids, asks), interruptedBook);   // the next whole snapshot validates it
+        CHECK(interrupted.IsValid() && interruptedBook.BidsCount() == 64);
+    }
+
+    // Extreme prices: the window's 64-bit clamp and C#'s wrapping arithmetic, with no signed overflow here
+    {
+        Data::MarketByPriceFromOrders converter;
+        Data::MarketByPrice64 book;
+        Data::NoPriceLevelChanged none;
+        Order orders[] = { Order(1, MarketByOrderAction::Add, Side::Sell, INT_MAX, 1), Order(2, MarketByOrderAction::Add, Side::Sell, INT_MAX - 10, 2), Order(2, MarketByOrderAction::Cancel, Side::Sell, INT_MAX - 10, 2) };
+        converter.ApplyOrders(Side::Sell, std::span<const Order>(orders), book, none);
+        CHECK(converter.IsValid() && book.Asks.BestTicks() == INT_MAX && book.GetAskQuantity(INT_MAX) == 1);
+        Order low[] = { Order(3, MarketByOrderAction::Add, Side::Buy, INT_MIN, 4), Order(4, MarketByOrderAction::Add, Side::Buy, INT_MIN + 3, 1), Order(4, MarketByOrderAction::Cancel, Side::Buy, INT_MIN + 3, 1) };
+        converter.ApplyOrders(Side::Buy, std::span<const Order>(low), book, none);
+        CHECK(converter.IsValid() && book.Bids.BestTicks() == INT_MIN && book.GetBidQuantity(INT_MIN) == 4);
+    }
+
+    // A side with levels at both ends of int32: the window stays inside int32, so walking to the next worse level ends. A window
+    // centred with wrapping reached past INT32_MAX to INT32_MIN, sorted INT_MIN + 5 after INT_MAX - 10, and Fill and Refill cycled
+    // between the two forever; and an edge 63 ticks past either end wrapped and let the far end into the book (C# P66 did both; report §29)
+    {
+        Data::MarketByPriceFromOrders converter(64, 4);
+        Data::MarketByPrice64 book;
+        converter.Apply(Message(Data::TickType::MarketByOrderSnapshot, { Order(3, MarketByOrderAction::Add, Side::Buy, INT_MIN + 10, 3), Order(4, MarketByOrderAction::Add, Side::Buy, INT_MAX - 5, 4) },
+            { Order(1, MarketByOrderAction::Add, Side::Sell, INT_MAX - 10, 1), Order(2, MarketByOrderAction::Add, Side::Sell, INT_MIN + 5, 2) }), book);
+        CHECK(converter.IsValid() && converter.GetQuantity(Side::Sell, INT_MAX - 10) == 1 && converter.GetQuantity(Side::Sell, INT_MIN + 5) == 2);
+        CHECK(converter.GetQuantity(Side::Buy, INT_MIN + 10) == 3 && converter.GetQuantity(Side::Buy, INT_MAX - 5) == 4);
+        CHECK(book.AsksCount() == 1 && book.Asks.BestTicks() == INT_MIN + 5 && book.BidsCount() == 1 && book.Bids.BestTicks() == INT_MAX - 5);   // Fill's edge is 64-bit: the far end is not in the window
+        converter.Apply(Message(Data::TickType::MarketByOrderUpdate, { Order(4, MarketByOrderAction::Cancel, Side::Buy, INT_MAX - 5, 4) }, { Order(2, MarketByOrderAction::Cancel, Side::Sell, INT_MIN + 5, 2) }), book);
+        CHECK(converter.IsValid() && converter.GetQuantity(Side::Sell, INT_MIN + 5) == 0 && converter.GetQuantity(Side::Buy, INT_MAX - 5) == 0);
+        CHECK(book.AsksCount() == 1 && book.Asks.BestTicks() == INT_MAX - 10 && book.BidsCount() == 1 && book.Bids.BestTicks() == INT_MIN + 10);   // Refill reaches the far end
+
+        Data::MarketByPriceFromOrders unanchored(64, 4);   // the first update anchors the window: at INT_MAX it ends at INT_MAX
+        Data::MarketByPrice64 unanchoredBook;
+        Data::NoPriceLevelChanged none;
+        Order high[] = { Order(1, MarketByOrderAction::Add, Side::Sell, INT_MAX, 1), Order(2, MarketByOrderAction::Add, Side::Sell, INT_MAX - 63, 2), Order(3, MarketByOrderAction::Add, Side::Sell, INT_MIN, 3), Order(2, MarketByOrderAction::Cancel, Side::Sell, INT_MAX - 63, 2) };
+        unanchored.ApplyOrders(Side::Sell, std::span<const Order>(high), unanchoredBook, none);
+        CHECK(unanchored.IsValid() && unanchored.GetQuantity(Side::Sell, INT_MAX) == 1 && unanchored.GetQuantity(Side::Sell, INT_MIN) == 3);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Instruments (P57-P65): contract periods, names, the header layout, the decimal inverse, tick bands, fees.
+// ---------------------------------------------------------------------------------------------------------------------
+
+static void InstrumentTests()
+{
+    using Data::ContractPeriod;
+    using Data::PeriodType;
+
+    // ContractPeriod: text, short text, parse, order, JSON
+    {
+        CHECK(ContractPeriod(PeriodType::Month, 2027, 1).ToString() == "2027-01" && ContractPeriod(PeriodType::Month, 2027, 1).ToShortString() == "Jan27");
+        CHECK(ContractPeriod(PeriodType::Day, 2026, 12, 10).ToString() == "2026-12-10" && ContractPeriod(PeriodType::Day, 2026, 12, 10).ToShortString() == "10Dec26");
+        CHECK(ContractPeriod(PeriodType::Week, 2026, 12, 0, 1).ToString() == "2026-12w1" && ContractPeriod(PeriodType::Week, 2026, 12, 0, 1).ToShortString() == "Dec26w1");
+        CHECK(ContractPeriod(PeriodType::Quarter, 2027, 1).ToString() == "2027-Q1" && ContractPeriod(PeriodType::Quarter, 2027, 4).ToShortString() == "Q2-27");
+        for (const char* text : { "2027-01", "2026-12-10", "2026-12w1", "2027-Q3" })
+            CHECK(ContractPeriod::FromString(text).ToString() == text);
+        CHECK(ContractPeriod::FromString("2027-Q3").Month == 7);
+        CHECK(ThrownMessage([] { ContractPeriod::FromString("2027-1"); }) == "ContractPeriod.FromString: '2027-1', must be yyyy-MM, yyyy-MM-dd, yyyy-MMwN or yyyy-QN");
+        CHECK(ThrownMessage([] { ContractPeriod::FromString("2027-01-1"); }) == "ContractPeriod.FromString: '2027-01-1', must be yyyy-MM, yyyy-MM-dd, yyyy-MMwN or yyyy-QN");
+        CHECK(ContractPeriod::FromString("2027-01") < ContractPeriod::FromString("2027-Q1") && ContractPeriod::FromString("2026-12w1") < ContractPeriod::FromString("2026-12-10"));
+        CHECK(Tools::Json::SerializeToLine(ContractPeriod::FromString("2027-01")) == "\"2027-01\"" && Tools::Json::Deserialize<ContractPeriod>("\"2026-12w1\"") == ContractPeriod(PeriodType::Week, 2026, 12, 0, 1));
+        CHECK(ContractPeriod().IsEmpty());
+    }
+
+    // Names, and every name parses back to itself
+    {
+        Data::FutureSymbology cl("XNYM", "CL", ContractPeriod::FromString("2027-01"));
+        CHECK(cl.Symbol() == "Future XNYM CL 2027-01" && cl.ShortSymbol() == "CL Jan27" && cl.Product() == "Future XNYM CL");
+        Data::OptionSymbology ew1("XCME", "EW1", ContractPeriod::FromString("2026-12w1"), Data::OptionType::Call, 2100);
+        CHECK(ew1.Symbol() == "Option XCME EW1 2026-12w1 C2100" && ew1.ShortSymbol() == "EW1 Dec26w1 C2100");
+        CHECK(Data::OptionSymbology::GetStrikeText(Data::OptionType::Put, 95.0625) == "P95.0625" && Data::OptionSymbology::GetStrikeText(Data::OptionType::Put, -5) == "P-5");
+        CHECK(Data::OptionSymbology::GetStrikeText(Data::OptionType::Call, 0.1 + 0.2) == "C0.3" && Data::OptionSymbology::GetStrikeText(Data::OptionType::Call, 1.00000000004) == "C1");
+        Data::StockSymbology abc("EQUS", "ABC", Tools::Timestamp::FromString("2027-03-15", "%Y-%m-%d"));
+        CHECK(abc.Symbol() == "Stock EQUS ABC~2027-03-15" && abc.ShortSymbol() == "ABC" && abc.Root() == "ABC");
+        CHECK(Data::ForexSymbology("BINANCE", Data::AssetPair::FromString("BTC-USDT")).Symbol() == "Forex BINANCE BTC-USDT");
+        CHECK(Data::PerpetualSymbology("BINANCE", Data::AssetPair::FromString("BTC-USDT")).Symbol() == "Perpetual BINANCE BTC-USDT");
+        CHECK(Data::IndexSymbology("XCME", "SPX").Symbol() == "Index XCME SPX");
+        CHECK(ThrownMessage([] { Data::AssetPair::FromString("BTC-"); }) == "AssetPair.FromString: 'BTC-', must be <base>-<quote>");
+
+        std::vector<std::unique_ptr<Data::Symbology>> legs;
+        legs.push_back(std::make_unique<Data::FutureSymbology>("XCME", "ES", ContractPeriod::FromString("2026-12")));
+        legs.push_back(std::make_unique<Data::FutureSymbology>("XCME", "ES", ContractPeriod::FromString("2027-03")));
+        Data::SpreadSymbology calendar("XCME", "ES", std::move(legs), { 1, -1 });
+        CHECK(calendar.Symbol() == "Spread XCME ES +2026-12 -2027-03" && calendar.ShortSymbol() == "ES +Dec26 -Mar27");
+        std::vector<std::unique_ptr<Data::Symbology>> ratioLegs;
+        ratioLegs.push_back(std::make_unique<Data::FutureSymbology>("XCBT", "NOB", ContractPeriod::FromString("2026-12")));
+        ratioLegs.push_back(std::make_unique<Data::FutureSymbology>("XCBT", "ZB", ContractPeriod::FromString("2026-12")));
+        Data::SpreadSymbology ratio("XCBT", "NOB", std::move(ratioLegs), { 1, -2 });
+        CHECK(ratio.Symbol() == "Spread XCBT NOB +2026-12 -2 ZB 2026-12");
+
+        for (const char* symbol : { "Future XNYM CL 2027-01", "Future XCBT TLD 2026-12-10", "Option XCME EW1 2026-12w1 C2100", "Option OPRA AAPL 2026-12-18 P95.0625",
+                                    "Option XCME LO 2027-Q1 P-5", "Stock EQUS QQQ", "Stock EQUS ABC~2027-03-15", "Index XCME SPX", "Forex BINANCE BTC-USDT",
+                                    "Perpetual BINANCE ETH-USDC", "Spread XCME ES +2026-12 -2027-03", "Spread XCBT NOB +2026-12 -2 ZB 2026-12", "Spread XCME ES +22026-07 -2026-09" })
+            CHECK(Data::Symbology::FromString(symbol)->Symbol() == symbol);
+        CHECK(Data::Symbology::FromString("spread XCME ES +22026-07 -2026-09")->Symbol() == "Spread XCME ES +22026-07 -2026-09");
+        CHECK(dynamic_cast<Data::SpreadSymbology&>(*Data::Symbology::FromString("Spread XCME ES +22026-07 -2026-09")).Weights() == std::vector<int32_t>({ 2, -1 }));
+        CHECK(ThrownMessage([] { Data::Symbology::FromString("Swap XCME X 1"); }) == "Symbology.FromString: 'Swap XCME X 1', type Swap has no name format");
+    }
+
+    // The header layout: P64's definition and run time, every type's row, the bands at 192
+    {
+        Data::InstrumentHeader256 header256;
+        Data::FutureHeader& future = header256.Future;
+        future.InstrumentHeader = Data::InstrumentHeader{};
+        future.InstrumentHeader.Definition.InstrumentType = Data::InstrumentType::Future;
+        future.InstrumentHeader.Definition.Exchange = "XCME";
+        future.InstrumentHeader.Definition.Root = "ES";
+        future.InstrumentHeader.Definition.PointValue = 50;
+        future.Future.Contract = ContractPeriod::FromString("2026-12");
+        CHECK(header256.Symbology()->Symbol() == "Future XCME ES 2026-12");
+        CHECK(ThrownMessage([&] { header256.AsOption(); }) == "InstrumentHeader256.As: the row is a Future, must be a Option");
+        CHECK(header256.Raw[4] == 51 && header256.Raw[8] == 'X' && header256.Raw[16] == 'E');
+        future.InstrumentHeader.SetTickSize(0.25);
+        CHECK(future.InstrumentHeader.InverseTickSize == 4 && future.InstrumentHeader.TickValue() == 12.5);
+        header256.TickBands() = Data::TickBands::FromBands(std::vector<Data::TickBand>{ { INT_MIN, 2 }, { -100, 1 }, { 101, 2 } });
+        int32_t fromTicks;
+        std::memcpy(&fromTicks, header256.Raw + 192 + 8, 4);
+        CHECK(fromTicks == -100);
+        CHECK(header256.TickBands().GetStepTicks(-101) == 2 && header256.TickBands().GetStepTicks(-100) == 1 && header256.TickBands().GetStepTicks(100) == 1 && header256.TickBands().GetStepTicks(101) == 2);
+        CHECK(Data::TickBands{}.GetStepTicks(5) == 1 && Data::TickBands{}.IsEmpty());
+        CHECK(ThrownMessage([] { Data::TickBands::FromBands(std::vector<Data::TickBand>{ { 5, 1 }, { 5, 2 } }); }) == "TickBands.FromBands: band 1 from 5 step 2, must start above the band before it with a step of 1 or more ticks; correct the catalog's TickBands entry");
+        CHECK(ThrownMessage([] { Data::TickBands::FromBands(std::vector<Data::TickBand>(9, Data::TickBand{ 1, 1 })); }) == "TickBands.FromBands: 9 bands, must be 8 or fewer; widen TickBands");
+    }
+
+    // The decimal inverse: exact where the inverse is exact in decimal
+    {
+        for (double tickSize : { 0.25, 0.01, 0.015625, 0.0001, 0.5, 5.0, 0.03125, 0.0025, 12.5, 0.0078125 })
+            CHECK(Data::InverseAsDecimal(tickSize) == 1.0 / tickSize);
+        CHECK(Data::InverseAsDecimal(0.000005) == 200000 && 1.0 / 0.000005 != 200000);   // why the decimal: 1.0 / x misses the grid here
+        CHECK(Data::InverseAsDecimal(-0.25) == -4);
+        CHECK(ThrownMessage([] { Data::InverseAsDecimal(0); }) == "Attempted to divide by zero.");
+    }
+
+    // A fee per contract or in basis points of one contract's dollar value (P63's 6E example)
+    {
+        Data::Fee perContract{ .Rate = 1.38, .FeeType = Data::FeeType::PerContract };
+        Data::Fee basisPoints{ .Rate = 0.2, .FeeType = Data::FeeType::BasisPoints };
+        CHECK(perContract.GetCost(123456) == 1.38);
+        CHECK(std::fabs(3 * basisPoints.GetCost(1.0850 * 125000) - 8.1375) < 1e-9 && basisPoints.GetCost(-100) == basisPoints.GetCost(100));
+        Data::Fees fees = Tools::Json::Deserialize<Data::Fees>(R"({ "Exchange": "XCME", "Root": "6E", "ClearingFee": { "Rate": 0.1 }, "ExchangeMakerFee": { "Rate": 0.2, "FeeType": "BasisPoints" }, "ExchangeTakerFee": { "Rate": 0.3, "FeeType": "PerContract" } })");
+        CHECK(fees.Exchange == "XCME" && fees.Root == "6E" && fees.ClearingFee.FeeType == Data::FeeType::PerContract && fees.ExchangeMakerFee.FeeType == Data::FeeType::BasisPoints && fees.ExchangeTakerFee.Rate == 0.3);
+    }
+
+    // Trade's aggressor: the same byte, signed by GetSign, and only a buy or a sell takes displayed levels
+    {
+        CHECK(Data::AggressorSides::GetSign(Data::AggressorSide::Buy) == 1 && Data::AggressorSides::GetSign(Data::AggressorSide::Sell) == -1 && Data::AggressorSides::GetSign(Data::AggressorSide::Auction) == 0);
+        Data::MarketByPrice64 book;
+        int32_t delta;
+        book.Asks.TrySetQuantity(100, 5, delta);
+        std::vector<uint8_t> bytes(static_cast<size_t>(Data::Trade::SizeOf(1)));
+        Data::Trade& trade = *reinterpret_cast<Data::Trade*>(bytes.data());
+        trade = Data::Trade(3, Tools::Timestamp(1), Tools::Timestamp(2), Tools::Timestamp(3), Data::AggressorSide::Hidden, 1);
+        trade.LevelsAsSpan(std::span<uint8_t>(bytes))[0] = Data::Level(100, 2);
+        std::vector<uint8_t> deltaBytes(static_cast<size_t>(trade.SizeOfDelta()));
+        CHECK(!book.OnTrade(trade, bytes, deltaBytes));
+        trade.AggressorSide = Data::AggressorSide::Auction;
+        CHECK(!book.OnTrade(trade, bytes, deltaBytes));
+        trade.AggressorSide = Data::AggressorSide::Buy;
+        CHECK(book.OnTrade(trade, bytes, deltaBytes));
+        CHECK(bytes[32] == 1 && sizeof(Data::TickHeader) == 32 && offsetof(Data::TickHeader, Venue) == 1);
+    }
+}
+
+// Generic ticks, the trading status and its rules (C# report 2026-10-12 P68-P80)
+static void GenericTickTests()
+{
+    using Data::TradingStatus;
+
+    // Layouts: every record 64 bytes, a statistic's header 48; HFT's own types at 100-103 (2026-12-13, were 200-203)
+    {
+        CHECK(sizeof(Data::Tick) == 64 && sizeof(Data::TradingStatusUpdate) == 64 && sizeof(Data::PriceLimitUpdate) == 64 && sizeof(Data::SettlementUpdate) == 64);
+        CHECK(sizeof(Data::StatisticHeader) == 48 && offsetof(Data::TradingStatusUpdate, TradingStatusReason) == 38 && offsetof(Data::PriceLimitUpdate, Side) == 52);
+        CHECK(static_cast<int>(Data::GenericTickType::ImpliedMatchingStatus) == 100 && static_cast<int>(Data::GenericTickType::ShortSaleStatus) == 101);
+        CHECK(static_cast<int>(Data::GenericTickType::TradingSessionChange) == 102 && static_cast<int>(Data::GenericTickType::TickSize) == 103);
+        CHECK(static_cast<int>(Data::TickType::GenericTick) == 20 && static_cast<int>(TradingStatus::PreOpen) == 3 && static_cast<int>(TradingStatus::NotAvailableForTrading) == 15);
+    }
+
+    // A status tick: the header names it, the record reads it, the JSON names both
+    {
+        Data::TradingStatusUpdate tradingStatusUpdate;
+        tradingStatusUpdate.TickHeader = Data::TickHeader::NewGenericTick(Data::GenericTickType::TradingStatus, 7, Tools::Timestamp(1), Tools::Timestamp(2), Tools::Timestamp(3));
+        tradingStatusUpdate.TradingStatus = TradingStatus::PreOpen;
+        tradingStatusUpdate.TradingStatusReason = Data::TradingStatusReason::MarketWideHaltLevel1;
+        const Data::Tick& tick = *reinterpret_cast<const Data::Tick*>(&tradingStatusUpdate);
+        CHECK(tick.TickHeader.TickType == Data::TickType::GenericTick && tick.TickHeader.InstrumentId == 7 && tick.As<Data::TradingStatusUpdate>().TradingStatus == TradingStatus::PreOpen);
+        std::string json = Tools::Json::SerializeToLine(tradingStatusUpdate);
+        CHECK(json.find("\"GenericTickType\":\"TradingStatus\"") != std::string::npos && json.find("\"TradingStatus\":\"PreOpen\"") != std::string::npos);
+        CHECK(json.find("\"TradingStatusReason\":\"MarketWideHaltLevel1\"") != std::string::npos);
+        Data::TradingStatusUpdate readBack = Tools::Json::Deserialize<Data::TradingStatusUpdate>(json);
+        CHECK(std::memcmp(&readBack, &tradingStatusUpdate, sizeof(readBack)) == 0 && readBack.IsSameStatus(tradingStatusUpdate));
+
+        Data::ImpliedMatchingStatusUpdate impliedMatchingStatusUpdate;
+        impliedMatchingStatusUpdate.TickHeader = Data::TickHeader::NewGenericTick(Data::GenericTickType::ImpliedMatchingStatus, 7, Tools::Timestamp(1), Tools::Timestamp(2), Tools::Timestamp(3));
+        CHECK(Tools::Json::SerializeToLine(impliedMatchingStatusUpdate).find("\"GenericTickType\":\"ImpliedMatchingStatus\"") != std::string::npos);
+    }
+
+    // A statistic's flags in JSON as C#'s [Flags] enum writes them: "None", a name, or the names joined by ", ", lowest bit first
+    {
+        Data::SettlementUpdate settlementUpdate;
+        settlementUpdate.StatisticHeader.TickHeader = Data::TickHeader::NewGenericTick(Data::GenericTickType::Settlement, 7, Tools::Timestamp(1), Tools::Timestamp(2), Tools::Timestamp(3));
+        settlementUpdate.Price = 101.25;
+        CHECK(Tools::Json::SerializeToLine(settlementUpdate).find("\"StatisticFlags\":\"None\"") != std::string::npos);
+        settlementUpdate.StatisticHeader.StatisticFlags = static_cast<Data::StatisticFlags>(static_cast<uint8_t>(Data::StatisticFlags::Final) | static_cast<uint8_t>(Data::StatisticFlags::Actual));
+        std::string json = Tools::Json::SerializeToLine(settlementUpdate);
+        CHECK(json.find("\"StatisticFlags\":\"Final, Actual\"") != std::string::npos);
+        Data::SettlementUpdate readBack = Tools::Json::Deserialize<Data::SettlementUpdate>(json);
+        CHECK(std::memcmp(&readBack, &settlementUpdate, sizeof(readBack)) == 0);
+    }
+
+    // CME's rules (Venue Own), every status: S a new order, M a change, C a cancel; no other venue's row allows anything yet
+    {
+        const char* expected[] = { "---", "SMC", "---", "SMC", "--C", "S--", "---", "---", "---", "SMC", "SMC", "---", "SMC", "---", "---", "---" };
+        const Data::TradingRules& cme = Data::s_tradingRulesByVenue[static_cast<uint8_t>(Data::Venue::Own)];
+        for (int status = 0; status < 16; status++)
+        {
+            TradingStatus tradingStatus = static_cast<TradingStatus>(status);
+            std::string actual = std::string(cme.CanSendOrder(tradingStatus) ? "S" : "-") + (cme.CanModifyOrder(tradingStatus) ? "M" : "-") + (cme.CanCancelOrder(tradingStatus) ? "C" : "-");
+            CHECK(actual == expected[status]);
+            for (int venue = 1; venue < 256; venue++)
+            {
+                const Data::TradingRules& other = Data::s_tradingRulesByVenue[static_cast<size_t>(venue)];
+                if (other.CanSendOrder(tradingStatus) || other.CanModifyOrder(tradingStatus) || other.CanCancelOrder(tradingStatus))
+                    CHECK(venue == 0);
+            }
+        }
+        CHECK(cme.CanSendOrder(static_cast<TradingStatus>(65)) == cme.CanSendOrder(TradingStatus::Open));   // C#'s shift: the count & 63
+        for (int status = 0; status < 16; status++)
+        {
+            TradingStatus tradingStatus = static_cast<TradingStatus>(status);
+            bool isClosed = tradingStatus == TradingStatus::Closed || tradingStatus == TradingStatus::PostClose || tradingStatus == TradingStatus::NotAvailableForTrading;
+            bool isAuction = tradingStatus == TradingStatus::PreOpen || tradingStatus == TradingStatus::AuctionNoCancel || tradingStatus == TradingStatus::Quoting
+                || tradingStatus == TradingStatus::PreCross || tradingStatus == TradingStatus::Cross || tradingStatus == TradingStatus::Rotation || tradingStatus == TradingStatus::NewPriceIndication;
+            CHECK(Data::TradingStatuses::IsClosed(tradingStatus) == isClosed && Data::TradingStatuses::IsAuction(tradingStatus) == isAuction);
+        }
+    }
+
+    // AggressorSide: the sign counts who started a trade in this book; only a buy or a sell, here or through a leg, took displayed lots
+    {
+        using Data::AggressorSide;
+        using Data::AggressorSides;
+        struct Row { AggressorSide Side; int Sign; bool IsTaken; Data::Side TakenSide; bool IsSeller; };
+        const Row rows[] = {
+            { AggressorSide::Hidden, 0, false, Data::Side::Buy, false }, { AggressorSide::Buy, 1, true, Data::Side::Sell, false },
+            { AggressorSide::Sell, -1, true, Data::Side::Buy, true }, { AggressorSide::Auction, 0, false, Data::Side::Buy, false },
+            { AggressorSide::ImpliedBuy, 1, false, Data::Side::Buy, false }, { AggressorSide::ImpliedSell, -1, false, Data::Side::Buy, true },
+            { AggressorSide::LegBuy, 0, true, Data::Side::Sell, false }, { AggressorSide::LegSell, 0, true, Data::Side::Buy, true },
+        };
+        for (const Row& row : rows)
+        {
+            Data::Side takenSide = Data::Side::Buy;
+            bool isTaken = AggressorSides::TryGetTakenSide(row.Side, takenSide);
+            CHECK(AggressorSides::GetSign(row.Side) == row.Sign && isTaken == row.IsTaken && AggressorSides::IsSeller(row.Side) == row.IsSeller);
+            CHECK(!isTaken || takenSide == row.TakenSide);
+        }
+        CHECK(Data::Order::NewTrade(AggressorSide::LegSell, 100, 3).AggressorSide() == AggressorSide::LegSell);
+
+        // A leg's trade moves the book, an implied one does not
+        Data::MarketByPrice64 book;
+        int32_t delta;
+        book.Asks.TrySetQuantity(100, 5, delta);
+        std::vector<uint8_t> bytes(static_cast<size_t>(Data::Trade::SizeOf(1)));
+        Data::Trade& trade = *reinterpret_cast<Data::Trade*>(bytes.data());
+        trade = Data::Trade(3, Tools::Timestamp(1), Tools::Timestamp(2), Tools::Timestamp(3), AggressorSide::ImpliedBuy, 1);
+        trade.LevelsAsSpan(std::span<uint8_t>(bytes))[0] = Data::Level(100, 2);
+        std::vector<uint8_t> deltaBytes(static_cast<size_t>(trade.SizeOfDelta()));
+        CHECK(!book.OnTrade(trade, bytes, deltaBytes) && book.Asks.GetQuantity(100) == 5);
+        trade.AggressorSide = AggressorSide::LegBuy;
+        CHECK(book.OnTrade(trade, bytes, deltaBytes) && book.Asks.GetQuantity(100) == 3);
+    }
+
+    // A book message older than the book is refused and counted
+    {
+        Data::MarketByPrice64 book;
+        std::vector<uint8_t> bytes(sizeof(Data::MarketByPrice));
+        Data::MarketByPrice& marketByPrice = *reinterpret_cast<Data::MarketByPrice*>(bytes.data());
+        marketByPrice.TickHeader.TickType = Data::TickType::MarketByPriceSnapshot;
+        marketByPrice.TickHeader.ExchangeTimestamp = Tools::Timestamp(2000);
+        CHECK(book.TrySet(bytes) && book.RefusedTickCount == 0);
+        marketByPrice.TickHeader.ExchangeTimestamp = Tools::Timestamp(1000);
+        CHECK(!book.TrySet(bytes) && book.RefusedTickCount == 1 && book.ExchangeTimestamp == Tools::Timestamp(2000));
+    }
+
+    // An instrument's band starts unbounded; implied matching starts off
+    {
+        Data::InstrumentHeader instrumentHeader;
+        CHECK(instrumentHeader.UpperTicksBound == INT32_MAX && instrumentHeader.LowerTicksBound == INT32_MIN && !instrumentHeader.IsImpliedMatching);
+        CHECK(offsetof(Data::InstrumentHeader, IsImpliedMatching) == 67 && offsetof(Data::InstrumentHeader, UpperTicksBound) == 68 && offsetof(Data::InstrumentHeader, TradingStatusTimestamp) == 76);
+    }
+
+    // P67-P80's smaller pieces: the calendar's currencies, and a moment's month
+    {
+        CHECK(Data::Currencies::FromString("CNY") == Data::Currency::CNY && Data::Currencies::FromString("All") == Data::Currency::All && static_cast<int>(Data::Currency::All) == 255);
+        CHECK(Data::ContractPeriod::FromTimestamp(Tools::Timestamp::FromString("2026-12-09", "%Y-%m-%d")) == Data::ContractPeriod(Data::PeriodType::Month, 2026, 12));
+        CHECK(Data::ContractPeriod::FromTimestamp(Tools::Timestamp::FromString("2026-12-09", "%Y-%m-%d")).ToString() == "2026-12");
+    }
+}
+
 int main()
 {
     std::cout << "Data Tests" << std::endl;
@@ -64,9 +868,7 @@ int main()
     // Wire layout
     // ---------------------------------------------------------------------
     CHECK(sizeof(Data::SideByPrice64) == 320);
-    CHECK(sizeof(Data::MarketByPrice64) == 664);
-    CHECK(sizeof(Data::Settlement) == 64);
-    CHECK(offsetof(Data::Settlement, Price) == 32);
+    CHECK(sizeof(Data::MarketByPrice64) == 668 && offsetof(Data::MarketByPrice64, RefusedTickCount) == 664);
 
     // ---------------------------------------------------------------------
     // SideByPrice64::Quantity == sum of the enumerated levels after every TrySetQuantity
@@ -120,6 +922,14 @@ int main()
         Data::Quote quote{ .TickSize = 0.5, .Bid = Data::Level(100, 1), .Ask = Data::Level(102, 3) };
         CHECK(quote.MicroPrice() == (100 * 3 + 102 * 1) * 0.5 / 4);
     }
+
+    // ---------------------------------------------------------------------
+    // MarketByOrder (C# Data/MarketByOrder.cs)
+    // ---------------------------------------------------------------------
+    MarketByOrderTests();
+    MarketByPriceFromOrdersTests();
+    InstrumentTests();
+    GenericTickTests();
 
     if (s_failures != 0)
     {

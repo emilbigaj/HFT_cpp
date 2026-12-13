@@ -20,14 +20,26 @@
 
 namespace Tools
 {
+	// An enum as C#'s ToString() and string interpolation print it: its name, or its number when the value has none.
+	template <typename E>
+		requires std::is_enum_v<E>
+	std::string EnumName(E value)
+	{
+		std::string_view name = magic_enum::enum_name(value);
+		if (!name.empty())
+			return std::string(name);
+		return std::to_string(static_cast<std::underlying_type_t<E>>(value) + 0);   // + 0: an int8_t/uint8_t prints as a number, not a char
+	}
+
 	// Text exactly as C#'s Tools.Json writes it (System.Text.Json with its custom converters).
 	namespace JsonText
 	{
 		// C#'s DoubleJsonConverter writes value.ToString("0.#############################"): .NET rounds to
 		// 15 significant digits (7 for float), then half-up on those digits to at most 29 decimals, and
 		// never uses an exponent. A negative value that rounds to zero keeps its sign ("-0"). NaN and the
-		// infinities are JSON strings. Returns the length written; 352 bytes always suffice.
-		template <std::floating_point F>
+		// infinities are JSON strings. Returns the length written; 352 bytes always suffice. MaxDecimals is the
+		// count of '#' after the point: 10 gives C#'s ToString("0.##########") (OptionSymbology's strike).
+		template <std::floating_point F, int MaxDecimals = 29>
 		inline size_t FormatNumber(char* out, F value)
 		{
 			if (std::isnan(value))
@@ -47,7 +59,7 @@ namespace Tools
 			}
 
 			constexpr int precision = std::same_as<F, float> ? 7 : 15;
-			constexpr int maxDecimals = 29;
+			constexpr int maxDecimals = MaxDecimals;
 
 			// "d.dddde+XX": precision significant digits, correctly rounded (ties to even, as .NET).
 			char scientific[48];

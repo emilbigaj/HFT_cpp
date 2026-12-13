@@ -15,6 +15,7 @@ namespace Provider
 	{
 		Client = 100,
 		Instrument = 101,
+		Position = 102,
 	};
 
 	enum class ControlType : uint8_t
@@ -22,6 +23,7 @@ namespace Provider
 		AlgoStatus = 200,
 		RiskLimit = 201,
 		TransferPosition = 202,
+		RiskLimitRequest = 203,
 	};
 }
 
@@ -92,13 +94,41 @@ namespace Provider
 	};
 	static_assert(Tools::PlainOldData<AllocateInstrument>);
 
+	// A client's request for a position in an instrument it already reads: the server makes its position, risk-limit and
+	// working-risk rows and reads its orders on the instrument's CoreGroup. Sent on the admin channel and echoed back. A remote
+	// desk's GUI sends it to the Local Mirror with the header id alone, as it sends AllocateInstrument.
+	struct AllocatePosition final
+	{
+		Data::Header<AllocateType> Header = Data::Header<AllocateType>(AllocateType::Position);
+		int32_t ClientId = -1;
+		int32_t InstrumentHeaderId = -1;
+		int32_t InstrumentId = -1;
+
+		std::string ToString() const
+		{
+			return Tools::Json::Serialize(*this);
+		}
+
+		struct glaze
+		{
+			using T = AllocatePosition;
+			static constexpr auto value = glz::object(
+				"Header", &T::Header,
+				"ClientId", &T::ClientId,
+				"InstrumentHeaderId", &T::InstrumentHeaderId,
+				"InstrumentId", &T::InstrumentId
+			);
+		};
+	};
+	static_assert(Tools::PlainOldData<AllocatePosition>);
+
 	struct ControlAlgoStatus final
 	{
 		Data::Header<ControlType> Header = Data::Header<ControlType>(ControlType::AlgoStatus);
 		int32_t ClientId = -1;
 		int32_t StrategyId = -1;
 		int32_t InstrumentId = -1;
-		Execution::AlgoStatus AlgoStatus = Execution::AlgoStatus::Paused;
+		Execution::AlgoStatus AlgoStatus = Execution::AlgoStatus::Stopped;
 	};
 	static_assert(Tools::PlainOldData<ControlAlgoStatus>);
 	static_assert(sizeof(ControlAlgoStatus) == 17, "ControlAlgoStatus must be 17 bytes");
@@ -115,6 +145,16 @@ namespace Provider
 		int32_t MaxOrderQuantity = 0;
 		int32_t MaxPositionQuantity = 0;
 		int32_t MaxFillsPerSession = 0;
+
+		// These limits as an unstamped limit row for the instrument.
+		Execution::RiskLimit NewRiskLimit() const
+		{
+			Execution::RiskLimit riskLimit(InstrumentId);
+			riskLimit.MaxOrderQuantity = MaxOrderQuantity;
+			riskLimit.MaxPositionQuantity = MaxPositionQuantity;
+			riskLimit.MaxFillsPerSession = MaxFillsPerSession;
+			return riskLimit;
+		}
 
 		std::string ToString() const
 		{
@@ -136,6 +176,48 @@ namespace Provider
 		};
 	};
 	static_assert(Tools::PlainOldData<ControlRiskLimit>);
+
+	// Where a risk-limit request stands: asked for, then answered once (see Spec.md "Risk limit requests").
+	enum class RiskLimitRequestState : uint8_t
+	{
+		None = 0,        // an empty row: nothing waiting
+		Requested = 1,
+		Approved = 2,
+		Denied = 3,
+	};
+
+	// GUI -> server: asks for new limits (Requested), or answers the waiting ask with a copy of it (Approved, Denied). Sent on the
+	// instrument's CoreGroup EXECUTION channel, like ControlRiskLimit. The server keeps one waiting ask per strategy and instrument in
+	// <server>/RiskLimitRequests, a new ask replacing it, and applies an answer only to the ask it copies (see Spec.md).
+	struct RiskLimitRequest final
+	{
+		Data::Header<ControlType> Header = Data::Header<ControlType>(ControlType::RiskLimitRequest);
+		int32_t ClientId = -1;     // the GUI that sent it
+		int32_t StrategyId = -1;   // the limit asked for: 0 the firm's, otherwise that strategy's
+		RiskLimitRequestState State = RiskLimitRequestState::None;
+		Execution::RiskLimit RiskLimit = Execution::RiskLimit(-1);   // the limits asked for: Timestamp MinValue until the server stamps it on arrival; an answer echoes that stamp
+
+		std::string ToString() const
+		{
+			return Tools::Json::Serialize(*this);
+		}
+
+		struct glaze
+		{
+			using T = RiskLimitRequest;
+			static constexpr auto value = glz::object(
+				"Header", &T::Header,
+				"ClientId", &T::ClientId,
+				"StrategyId", &T::StrategyId,
+				"State", &T::State,
+				"RiskLimit", &T::RiskLimit
+			);
+		};
+	};
+	static_assert(Tools::PlainOldData<RiskLimitRequest>);
+	static_assert(sizeof(Execution::RiskLimit) == 28);
+	static_assert(sizeof(RiskLimitRequest) == 41 && offsetof(RiskLimitRequest, ClientId) == 4 && offsetof(RiskLimitRequest, StrategyId) == 8
+		&& offsetof(RiskLimitRequest, State) == 12 && offsetof(RiskLimitRequest, RiskLimit) == 13);
 
 	// Server workspace -> server request: moves Quantity of the from book's position into the to book at Price, as two Transfer fills;
 	// the firm's row does not move (see Spec.md "Position transfer").
@@ -285,6 +367,10 @@ namespace Provider
 		&& offsetof(AllocateInstrument, ExchangeInstrumentId) == 16
 		&& offsetof(AllocateInstrument, Symbol) == 20);
 	static_assert(sizeof(Data::Header<AllocateType>) == 4);
+	static_assert(sizeof(AllocatePosition) == sizeof(Data::Header<AllocateType>) + 12
+		&& offsetof(AllocatePosition, ClientId) == sizeof(Data::Header<AllocateType>)
+		&& offsetof(AllocatePosition, InstrumentHeaderId) == sizeof(Data::Header<AllocateType>) + 4
+		&& offsetof(AllocatePosition, InstrumentId) == sizeof(Data::Header<AllocateType>) + 8);
 
 #pragma pack(pop)
 }

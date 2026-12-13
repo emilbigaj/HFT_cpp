@@ -4,6 +4,153 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## Reduce-only switch, generic ticks and the full trading status, position orders, algo behaviours (C# `9cb016e`, `a38c7c7`, P67-P80; report 2026-10-12 §30)
+
+- **P67** `Execution/Order.hpp`, `Provider/Context.hpp`, `Provider/RiskLayer.hpp`, `Provider/Server.hpp`:
+  - `AlgoStatus` is Stopped/Live/ReduceOnly ("Paused" still loads as Stopped), with `CanAlgoTrade` and `IsAlgoReduceOnly`.
+  - The RiskLayer's Reduce room refuses (`PositionNotReduced`, discarded) or clips what could grow the position.
+  - The server cancels algo orders for any status but Live.
+- **P68, P71** `Data/Tick.hpp`: `AggressorSide` ImpliedBuy, ImpliedSell, LegBuy and LegSell, with `GetSign`,
+  `TryGetTakenSide` and `IsSeller`. `OnTrade` moves the book for Buy, Sell and the legs only.
+- **P69** `Data/MarketByPrice.hpp`: `RefusedTickCount`, so `MarketByPrice64` is 668 bytes.
+- **P72:** `PositionOrderTarget`, `PositionOrderState`, their regions, and `Server::OnPositionOrderTarget`.
+- **P73, P80** `Data/GenericTick.hpp` (new):
+  - Statuses and statistics as 64-byte generic ticks (TickType 20, `TickHeader.GenericTickType`).
+  - `InstrumentHeader` gains implied matching and the price band at @67 to @75.
+  - `Server::OnGenericTick` replaces `OnTradingStatusUpdate`; `Instrument::OnGenericTick` replaces `OnSettlement`.
+  - HFT's own types are 100-103 (C#'s 2026-12-13 renumbering).
+- **P74:** `AssetClass` on futures and options.
+- **P75:** `AlgoState` and its region; `AlgoBehaviour` and `AlgoBehaviourReason`.
+- **P77:** the default width is 1 << 17.
+- **P79:**
+  - `TradingStatus` 0-15 (3 is PreOpen); `TradingRules` per venue, which the RiskLayer asks with the order's venue.
+  - Closed, PostClose and NotAvailableForTrading all end the session.
+  - `ShortSaleStatus` on stocks.
+- **Also:** Currency CNY and All; `ContractPeriod::FromTimestamp`.
+
+Why: alignment with C# main. Tested side by side with C#'s own code:
+- Every new record's bytes and JSON, every venue's rules for every status, and the aggressor helpers: identical. The only
+  difference is the 100-103 type byte, which C# has not pushed yet.
+- DataTests, ExecutionTests and ToolsTests pass, with new tests.
+
+Breaks:
+- `TickType::Settlement` and `TickType::TradingStatus` are gone, as are `Data::Settlement`, the old `TradingStatusUpdate`
+  constructor, `TradingStatus::Auction`, `Server::OnTradingStatusUpdate`, `IsAlgoLive` and the unscoped `AlgoStatus`.
+- The `InstrumentHeader`, `StockHeader` and `MarketByPrice64` layouts change. Deploy with C#, the Mirror and a rebuilt
+  CmeServer on fresh shared memory.
+
+---
+
+## Instrument overhaul, fees, aggressor side, tick bands, market by price from orders (C# `2a30e15`, `f678422`, P59-P66; report 2026-10-12 §29)
+
+- **P59, P63** `Data/Fees.hpp` (new), `Provider/Context.hpp`: each product's `<server>/Fees/<exchange> <root>.fees` (maker,
+  taker and clearing fee, each per contract or in basis points), stamped on every header.
+- **P60** `Execution/Order.hpp`, `Provider/Server.hpp`: `PositionHeader` is 128 bytes and banks each fill's exchange and clearing
+  fees. They come out of `RealizedProfit`.
+- **P61, P64** `Data/Instrument.hpp`, `Data/Symbology.hpp`, `Data/Venue.hpp` (new), `Data/Currency.hpp`:
+  - The header becomes a Definition plus run-time fields. Each type has its own row (Future, Option, Stock, Perpetual, Legged),
+    and Forex's is gone.
+  - New: `ContractPeriod` and its names, Index and Perpetual, crypto currencies, `Venue`.
+  - `SetTickSize` writes C#'s decimal inverse bit for bit.
+  - `ThrowIfNotPriceable` replaces the PointValue check, and `CreateInstrument` covers every type.
+- **P62** `Data/Tick.hpp`, `Data/MarketByPrice.hpp`: `Trade.AggressorSide` replaces `Direction`, in the same byte.
+- **P65:** tick bands at byte 192 of every row.
+- **P66** `Data/MarketByPriceFromOrders.hpp` (new): the 64-level book built from MDP3's order book. It has a template hook (no
+  std::function), snapshots in parts, `Reset` and `IsValid`. `MarketByPriceByOrder` is gone, and `MarketByOrderBook` is kept.
+- **Fix beyond C#:** the P66 window stays inside int32, and the window edges in `Fill` and `Refill` are 64-bit. In C# and in the
+  first port, levels near both ends of int32 made `Fill` and `Refill` loop forever, or put the far end into the book as its
+  best. C# has reproduced and agreed both; they are proposed in §29.
+- **Fix to match C#:** a stock listing date must be exactly `yyyy-MM-dd`.
+
+Why: alignment with C# main. Tested side by side with C#'s own code:
+- Ten P66 streams of 100,000 records (five with chaos): identical after every record.
+- Every name, strike, decimal inverse, row byte and JSON line for every header type: identical.
+- DataTests, ExecutionTests and ToolsTests pass.
+
+Breaks: every instrument and position row layout and every symbol name. Deploy with C#, the Mirror and a rebuilt CmeServer;
+delete the position regions while the server is stopped, and rename the box's symbol-named files.
+
+---
+
+## Market by order in C++: `Data/MarketByOrder.hpp`, a port of C#'s `Data/MarketByOrder.cs` (report 2026-10-12 §28)
+
+- `Data/Tick.hpp`: `TickType` 8..12, `MarketByOrderAction`, `Order` (16 bytes) and the `MarketByOrder` wire header (40 bytes), as C#'s.
+- `Data/MarketByOrder.hpp`: `MarketByOrderBook` (full depth, queue order by arrival, keyed by priority id), `SideByPriceByOrder` and
+  `MarketByPriceByOrder` (the queue-free aggregation to price levels), with C#'s checks, messages and hooks.
+- `Tools/HashMap.hpp`: C#'s open-addressing map (no allocation once grown); `Tools::EnumName` in `Json.hpp`.
+- `Data/Main.cpp`: C#'s `MarketByOrderBookTest` ported, plus every refusal, both hooks and a map fuzz.
+
+Why: CME is to use it. Tested side by side with C#'s own code on 14 streams of 100,000 messages (5 valid, 9 with every invalid
+event mixed in): identical after every message. Also identical: JSON, layout and the map's slot order. DataTests passes at -O0 and
+-O3 -march=native, under bounds checking and under valgrind. Not ported: TickHistory's MBO file format, OwnOrderFilter and the
+simulator. Two C# defects the test found (a wrong-price Cancel corrupts the book; ApplySnapshot loses its hooks on a throw) are
+proposed in §28, and C++ matches C# until C# changes.
+
+---
+
+## Interop audit against C# `6ed75bc`; two C++ fixes (report 2026-10-12 §27)
+
+- `Provider/Client.hpp`: `OpenInstrumentDataSocket` drains and copies the server's book until no message arrived during the copy,
+  as C#'s `InstrumentFeed.Subscribe`. Before, a delta that arrived during the copy was applied twice and left a phantom quantity in
+  the C++ strategy's book until it restarted.
+- `Provider/Context.hpp`: `ClientContext::GetDirectoryPath` and `ServerContext::GetDirectoryPath` take the leaf name, as C#'s
+  `Path.GetFileName`, so a full or nested name names the same folder on both sides.
+
+The audit measured every shared layout, enum, region, ring exchange, JSON row and book stream on both sides; all match. Proposals
+for C# are in §27, among them a ring-protocol defect both languages share: a writer killed inside a wrap write. That fix waits for
+C#'s design, since both sides must change together.
+
+---
+
+## Profit is valued by PointValue; risk limit requests (C# `6ed75bc`, P57, P58, and the missed P49; report 2026-10-12 §26)
+
+- **P57** (`Data/Instrument.hpp`, `Execution/Order.hpp`, `Provider/Context.hpp`, `Provider/Server.hpp`): `InstrumentHeader` gains
+  `PointValue` @32, what a price move of 1.0 is worth in the contract's currency, and every field after `TickSize` moves by 8; still 128
+  bytes. Profit goes through `UsdPointValue()` (was `UsdMultiplier()`); `Multiplier` stays the contract size. Grains, livestock and
+  treasuries were 100× too big. Allocation refuses a future whose `PointValue` is not > 0.
+- **P49** (missed in November): `ExchangeFee` @81 and `ClearingFee` @89 added at P57's offsets. Inert: nothing writes or reads them.
+- **P58** (`Provider/Allocate.hpp`, `Provider/Context.hpp`, `Provider/Server.hpp`): `ControlType::RiskLimitRequest = 203`, the 41-byte
+  `RiskLimitRequest`, a new shared array `<server>/RiskLimitRequests`. A workspace asks for limits, a workspace approves or denies; the
+  server keeps one waiting ask per strategy and instrument and applies an answer only to the ask it copies.
+
+**Wire and deploy:** every `InstrumentHeader` offset after `TickSize` moves and a shared array is added. C#, C++, CME and every
+Mirror end go out together.
+**For CME, blocking:** CME's secdef builder must set `PointValue`. Until it does, a CmeServer built on this refuses every future.
+Where the numbers come from is the user's decision.
+
+Verified: HFT builds clean; ToolsTests, DataTests and ExecutionTests pass; the layout, the profit, the refusal and the request row pass
+against a real `ServerContext` under a throwaway Simulation name. `OnRiskLimitRequest` is not run.
+
+---
+
+## An instrument and a position are two requests; the server loads its positions at startup (C# `f0e69e1`, P54, P55, P56, report 2026-10-12 §25)
+
+- **P54** (`Provider/Server.hpp`): the ring message is written inside the book row's lock, on the book path and the trade path, so a
+  client copying the book never holds a change whose message is not yet on the ring.
+- **P55**:
+  - `AllocateType::Position = 102`, the 16-byte `AllocatePosition` admin message, `OrderRejectedReason::PositionNotAllocated = 7`.
+  - A new shared array, `PositionIdsByClientId`.
+  - Allocating an instrument is now its id, book row, header fields, product group, ring and the two instrument sets.
+  - The position, risk-limit and working-risk rows and the CoreGroup poll bit are made by `AllocatePosition`: the server's own rows
+    on an instrument's first position, then the client's, then strategy 0's.
+  - The order check, the transfer check and `OnClientOpened` read the position set.
+  - The C++ `Client` asks for a position for every instrument it gets.
+- **P56**: `Server::LoadPositions()` loads the server's own non-flat positions, then those of each stopped strategy whose last
+  position line names this server. Such a strategy is given a Detached client id. The call throws after loading the rest if a file
+  names an unlisted symbol. The strategy's instrument is allocated with its admin reply (C# `f0e69e1`): Logging's tap names the
+  client's fill and position files from it, and without it they were written as `UnknownSymbol_<id>`.
+
+**Wire and deploy:** a new admin message and a new shared array. The server, both Mirror ends and every client go out together. A C#
+client built after P55 waits for ever on a server without it.
+**For CME:** `CmeServer` must call `LoadPositions()` at startup, after the headers are published and before `Connect()`.
+**Open:** a flat strategy that stays running through a server restart gets its instruments back from `LoadInstruments` but not its
+position, so its orders are refused with `PositionNotAllocated` until it restarts (asked in the report).
+
+Verified: HFT builds clean; ToolsTests, DataTests and ExecutionTests pass; the allocation rules pass against a real `ServerContext`
+under a throwaway Simulation name. `LoadPositions` end to end and the admin round trip are not run.
+
+---
+
 ## A trade moves the book; `Trade` is one message with levels (C# `ceb228c`, P53, report 2026-10-12 §24)
 
 - `Data/Tick.hpp`: `Trade` is variable length, `[ TickHeader | Direction | LevelsCount | levels ]`, 37 + 8n bytes. The 64-byte one-price

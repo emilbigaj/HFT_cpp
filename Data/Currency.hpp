@@ -29,7 +29,25 @@ namespace Data
 		NZD = 11,
 		MXN = 12,
 		ZAR = 13,
+		USDT = 14,   // crypto settlement and quote assets (see Spec.md "Perpetuals"): each needs its .exchangerate file like any currency
+		USDC = 15,
+		BTC = 16,
+		ETH = 17,
+		CNY = 18,    // onshore yuan: the economic calendar's China releases; no instrument pays in it yet
+		All = 255,   // the economic calendar's event that moves every currency (OPEC, G20); never an instrument's or a rate's
 	};
+}
+
+// Why here, before any use: Currency::All (255) sits outside magic_enum's default [-128, 128) reflection range; FromString and the JSON name it
+template <>
+struct magic_enum::customize::enum_range<Data::Currency>
+{
+	static constexpr int min = 0;
+	static constexpr int max = 255;
+};
+
+namespace Data
+{
 
 	// One day's dollars for one unit of a currency, a line in <server>/ExchangeRates/<currency>.exchangerate.
 	struct ExchangeRate

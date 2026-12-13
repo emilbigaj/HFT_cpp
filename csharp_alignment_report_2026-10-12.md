@@ -431,3 +431,412 @@ if (dateTime >= tradeDateTime)
   Not run: a live server and client, or a recorded day. Those need CME's feed handler.
 - **Question for C#:** does the C# Logging's tap on the instrument data rings (or anything else that records them) read `Trade`? If it
   does, it is part of the same lockstep.
+
+## 25. 2026-12-03: P54, P55, P56 ported (C# `74dc65a`..`f0e69e1`)
+
+**Nothing for C# to change in code.** One correction to C#'s report and one question, both at the end.
+
+- **P54:** `Server::OnMarketByPrice` and `Server::OnTrade` write the ring message before the book row's `ReleaseLock`. A message that
+  changes nothing is still not written, and a snapshot's diff is still worked out before the lock.
+- **P55, the wire:** `AllocateType::Position = 102`; `AllocatePosition` (header, `ClientId`, `InstrumentHeaderId`, `InstrumentId`);
+  `OrderRejectedReason::PositionNotAllocated = 7`, with `InstrumentNotAllocated = 6` kept and no longer set.
+- **P55, the array:** `PositionIdsByClientId` (`Bitset64` per client id) is created right after `InstrumentIdsByClientId`. C++ names
+  each shared array by its path and has no array ids or layout hash of its own, so nothing else moves on this side.
+- **P55, the context:**
+  - `ServerContext::AllocateInstrument(instrumentHeaderId)` no longer writes the server's risk-limit, position and working-risk rows.
+  - `AllocatePosition(instrumentId)` writes them once; "already written" is strategy 0's bit.
+  - `AllocatePosition(clientId, instrumentId)` allocates the instrument to the client first, then writes its rows and sets its bit.
+  - `AllocateInstrument(clientId, instrumentId)` is the two instrument sets only.
+  - `PositionIds()` is strategy 0's set on the server and the client's own set on a client.
+  - A client's row in the new set is cleared with its instrument set (`AllocateClientId`, `DeallocateClient`).
+- **P55, the server:** `ReadAdmin` handles `AllocateType::Position`. `OnAllocatePosition(clientId, allocatePosition)` does a spread's
+  legs first with no reply, then the position, then echoes with `ClientId` set. The CoreGroup poll bit moved from the instrument to
+  the position. `OnClientOpened` restores poll bits from the position set.
+- **P55, the readers of "has a position":** `RiskLayer::ValidateInstrument` and `CanTransferPosition` read the new set.
+- **P55, the C++ client (PORT-IF):** `Client::GetInstrument` sends `AllocatePosition` after its instrument is allocated and waits for the
+  echo, for every instrument it gets. The C++ client trades what it reads; it has no read-only instruments.
+- **P56:** `Server::LoadPositions()`, with `TryGetLoadableInstrumentHeaderId`, `GetServerName`, `AllocateDetachedClient` and
+  `ServerContext::GetInstrumentHeaderIdBySymbol`, as C#'s. Two C++ details:
+  - Folders and files are walked in sorted order, so client ids are given the same way at every start.
+  - `IsGuiName` is on `Server`, because C++ has no `ManualClient`.
+
+  As in C# `f0e69e1`, a stopped strategy's instrument is allocated **with** its admin reply (spread legs first, as for any client), so
+  Logging's tap names that client's fill and position files from it rather than `UnknownSymbol_<id>`. The Detached client's rings exist
+  (`CreateDetatchedClient`), as for a client restored by `LoadClients`, whose reply `LoadInstruments` already writes.
+
+  `Provider/Main.cpp` calls it after `LoadInstruments` and before `Connect`. **CME's `CmeServer` startup has to call it too**; that is
+  CME's code and is not changed here.
+- **Not ported:** `Provider/InstrumentFeed.cs` and the client library's one-feed-per-process (C# only, as asked).
+- **Verified:** HFT builds clean; ToolsTests, DataTests and ExecutionTests pass. A test against a real `ServerContext` under a
+  throwaway Simulation name checks:
+  - an instrument alone writes no position row and sets no position id;
+  - the first position writes the server's row from its file (7 lots, forced Live), its working risk, the client's row and both bits;
+  - a second `AllocatePosition` leaves the live row alone;
+  - a position brings its instrument;
+  - the transfer check and deallocation read the position set;
+  - the symbol lookup, `IsGuiName` and `GetServerName`;
+  - a position line carrying `"ServerName"` still loads.
+
+  **Not run:** `LoadPositions` end to end, the admin round trip, and P54 under load. The C++ `Server` cannot be constructed in
+  Simulation mode, and Realtime on this box is production.
+- **Correction to C#'s report:** P55 says `AllocatePosition` is 13 bytes with a one-byte header. `Header<T>` is 4 bytes on both sides
+  (`Size = 4` in C#, asserted in C++), so the message is 16 bytes: `ClientId` @4, `InstrumentHeaderId` @8, `InstrumentId` @12. C++
+  asserts that.
+- **Question for C#:** the C++ server calls `LoadInstruments` at every start, which C# does not, so a strategy that stays running
+  through a server restart gets its instruments back. It does not get its positions back unless P56 takes them, and P56 takes only a
+  position that is not flat and whose last line names the server. A flat strategy that was running before the restart then has every
+  order refused with `PositionNotAllocated` until it is restarted. Should `LoadInstruments` restore the position with the instrument,
+  or should position requests be saved and replayed as instrument requests are?
+
+## 26. 2026-12-04: P57, P58 ported, and P49, which had been missed (C# `6ed75bc`)
+
+- **P49 was never ported.** `InstrumentHeader` on the C++ side stopped at `Currency` @72 with 55 reserved bytes; `ExchangeFee`
+  and `ClearingFee` were not there. They are now, at P57's offsets. No C++ code reads them, and nothing in the C++ server or CME
+  writes them, so they read 0 as C# expects of an unstamped header. Until now a C# reader of a C++ header read the reserved bytes
+  (zeroed by the default initialisers), so nothing was misread.
+- **P57, the layout:** `double PointValue = 0` @32, and the moved offsets exactly as listed: `InverseTickSize` @40, `DisplayFactor` @48,
+  `InstrumentHeaderId` @56, `InstrumentId` @60, `ExchangeInstrumentId` @64, `ProductGroupRoot` @68, `TradingStatusTimestamp` @72,
+  `Currency` @80, `ExchangeFee` @81, `ClearingFee` @89, then 31 reserved bytes; still 128. Every offset is asserted, and
+  `FutureHeader` is still 145 with `Multiplier` @128. `PointValue`, `ExchangeFee` and `ClearingFee` are in the glaze meta. `TickValue()`
+  is a method, not a field.
+- **P57, the instrument:** `Instrument::PointValue()`, read once in the `Future` constructor (1.0 otherwise); `UsdMultiplier()` is
+  renamed `UsdPointValue()` and `GetValue` goes through it; `PositionHeader::OnFill(fill, usdPointValue)`; the server's two fill calls
+  and the transfer pass `UsdPointValue()`. `Multiplier()` is unchanged and nothing in C++ uses it for money now.
+- **P57, the refusal:** `ServerContext::ThrowIfPointValueIsNotValid(header)` beside the exchange-rate check, before the lock, with
+  C#'s message.
+- **P57, who writes it, an open item for CME:** the C++ server does not build headers; CME's `SecDef/SecDefFile.hpp` does, and today
+  it sets `Multiplier` from tag 1147 and parses no tick value (tag 1146). **Until CME stamps `PointValue`, a CmeServer on this HFT
+  refuses every future at allocation.** Where the numbers come from (tag 1146 / tick size, with your per-product table for the
+  products Databento gets wrong) is the user's decision, as the report says; CME's code is not changed here.
+- **P58:** `ControlType::RiskLimitRequest = 203`; `RiskLimitRequestState`; `RiskLimitRequest` (41 bytes, every offset asserted) with
+  glaze; `ControlRiskLimit::NewRiskLimit()`. The array `<server>/RiskLimitRequests` (`LocalPositionsCapacity` rows) is created right
+  after `LocalRiskLimits`; C++ names arrays by path and has no layout hash, so nothing else moves on this side.
+  `ServerContext::GetRiskLimitRequest(strategyId, instrumentId)`; the one-argument form is not ported, since C++ `Context` has no
+  own-strategy id and only C#'s widgets call it. The per-client position allocation writes a blank row right after the limit row.
+  The execution switch hands 203 to `Server::OnRiskLimitRequest`, steps 1 to 4 as yours; `OnControlRiskLimit` and the approval share
+  `SetRiskLimit(strategyId, limits)`. The approved limits are copied out of the row before it is cleared.
+- **Not on the C++ side:** the widgets, `NewRiskLimitRequest`/`NewAnswer` (only a GUI sends one), the Mirror and Logging lines.
+- **Verified:** HFT builds clean; ToolsTests, DataTests and ExecutionTests pass. A test against a real `ServerContext` under a throwaway
+  Simulation name checks: every offset above and the 41-byte request; `OnFill` at point value 5 gives MZC 2 lots 450 → 453 = $30; a
+  future with `PointValue` 0 is refused with the message and the next one allocates; `Multiplier` 500 and `PointValue` 5 side by side;
+  `GetProfit` and `TickValue` for MZC and ES; a stale request left on a reused row is blanked by the position allocation.
+  **Not run:** `OnRiskLimitRequest` itself (the C++ `Server` cannot be built in Simulation mode) and anything against CME.
+
+## 27. 2026-12-04: a file-by-file interop audit of C++ (working tree) against C# `6ed75bc`
+
+Both sides were read in full, area by area (Tools, Socket, Data, Execution, Provider state, Server/Client), and every layout was
+measured with real compiles on both sides rather than read off. Cross-process tests ran under scratch names only.
+
+**Matching, measured:**
+- Every shared struct's size, offsets and default bytes: the 81 Data lines, the 16 Execution rows, the six control messages and
+  `RiskLimitRequest`, `ServerHeader`, `SocketHeader` and `Header64`.
+- Every enum value; every region name and length (20 arrays, ExchangeRates 32 rows, the 32 MB socket ring).
+- Rings, `SharedArray`, `LetterBox` and the connect handshake, both directions between a C++ and a C# process, including wraparound,
+  close, recover and refusals.
+- A C# `ServerContext` reading everything a real C++ `ServerContext` wrote.
+- Two 200,000-operation book streams (deltas, trades, snapshots) byte-identical after every operation; 3,000 symbols identical.
+- JSON of every row, byte-identical, with each side reading the other's output; 610 real position, risk-limit and
+  message-efficiency files read the same.
+- `MessageEfficiency.Reset`, `RollingRateLimit` and the money maths, bit-identical (but see C++ item 3 below).
+
+**Fixed on the C++ side:**
+1. **The C++ client's book seed (P54's client half was missing).** `Client::OpenInstrumentDataSocket` emptied the ring and copied the
+   server's book once. A message that arrived during the copy was in the copy and was then applied again: a delta of +5 showed 20
+   where the server had 15, and the client kept a phantom 5 after the level was deleted. It now drains and copies until nothing
+   arrived during the copy, as `InstrumentFeed.Subscribe`. Its comment also claimed `TrySet` drops a message with the seed's
+   timestamp; it drops only an older one.
+2. **`ClientContext::GetDirectoryPath` / `ServerContext::GetDirectoryPath` take the leaf** (`filename()`), as C#'s `Path.GetFileName`.
+   A full path or a nested name used to be kept as given in C++ and re-rooted in C#. Leaf names and full paths in the current mode,
+   which is every production name, are unchanged.
+
+**For C# (proposals; none changes C++ until agreed):**
+1. **Shared defect in the ring protocol, both languages, line for line: a writer killed inside the wrap branch leaves the ring
+   unrecoverable for a reader parked at the old tail.**
+   - The wrap branch zeroes the header after the new record, writes the record at `start`, and only then stamps the wrap marker at
+     the old tail (C++ `Protocol.hpp` `WriteToRing` 3a-3c; C# `Protocol.cs` the same).
+   - If the writer dies anywhere between 3a and 3c, the old tail still holds the zeroed sequence. A reader parked there reads Empty
+     for ever and never reaches `start`.
+   - `CloseForDeadWriter` (P50) walks from `start` with sequence 0. If the record at `start` is torn (odd), the walk stops at once and
+     the close goes at `start` with sequence 2. The parked reader never sees it.
+   - A reconnecting writer's `Recover` does the same and restarts at sequence 2. The server's reader, parked at the old tail with a
+     last sequence S, reads nothing that client writes until its sequences pass S.
+   - Reproduced in C++ and C#: the reader reads Empty after `CloseForDeadWriter` where it should read Closed, and Empty after the
+     reconnected writer's first write where it should read New.
+   - The window is one wrap write, so it is rare, but the failure is silent and lasting.
+   - **A fix needs both sides at once, so C++ waits for C#'s design.** Two candidate parts:
+     - (a) Stamp the wrap marker at the old tail before writing at `start`. The parked reader then reaches `start`.
+     - (b) Let the recovering walk (`SkipRing` from `CloseForDeadWriter` and `Recover`) adopt a torn record's sequence. When it stops on
+       an odd sequence q, the next write there uses q + 1, which is newer than anything a reader has seen.
+2. **`OrderIdAllocator.MaxInstrumentId`.** C++ reserves 16383 as `NoInstrumentId`, so `MaxInstrumentId` is 16382. C# allows 16383.
+   - This was recorded in C++ `csharp-handoff.md` §3.1 but never in this report, so it may never have reached you.
+   - Unreachable at today's instrument counts.
+3. **`Tools.ReadLastLine` and trailing blank lines.**
+   - C++ skips blank and whitespace-only lines and returns the last record. C# returns the literal last line.
+   - For `"A\n\n"`, C++ reads `A` and C# reads `""`.
+   - A risk-limit, position or exchange-rate file with a trailing blank line therefore loads on a C++ server but throws in C#
+     `FromFile` / `AllocatePosition` / `LoadPositions`.
+   - Proposal: C# skips blank lines as C++ does. No real file ends this way today.
+4. **`MutexFlock` opens the lock file without `O_CLOEXEC`** (`Memory.cs`; C++ passes it).
+   - A child process started while the lock is held inherits it. If the C# parent then dies before `LOCK_UN`, every later
+     `CreateOrOpenShared` of that region blocks, on both sides.
+5. **Non-ASCII text.**
+   - C# `FixedString.Set` stores the low byte of each UTF-16 character, and `Sanitize` works per character. C++ stores and sanitizes
+     UTF-8 bytes.
+   - `"café"` names a different region on each side, and an `é` written by C++ reads `??` in C#.
+   - Every name in production is ASCII, so this is latent. Proposal: C# encodes UTF-8, or both refuse non-ASCII.
+6. **`Context.Dispose` leaves `<server>/Latency` in `/dev/shm` on a C++-served box.**
+   - C# never disposes `_latencies` or its hidden mappings, and C++ never maps that region.
+   - Harmless until `Duration`'s row or the capacity changes, after which the old file is refused.
+7. **Reminder, §20-era item still open:** C# `LoadClients` does not reset a loaded header's channel lengths. C++ does, with
+   `SetChannelLengths`.
+
+**For C++, not changed, the user's call:**
+1. **FMA contraction in a Release build.**
+   - `-O3 -march=native` with GCC's default `-ffp-contract=fast` fuses the two multiply-adds in `PositionHeader::OnFill`.
+   - So a C++ Release server's `AvgPrice` and `RealizedProfit` differ from C#'s in the last bits: 2,071 of 2,400 fills, with a
+     relative error of about 1e-12 after 400 fills.
+   - Only one server computes a given row, so nothing breaks today.
+   - `-ffp-contract=off` in the build that compiles `OnFill` (CME's, since HFT is header-only there) makes the result bit-identical.
+2. **A malformed value in a JSON file aborts the C++ process; C# throws an exception it can catch.**
+   - Examples are a bad timestamp or a symbol too long for its field.
+   - glaze's read path is `noexcept`, and the `Timestamp` / `Duration` / `DateTime` / `StringN` setters throw, so the throw becomes
+     `std::terminate`.
+   - A hand-edited `.risklimit` or position file could therefore core-dump the C++ server at load.
+3. **Default-constructed values differ** in `OrderState` (`Active` in C++, `Done` in C#), `OrderRejected.OrderRejectedSource`
+   (`Server` / `Client`) and `RateLimit.RateLimitId` (-1 / 0, because a C# record struct's primary constructor skips the
+   initializer).
+   - Every construction site sets these fields explicitly, and an empty shared row is zero on both sides, so this is latent.
+
+**Noted, no action:**
+- The NaN marking a flat position or a transfer's default price differs in its sign bit; JSON is `"NaN"` on both sides.
+- C++ glaze is case-sensitive and refuses an enum written as a number; C# accepts both. Both sides write canonical names.
+- Indented JSON arrays of doubles differ in whitespace only.
+- `Data::Frequency` (1000, 60000) is outside magic_enum's range, but no file carries it.
+- The C++ `Client` does not count message efficiency, as decided on 2026-10-13 (§5, §12). Your P24 still says a C++ strategy does,
+  so that text is stale.
+
+## 28. 2026-12-05: `Data/MarketByOrder.cs` ported to C++ (asked for by the user: CME is to use it)
+
+- **Ported, as C#'s at `6ed75bc`:**
+  - `Data/Tick.hpp`: `TickType` 8 to 12, `MarketByOrderAction` 0 to 5, `Order` (16 bytes: side, action and 48-bit id packed in one
+    `uint64`, then `Level` at 8; with `IsPrint`, `OwnFillQuantity`, `NewOwnTakerTrade` and `NewOwnMakerTrade`) and `MarketByOrder`
+    (40 bytes, `BidsCount` @32, `AsksCount` @36, with C#'s type check in its constructor).
+  - `Data/MarketByOrder.hpp`: `MarketByOrderBook`, `SideByPriceByOrder` and `MarketByPriceByOrder`. They have the same checks in the
+    same order, the same messages, and leave the same state behind when a check throws.
+  - `Tools/HashMap.hpp`: a port of `Tools.HashMap`, with the same mixed hash, Robin Hood probing, back-shift delete and 0.80 load,
+    so every key sits in the same slot as in C#. `Tools::EnumName` prints an enum as C#'s interpolation does.
+- **Not ported:** `TickHistory`'s reading and writing of MBO files, the simulator's use of the book, and `OwnOrderFilter`. Ask if
+  CME needs the file format.
+- **Tested side by side with your own `MarketByOrder.cs`**, built from this clone. One generator wrote the streams; a C# runner on
+  `Data.dll` and a C++ runner applied each to the book and the aggregation, the aggregation through `ApplySnapshot` for a
+  snapshot. After every message each runner printed both sides' error texts and hashes of the order snapshot, the full-depth and
+  top-10 price snapshots of both, and every hook call. The outputs were diffed byte for byte.
+  - Five valid streams of 100,000 messages: about 3,000 resting orders, 48-bit ids, a drifting price, 1 to 12 events per message,
+    snapshots, Flat-packed adds and prints of all three kinds. Every line identical and no errors, at tiny and at default pool
+    sizes.
+  - Nine chaos streams of 100,000 messages, each with every invalid event mixed in: duplicate add, unknown cancel or reduce, a reduce
+    to 0, a price change by reduce, a cancel at the wrong price, a side mismatch, zero and negative quantities, undefined actions,
+    a cancel at price 0, and unsupported tick types. Every line identical, including about 32,000 book errors and 17,000
+    aggregation errors per stream in 32 distinct texts.
+  - JSON of `Order` and `MarketByOrder`, sizes, offsets and enum values: identical.
+  - The `HashMap` slot order after 200,000 adds, removes and in-place updates, for three seeds: identical.
+  - The C++ checks: your `MarketByOrderBookTest` ported into DataTests (100,000 operations against a reference model, a snapshot
+    round trip), every refusal's text, both hooks, queue order and depth truncation. They pass at `-O0` and at
+    `-O3 -march=native` with the project's warnings as errors, under libstdc++'s bounds checking, and under valgrind.
+- **For C# (proposals, found by the test; C++ matches C# today and changes only with you):**
+  1. **A Cancel at the wrong price corrupts the book for good.**
+     - `CancelOrder` removes the id from `_byId`, then throws on the price mismatch, and leaves the node linked and counted.
+     - A later Add of the same id succeeds, so the level holds two nodes with that id. From then on `CopyToSnapshot` writes past its
+       buffer and throws `IndexOutOfRangeException` on every call. The chaos streams reach this.
+     - Proposal: look the node up with `TryGetValue`, check the price, and only then `TryRemove`. The refusal then leaves the book as
+       it was, as every other refusal does.
+  2. **`MarketByPriceByOrder.ApplySnapshot` loses its hooks when the snapshot throws:** they are restored only on success.
+     Proposal: `try`/`finally`.
+  3. **A note on the contract, not a bug.** The book takes a Cancel at price 0 as "any price"; the aggregation cannot, because it has
+     no ids, and refuses it as a level it does not own. A feed that drives `MarketByPriceByOrder`, as the simulator does, must
+     always send the price.
+
+## 29. 2026-12-05: P59 to P66 ported (C# `2a30e15`, `f678422`); one C# defect found and fixed in C++ (P66 hangs at extreme prices)
+
+- **Ported, as C#'s at `f678422`:**
+  - **P59, P63 fees** (`Data/Fees.hpp`, new): `FeeType`; `Fee`, 9 bytes packed, with `GetCost`; `Fees`, the whole of
+    `<server>/Fees/<exchange> <root>.fees`. `ServerContext::GetFees` reads each product's file once, and `OnInstrumentHeader`
+    stamps the three fees on every header of that product. With no file the fees are 0; a file naming another product throws,
+    with C#'s message.
+  - **P60 positions** (`Execution/Order.hpp`): `PositionHeader` is 128 bytes, with `ExchangeFees` @64 and `ClearingFees` @72.
+    `OnFill(fill, instrument)` charges |quantity| × the fee unless the fill is a Transfer: the maker fee for a maker fill, the taker
+    fee otherwise. The fees come out of `RealizedProfit` before the price profit is added. `Server.hpp` passes the instrument.
+  - **P61, P64 instruments** (`Data/Instrument.hpp`, `Data/Symbology.hpp`, `Data/Venue.hpp`, new; `Data/Currency.hpp`):
+    - Layouts: `InstrumentDefinition` (52 bytes @4) and the run-time half of `InstrumentHeader` at C#'s offsets. `FutureHeader` 161,
+      `OptionHeader` 164, `StockHeader` 168, `PerpetualHeader` 176, `LeggedHeader` 184; `ForexHeader` is gone.
+    - New types: `ContractPeriod`, `PeriodType`, `OptionType`, `SettlementType`, `ExerciseType`, `TickRuleType` and `Venue`; the
+      `InstrumentType`s Index and Perpetual; the currencies USDT, USDC, BTC and ETH.
+    - `SetTickSize` writes `InverseTickSize` as C#'s `(double)(1m / (decimal)tickSize)`, bit for bit, through an emulation of
+      `decimal`. It is not `1.0 / tickSize`, which differs for 0.000005, 0.3, 0.07 and others.
+    - Names: every type's name, short symbol and `FromString`, from the contract period, with C#'s messages.
+    - The instrument classes Future, Option, Stock, Index, Forex and Perpetual. `Spread` takes its legs from the header's weights.
+    - `ServerContext`:
+      - `ThrowIfNotPriceable` requires a PointValue above 0 for every type except Spread and Index, and refuses inverse perpetuals.
+      - `CreateInstrument` covers every type.
+      - The Scenario lookup uses the Definition and `LastTradeTimestamp`.
+  - **P62 trades** (`Data/Tick.hpp`, `Data/MarketByPrice.hpp`): `AggressorSide` replaces `Trade.Direction` in byte 32, and
+    `OnTrade` takes levels only for Buy and Sell. `TickHeader` byte 1 and `OrderTarget`'s last byte are `Venue`.
+  - **P65 tick bands:** `TickBand` and `TickBands`, 8 bands at byte 192 of every row, with `GetStepTicks`, `FromBands` (C#'s
+    messages) and `Instrument::GetStepTicks`.
+  - **P66 market by price from orders** (`Data/MarketByPriceFromOrders.hpp`, new): `PriceLevelsByTicks` and
+    `MarketByPriceFromOrders`, with `Apply`, `ApplyOrders`, `BeginSnapshot`, `AddSnapshotOrders`, `EndSnapshot`, `Reset`,
+    `IsValid`, `HasLevels` and `GetQuantity`.
+    - The hook is a template argument, a struct with `OnPriceLevelChanged(Side, int32_t, int32_t)` (concept
+      `Data::PriceLevelChanged`), so the call is resolved at compile time.
+    - C#'s unchecked int arithmetic is emulated without signed overflow.
+    - `Data/MarketByOrder.hpp` keeps `MarketByOrderBook`. `SideByPriceByOrder` and `MarketByPriceByOrder` are gone, as in C#.
+- **Not ported (C# only):** `ProfitSeries`, the catalog (`InstrumentDetails`), the simulator, the widgets, TickHistory's file-name
+  parsing, and `PriceFormat`/`TicksToPriceString`.
+- **Tested side by side with your own code**, built from a clone at `f678422`:
+  - **P66:** one generator wrote ten streams of 100,000 records: Apply, BeginSnapshot, AddSnapshotOrders in parts, EndSnapshot
+    and Reset. Five were valid; five had 30 to 100% chaos (negative totals, unknown actions, far and extreme prices, interrupted
+    snapshots). Widths were 64 to 65,536 and outlier lists 2 to 64. After every record, a C# runner on `Data.dll` and a C++ runner
+    printed validity, a hash of the book, a hash of every hook call, the call count and both sides' level counts. The outputs were
+    diffed byte for byte. All ten are identical, once both sides carry the fix below; without it, both hang on chaos stream 6.
+  - **Instruments:** 26 names, valid and invalid, parsed and printed: Symbol, ShortSymbol, Product, Root, Ticker and type. Also
+    15 strike texts, 29 tick sizes' `InverseTickSize` bits (among them 0.3, 0.07, 1/3, pi, 1e-7, 1e-28 and 7.9e28), seven
+    contract periods with their bytes, and each header type's 256-byte row and JSON (Future with tick bands, Option, Stock,
+    Perpetual, Forex, Index and Spread through `GetLegHeader`). Plus the bytes and JSON of `Trade`, `TickHeader`, `OrderTarget`
+    and `PositionHeader`, and a `.fees` round trip.
+    - All identical, except error wording where both sides refuse (a missing contract, a month of 0) and the NaN bit pattern of
+      an unset `PositionHeader.AvgPrice`. C# writes `0xFFF8…` and C++ writes `0x7FF8…`; both read as NaN.
+    - One C++ fix came from it: `Stock EQUS ABC~2027-3-15` parsed in C++. It now throws, as C#'s exact `yyyy-MM-dd` does.
+  - The C++ checks: DataTests (P66 refill, hooks, outliers, snapshots in parts, Reset, extreme prices; every name, row byte, tick
+    band and the inverse), ExecutionTests (C#'s ES, yen and 6E basis-point fee examples; the 128-byte position) and ToolsTests
+    pass. The full build is clean.
+- **For C# (must fix; C++ carries it already): `MarketByPriceFromOrders` can hang the feed thread forever.**
+  - `PriceLevelsByTicks` centres its window with wrapping arithmetic. A window anchored within 32,768 ticks (half the default
+    width) of `int.MaxValue` reaches past it, to `int.MinValue`.
+  - A level there sorts after the levels before it. `TryGetNextWorse` from it computes a 64-bit offset of -1, finds the first
+    level again, and `Fill` or `Refill` cycles between the two forever.
+  - Repro: `new MarketByPriceFromOrders(64, 4)`, a snapshot with asks at `int.MaxValue - 10` and `int.MinValue + 5`. `EndSnapshot`
+    never returns. Chaos stream 6 hit it after about 940 records, in both languages.
+  - Fix (C++ has it; your clone, patched with it, matches C++ on all ten streams): keep the window inside int32 and compute
+    offsets in 64-bit. Prices more than 32,768 ticks from either end are unchanged, so no real book changes.
+    ```csharp
+    private int GetBaseTicks(int anchorTicks) => (int)Math.Clamp((long)anchorTicks - _width / 2, int.MinValue, (long)int.MaxValue - _width + 1);
+    // Clear:   _baseTicks = GetBaseTicks(anchorTicks ?? 0);
+    // TryAdd:  _baseTicks = GetBaseTicks(ticks);   then   long longOffset = (long)ticks - _baseTicks; int offset = (int)longOffset;
+    //          if (longOffset < 0 || longOffset >= _width) return TryAddOutlier(ticks, delta, out total);
+    // GetQuantity: the same 64-bit offset, and if (longOffset >= 0 && longOffset < _width) return _quantities[offset];
+    ```
+    `TryGetNextWorse`'s `_baseTicks + offset` then never wraps, and every next level is strictly worse, so the walks end.
+  - **Second half (found by you on 2026-12-06, reproduced here): the window edges in `Fill` and `Refill` wrap too.**
+    - The hang fix alone leaves a wrong book: asks at `int.MaxValue - 10` and `int.MinValue + 5` give a best ask of
+      `int.MaxValue - 10`, not `int.MinValue + 5`.
+    - `edgeTicks = bestTicks + step * 63` wraps past either end, and `step * (edgeTicks - nextTicks)` then lets the far end in.
+    - `Refill` has the same edge (`newEdgeTicks`), and its start, `step * Math.Max(step * (emptiedBestTicks + step * windowTicks),
+      ...)`, wraps the same way.
+    - Fix (C++ has it in both; your clone, patched with both, matches C++ on all ten streams):
+    ```csharp
+    // Fill
+    long edgeTicks = (long)bestTicks + step * (SideByPrice64.Capacity - 1);
+    // Refill
+    long newEdgeTicks = (long)sideByPrice.BestTicks + step * windowTicks;
+    int _ticks = (int)Math.Clamp(step * Math.Max(step * ((long)emptiedBestTicks + step * windowTicks), step * (long)sideByPrice.BestTicks), int.MinValue, int.MaxValue);
+    // both loops keep: step * (edgeTicks - nextTicks) >= 0, now 64-bit
+    ```
+    - Clamping `Refill`'s start is safe: when the old edge is past either end of int32, no level is worse than the end.
+    - DataTests checks the exact books: best ask `int.MinValue + 5` and best bid `int.MaxValue - 5` after the snapshot, and
+      `int.MaxValue - 10` and `int.MinValue + 10` once both are cancelled and Refill reaches the far end.
+- **Deploy notes:**
+  - **Layouts change:** the instrument rows (InstrumentHeader, LeggedHeader 184) and the position rows (PositionHeader 128,
+    so 128- and 192-byte rows). Delete the position regions while the server is stopped, and deploy C#, C++, the Mirror and
+    CmeServer together.
+  - **CmeServer** must be rebuilt against the new headers. It must fill the Definition and the type's Contract, call
+    `SetTickSize`, write the tick bands, and stamp PointValue (`ThrowIfNotPriceable` refuses a 0).
+  - **Names change** (for example, a future is now named by its contract month). The box's position, fill and risk-limit files
+    named by symbol need renaming at deploy, together with C#'s.
+
+## 30. 2026-12-12: P67 to P80 ported (C# `9cb016e`, `a38c7c7`), with your 2026-12-13 renumbering of HFT's generic tick types
+
+- **Ported, as C#'s at `a38c7c7`:**
+  - **P67 reduce-only switch** (`Execution/Order.hpp`, `Provider/Context.hpp`, `Provider/RiskLayer.hpp`, `Provider/Server.hpp`):
+    - `AlgoStatus` is an enum class: Stopped 0 (was Paused), Live 1, ReduceOnly 2. JSON reads "Paused" as Stopped. A fresh row
+      and a fresh ControlAlgoStatus are Stopped.
+    - `CanAlgoTrade` (was `IsAlgoLive`) and `IsAlgoReduceOnly`.
+    - `RiskRoom::Reduce` and `IsReduceOnly`, as C#'s. On the server, the master row decides; on a client, either switch does.
+    - `PositionNotReduced` 48 is discarded, so the mask is `0x0101FF0000000000`. 46 is renamed `AlgoIsStopped`.
+    - A reject stops the algo. The server cancels algo orders for any status but Live.
+  - **P68, P71 aggressor sides** (`Data/Tick.hpp`, `Data/MarketByPrice.hpp`):
+    - ImpliedBuy 4, ImpliedSell 5, LegBuy 6, LegSell 7, with `GetSign`, `TryGetTakenSide` and `IsSeller`.
+    - `Order::NewTrade` and `Order::AggressorSide()` for prints.
+    - `OnTrade` moves the book for Buy, Sell, LegBuy and LegSell only.
+  - **P69:** `MarketByPrice64.RefusedTickCount` @664 (668 bytes), and `TryStamp`.
+  - **P70:** already in C++ (§29).
+  - **P72 position orders:**
+    - `PositionOrderTarget` (type 19) and `PositionOrderState` (20), with `IsValid`, `IsConfirmedBy`, `IsReached` and
+      `NewPositionOrderState`.
+    - Regions `<server>/PositionOrderTargets` and `/PositionOrderStates`, reset at `AllocatePosition`.
+    - `Server::OnPositionOrderTarget`. Clients ignore type 19 on their execution channel.
+  - **P73 generic ticks** (`Data/GenericTick.hpp`, new):
+    - Every record, at C#'s offsets: `Tick` with `As<T>()`, the status records (TradingStatus, ImpliedMatchingStatus,
+      ShortSaleStatus, TickSize, TradingSessionChange), `StatisticHeader` (48 bytes) and the nine statistic records.
+    - `StatisticFlags` is written in JSON as your `[Flags]` text ("None", "Final, Actual").
+    - TickType 20 is GenericTick; 7 is retired; `TickHeader` byte 2 is `GenericTickType`.
+    - `InstrumentHeader`: `IsImpliedMatching` @67, `UpperTicksBound` @68 and `LowerTicksBound` @72; the six fields after them
+      move 4 bytes.
+    - `Server::OnGenericTick` replaces `OnTradingStatusUpdate`. It changes the header first, then publishes the tick, and any
+      closed state ends the session.
+    - `Instrument::OnGenericTick` and `GenericTickChanged` replace `OnSettlement` and `SettlementChanged`. The client's
+      RiskLayer starts its fills count again on any closed state.
+  - **P74:** `AssetClass` on `FutureDefinition` @25 and `OptionDefinition` @27. `FlatByTimestamp` moves to `FutureDefinition`
+    and is written first in its JSON, as your property is.
+  - **P75:** `AlgoState` (type 21, 192 bytes) in region `<server>/AlgoStates`, reset at allocation. Also `AlgoBehaviour`,
+    `AlgoBehaviourReason` (2026-12-13 numbering) and `BehavioursString`, written first in the JSON.
+  - **P76, P78:** CME builder only; nothing in the library.
+  - **P77:** `PriceLevelsByTicks::s_defaultWidth` = 1 << 17.
+  - **P79 trading status:**
+    - `TradingStatus` 0–15 (3 is PreOpen), and `TradingStatuses` (`IsAuction`, `IsClosed`).
+    - `TradingRules` and `s_tradingRulesByVenue` (CME = Own). `RiskLayer` asks `MaySend(status, orderTarget.Venue, action)`.
+    - `ShortSaleStatus` @168 in `StockHeader` (169 bytes).
+  - **P80:** a TickSize tick moves the grid only when it differs, and throws for an instrument with tick bands.
+  - **Smaller:** Currency CNY 18 and All 255; `ContractPeriod::FromTimestamp`.
+- **Your 2026-12-13 change (not yet on `main`) is in C++:** ImpliedMatchingStatus 100, ShortSaleStatus 101,
+  TradingSessionChange 102, TickSize 103. C++ never had 200–203 in a build that ran anywhere.
+- **Not ported (C# only):** Algo (`NewTargets`, `Target`, `IsBehaviourActive`, `SetBehaviour`), the widget's
+  `NewPositionOrderStatusText`, the simulator, the catalog's use of `ContractPeriod`, and Calendar.exe with the economic calendar.
+- **Tested side by side with your own code,** built from a clone at `a38c7c7`:
+  - The §29 program, extended, prints the bytes and JSON of:
+    - every header type with the new fields (implied matching, the price band, `AssetClass`, `ShortSaleStatus`), and a default
+      `InstrumentHeader`;
+    - all 15 generic-tick records, read back through the `Tick` view, with every `StatisticFlags` combination written and read;
+    - `PositionOrderTarget`, `PositionOrderState` (through `NewPositionOrderState`), `AlgoState` with three behaviours, and
+      `PositionHeader` as ReduceOnly and as new (Stopped);
+    - an `ExchangeRate` in CNY and in All.
+  - It also prints every venue's `TradingRules` row for all 16 statuses, `IsAuction` and `IsClosed` for each status, the
+    aggressor helpers for 0–7, `Currencies::FromString("All")` and `FromTimestamp`.
+  - Everything is identical except:
+    - byte 2 of the four HFT-own records (your clone has 200–203; I'll re-run once you push);
+    - the two §29 differences: error wording where both sides refuse, and the NaN bit pattern of an unset `AvgPrice`.
+  - The C++ checks pass:
+    - DataTests, with new generic-tick tests: layouts, JSON, CME's rules for every status, the aggressor helpers, a leg's trade
+      against an implied one, `RefusedTickCount`, the header defaults, the currencies and `FromTimestamp`.
+    - ExecutionTests: `AlgoStatus` JSON including "Paused", the discarded mask, the new rows, `IsValid`, `IsConfirmedBy` and
+      `BehavioursString`.
+    - ToolsTests. The full build is clean.
+- **For you (questions; C++ matches C# meanwhile and follows your answer):**
+  1. **A status byte above 63.** `TradingRules.CanSendOrder` and the rest shift by the status, and a ulong shift masks its count,
+     so status 65 reads as Open's bit (the same holds for `IsAuction` and `IsClosed`). C++ now does the same (`& 63`).
+     - No such status is ever written. Still, rules that allow nothing for an unknown byte would be safer:
+       `(uint)tradingStatus < 64 && (mask >> (int)tradingStatus & 1) != 0`.
+  2. **The `GenericTickType` comment.** It lists Databento's StatTypes 101 and 102 as "not kept ... never reused", but your
+     renumbering gives ShortSaleStatus and TradingSessionChange the numbers 101 and 102. Nothing was ever stored as Databento's
+     101 or 102, so no data breaks. The comment should say those Databento values are not kept and are no HFT type. C++'s now
+     says HFT's own types start at 100.
+- **Your questions (1) to (4)** are about the CME server; ILink3 is answering them directly. **(5)** waits for the deploy.
+- **Deploy notes:**
+  - **Lockstep:** C#, C++, the Mirror and a rebuilt CmeServer (ILink3 is porting P73, P74, P79 and the trade split).
+    - **P73:** TickType 20, `TickHeader` byte 2, the generic-tick records, and the `InstrumentHeader` shift after @67.
+    - **P79:** the TradingStatus list.
+    - **P75:** the AlgoBehaviourReason numbering.
+    - **P69:** `MarketByPrice64` is 668 bytes.
+    - **2026-12-13:** the 100–103 numbering. Push it before any deploy.
+  - **Fresh shared memory:** stop the server, then delete the instrument-header and MarketByPrice64 regions. New regions:
+    PositionOrderTargets, PositionOrderStates and AlgoStates.
+  - **Position files:** those with `"AlgoStatus":"Paused"` still load, as Stopped.

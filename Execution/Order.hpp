@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <cmath>
 #include <algorithm>
+#include <array>
+#include <stdexcept>
+#include <string_view>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -32,6 +35,67 @@ namespace Execution
 		RiskLimit = 16,
 		WorkingRisk = 17,
 		MessageEfficiency = 18,   // a MessageEfficiency row the server posts on its audit channel at a session's close and at shutdown
+		PositionOrderTarget = 19, // a client's PositionOrderTarget, and the server's row of it
+		PositionOrderState = 20,  // an algo's PositionOrderState row
+		AlgoState = 21,           // an algo's AlgoState row; never on a channel
+	};
+
+	// What kind of order a PositionOrderTarget is. In the row: never renumber.
+	enum class PositionOrderType : uint8_t
+	{
+		Pegged = 0,   // a ladder pegged to ReferencePriceType, one tick closer to it each CreepInterval
+	};
+
+	// What a Pegged order is pegged to. In the row: never renumber.
+	enum class ReferencePriceType : uint8_t
+	{
+		Best = 0,   // the best price on the side the order trades
+		Mid = 1,    // the mid, rounded away from crossing
+	};
+
+	// The strategy's label for what its algo is doing, which an algo may act on: indexes in the AlgoState row, at most 16. Never renumber.
+	enum class AlgoBehaviour : uint8_t
+	{
+		Pull = 0,           // rests nothing, either side
+		PullBids = 1,
+		PullAsks = 2,
+		PullExits = 3,      // rests nothing that reduces the position
+		Widen = 4,          // quotes wider, both sides
+		WidenBids = 5,
+		WidenAsks = 6,
+		WidenEntries = 7,   // quotes wider on what adds to the position
+		WidenExits = 8,     // quotes wider on what reduces the position
+		ReduceOnly = 9,     // trades only toward flat
+		HedgeOnly = 10,     // trades only toward a flat net with its hedge
+		Wait = 11,
+		Creep = 12,         // steps toward its price a tick at a time
+	};
+
+	// Why a behaviour is on: bit positions in the AlgoState row, at most 64. Renumbered into groups on 2026-12-13: a reader on the
+	// 2026-12-09 numbering names the reasons wrongly, so C# and C++ deploy together (report 2026-10-12 P75, L19). Never renumber.
+	enum class AlgoBehaviourReason : uint8_t
+	{
+		// The strategy itself
+		Initializing = 0,
+		// The market
+		InvalidQuote = 1,
+		LiquidityGone = 2,
+		VolatilitySpike = 3,
+		BidAskForecast = 4,
+		DailyPriceBands = 5,
+		// The calendar
+		SessionOpen = 6,
+		SessionClose = 7,      // was EndOfSession
+		WeekClose = 8,         // was EndOfWeek
+		Holiday = 9,
+		FlatBy = 10,
+		// Scheduled events
+		EconomicEvent = 11,
+		ReportEvent = 12,
+		EarningsEvent = 13,
+		WeatherEvent = 14,
+		// Risk
+		DailyStopLoss = 15,
 	};
 
 	enum class TimeInForce : uint8_t
@@ -72,7 +136,8 @@ namespace Execution
 		StrategyIdNotValid     = 3,
 		StrategyIdNotAllocated = 4,
 		InstrumentIdNotValid   = 5,
-		InstrumentNotAllocated = 6,
+		InstrumentNotAllocated = 6,   // not set since 2026-12-03 (PositionNotAllocated is the stronger check); kept so an older record's reason 6 still has its name
+		PositionNotAllocated   = 7,   // the strategy has no position in the instrument, whether or not it reads it: ask for one
 
 		// ---- 10..19: Wrong Amend/Cancel orderheader (mismatch with existing) ----
 		ClientIdIsWrong        = 10,
@@ -103,8 +168,9 @@ namespace Execution
 		TargetIsActive         = 43,
 		TargetIsStale          = 44,
 		TooManyActiveTargets   = 45,
-		AlgoIsPaused           = 46,
+		AlgoIsStopped          = 46,   // was AlgoIsPaused
 		NotInSessionInFlight   = 47,   // NotInSession within RiskLayer::NotInSessionInFlightWindow of the status change: sent before the change was known
+		PositionNotReduced     = 48,   // a reduce-only switch is on and the order could grow the position or turn it over
 
 		// ---- 50..59: Risk and business limits ----
 		NotInSession           = 50,
@@ -528,8 +594,8 @@ namespace Execution
         }
 
 		// StateIsDone 40, CreateIsActive 41, CancelIsActive 42, TargetIsActive 43, TargetIsStale 44, TooManyActiveTargets 45,
-		// AlgoIsPaused 46, TooManyOrdersPerSecond 56: the same constant mask as C#.
-		static constexpr uint64_t OrderDiscardedMask = 0x0100FF0000000000ULL;
+		// AlgoIsStopped 46, NotInSessionInFlight 47, PositionNotReduced 48, TooManyOrdersPerSecond 56: the same constant mask as C#.
+		static constexpr uint64_t OrderDiscardedMask = 0x0101FF0000000000ULL;
 		inline static const Tools::Bitset64 OrderDiscarded = Tools::Bitset64(OrderDiscardedMask);
 
 		[[nodiscard]] bool IsDiscarded() const
@@ -656,7 +722,7 @@ namespace Execution
 		Execution::TimeInForce TimeInForce = Execution::TimeInForce::Day;
 		Execution::OrderTargetAction OrderTargetAction = Execution::OrderTargetAction::Create;
 		Execution::OrderStateStatus OrderTargetStatus = Execution::OrderStateStatus::Active;
-		uint8_t Reserved[1] = { 0 };
+		Data::Venue Venue = Data::Venue::Own;   // where the order goes; Own (0) is the instrument's own exchange, every future's
 
 		// The reject that refuses this target, for these reasons, from this source.
 		void NewOrderRejected(Tools::Bitset64 orderRejectedReasons, OrderRejectedSource orderRejectedSource, OrderRejected& orderRejected) const
@@ -684,12 +750,13 @@ namespace Execution
 				"OrderProfile", &T::OrderProfile,
 				"TimeInForce", &T::TimeInForce,
 				"OrderTargetAction", &T::OrderTargetAction,
-				"OrderTargetStatus", &T::OrderTargetStatus
+				"OrderTargetStatus", &T::OrderTargetStatus,
+				"Venue", &T::Venue
 			);
 		};
 	};
 
-	static_assert(sizeof(OrderTarget) == 52, "OrderTarget must be 52 bytes");
+	static_assert(sizeof(OrderTarget) == 52 && offsetof(OrderTarget, Venue) == 51, "OrderTarget must be 52 bytes, Venue its last");
 
 	inline void OrderState::NewInFlight(const OrderTarget& orderTarget, OrderState& orderState)
 	{
@@ -711,12 +778,170 @@ namespace Execution
 		return cancelOrderTarget;
 	}
 
-    enum AlgoStatus : uint8_t
-    {
-        Paused = 0,
-        Live = 1
-    };
+#pragma pack(push, 1)
+	struct PositionOrderState;
 
+	// A position a client wants one strategy's algo to trade to: the user's from a GUI today. Numbered and written only by the server
+	// (CoreGroup thread); read by the algo and the widget. One row per position, so one at a time (see Spec.md "Position orders").
+	// 64 bytes, packed. C++ has no algo, so the ladder it works (C#'s NewTargets) is not here.
+	struct PositionOrderTarget
+	{
+		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::PositionOrderTarget);   // @0: 4 bytes, the type in the first
+		Execution::OrderHeader OrderHeader;                                     // @4: a template OrderId; Seq +1 per accepted change and both timestamps = accepted at, by the server
+		Execution::PositionOrderType PositionOrderType = Execution::PositionOrderType::Pegged;   // @32
+		Execution::ReferencePriceType ReferencePriceType = Execution::ReferencePriceType::Best;  // @33
+		Execution::OrderStateStatus PositionOrderTargetStatus = Execution::OrderStateStatus::Done;   // @34: Active: the algo works it; Done: none (a cancel writes Done)
+		int32_t TargetPositionQuantity = 0;                                     // @35: signed
+		int32_t QuantityPerLevel = 0;                                           // @39: lots per level, the last level holding the rest
+		int32_t TicksFrom = 0;                                                  // @43: the nearest level's distance from the reference at acceptance
+		Tools::Duration CreepInterval;                                          // @47: one tick closer each interval, counted from OrderHeader.NicTimestamp
+		uint8_t _reserved[9] = {};                                              // @55..@63
+
+		// True when the algo could work it: a cancel always; a working target needs lots per level, a creep interval and a distance of
+		// 0 or more. The server drops any other.
+		bool IsValid() const
+		{
+			return PositionOrderTargetStatus == Execution::OrderStateStatus::Done
+				|| (QuantityPerLevel > 0 && CreepInterval.TotalNanoseconds > 0 && TicksFrom >= 0);
+		}
+
+		// True when the algo has seen this revision: the state has reached its seq.
+		bool IsConfirmedBy(const PositionOrderState& positionOrderState) const;
+
+		// True once the position stands at the target.
+		bool IsReached(int32_t positionQuantity) const { return positionQuantity == TargetPositionQuantity; }
+
+		// The algo's acknowledgement of this revision: its header, written now, with whether it still trades toward the target.
+		void NewPositionOrderState(OrderStateStatus positionOrderStateStatus, Tools::Timestamp now, PositionOrderState& positionOrderState) const;
+
+		std::string ToString() const { return Tools::Json::Serialize(*this); }
+
+		struct glaze
+		{
+			using T = PositionOrderTarget;
+			static constexpr auto value = glz::object(
+				"Header", &T::Header,
+				"OrderHeader", &T::OrderHeader,
+				"PositionOrderType", &T::PositionOrderType,
+				"ReferencePriceType", &T::ReferencePriceType,
+				"PositionOrderTargetStatus", &T::PositionOrderTargetStatus,
+				"TargetPositionQuantity", &T::TargetPositionQuantity,
+				"QuantityPerLevel", &T::QuantityPerLevel,
+				"TicksFrom", &T::TicksFrom,
+				"CreepInterval", &T::CreepInterval
+			);
+		};
+	};
+
+	// The algo's acknowledgement of its position's PositionOrderTarget: the revision it saw and whether it is still trading toward it.
+	// Written only by that strategy's algo (the server resets it at allocation). 64 bytes, packed.
+	struct PositionOrderState
+	{
+		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::PositionOrderState);   // @0
+		Execution::OrderHeader OrderHeader;                                     // @4: the target's, Seq the revision the algo saw; NicTimestamp = when the algo wrote it
+		Execution::OrderStateStatus PositionOrderStateStatus = Execution::OrderStateStatus::Done;   // @32: Active while away from the target; Done at it
+		uint8_t _reserved[31] = {};                                             // @33..@63
+
+		std::string ToString() const { return Tools::Json::Serialize(*this); }
+
+		struct glaze
+		{
+			using T = PositionOrderState;
+			static constexpr auto value = glz::object(
+				"Header", &T::Header,
+				"OrderHeader", &T::OrderHeader,
+				"PositionOrderStateStatus", &T::PositionOrderStateStatus
+			);
+		};
+	};
+
+	inline bool PositionOrderTarget::IsConfirmedBy(const PositionOrderState& positionOrderState) const { return positionOrderState.OrderHeader.Seq >= OrderHeader.Seq; }
+
+	inline void PositionOrderTarget::NewPositionOrderState(OrderStateStatus positionOrderStateStatus, Tools::Timestamp now, PositionOrderState& positionOrderState) const
+	{
+		positionOrderState = PositionOrderState();
+		positionOrderState.OrderHeader = OrderHeader;
+		positionOrderState.OrderHeader.NicTimestamp = now;
+		positionOrderState.PositionOrderStateStatus = positionOrderStateStatus;
+	}
+
+	// What one algo is doing because its strategy's code said so, and why: for each AlgoBehaviour, the reasons holding it on. Written
+	// only by that strategy's algo, when a reason changes (the server resets it at allocation); never on a channel (see Spec.md "Algo
+	// behaviours"). 192 bytes, packed: 144 used.
+	struct AlgoState
+	{
+		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::AlgoState);   // @0
+		uint8_t _reserved0[4] = {};                                             // @4..@7
+		Tools::Timestamp Timestamp;                                             // @8: when a reason last changed
+		std::array<Tools::Bitset64, 16> ReasonsByBehaviour{};                   // @16: indexed by AlgoBehaviour, bit n = AlgoBehaviourReason n holds it on
+		uint8_t _reserved1[48] = {};                                            // @144..@191
+
+		// "Pull(InvalidQuote) | WidenExits(VolatilitySpike, EconomicEvent)": each behaviour that is on, with its reasons; empty when
+		// none is. Cold: for display and the JSON.
+		std::string BehavioursString() const
+		{
+			std::string text;
+			for (size_t behaviourIndex = 0; behaviourIndex < ReasonsByBehaviour.size(); behaviourIndex++)
+			{
+				uint64_t reasons = ReasonsByBehaviour[behaviourIndex].Raw();
+				if (reasons == 0)
+					continue;
+				std::string reasonNames;
+				for (int32_t reasonIndex = 0; reasonIndex < 64; reasonIndex++)
+					if ((reasons >> reasonIndex & 1) != 0)
+						reasonNames += (reasonNames.empty() ? "" : ", ") + Tools::EnumName(static_cast<AlgoBehaviourReason>(reasonIndex));
+				text += (text.empty() ? "" : " | ") + Tools::EnumName(static_cast<AlgoBehaviour>(behaviourIndex)) + "(" + reasonNames + ")";
+			}
+			return text;
+		}
+
+		std::string ToString() const { return Tools::Json::Serialize(*this); }
+
+		struct glaze
+		{
+			using T = AlgoState;
+			static constexpr auto value = glz::object(
+				"BehavioursString", glz::custom<glz::skip{}, &T::BehavioursString>,
+				"Header", &T::Header,
+				"Timestamp", &T::Timestamp,
+				"ReasonsByBehaviour", &T::ReasonsByBehaviour
+			);
+		};
+	};
+#pragma pack(pop)
+
+	static_assert(sizeof(PositionOrderTarget) == 64 && offsetof(PositionOrderTarget, OrderHeader) == 4 && offsetof(PositionOrderTarget, PositionOrderType) == 32);
+	static_assert(offsetof(PositionOrderTarget, PositionOrderTargetStatus) == 34 && offsetof(PositionOrderTarget, TargetPositionQuantity) == 35);
+	static_assert(offsetof(PositionOrderTarget, QuantityPerLevel) == 39 && offsetof(PositionOrderTarget, TicksFrom) == 43 && offsetof(PositionOrderTarget, CreepInterval) == 47);
+	static_assert(sizeof(PositionOrderState) == 64 && offsetof(PositionOrderState, PositionOrderStateStatus) == 32);
+	static_assert(sizeof(AlgoState) == 192 && offsetof(AlgoState, Timestamp) == 8 && offsetof(AlgoState, ReasonsByBehaviour) == 16);
+	static_assert(Tools::PlainOldData<PositionOrderTarget> && Tools::PlainOldData<PositionOrderState> && Tools::PlainOldData<AlgoState>);
+
+	// On the wire in ControlAlgoStatus and in the position row: never renumber.
+	enum class AlgoStatus : uint8_t
+	{
+		Stopped = 0,      // named Paused before 2026-12-07; records with that name still load (AlgoStatusJson)
+		Live = 1,
+		ReduceOnly = 2,   // the algo trades, but its RiskLayer refuses any order that could grow its position or turn it over (see Spec.md "Algo stop")
+	};
+
+	// AlgoStatus in JSON: its name, and "Paused" read as Stopped: position files and audit lines written before 2026-12-07 name it so.
+	struct AlgoStatusJson
+	{
+		static std::string_view Write(AlgoStatus algoStatus) { return magic_enum::enum_name(algoStatus); }
+
+		static AlgoStatus Read(const std::string& algoStatusName)
+		{
+			if (algoStatusName == "Paused")
+				return AlgoStatus::Stopped;
+			std::optional<AlgoStatus> algoStatus = magic_enum::enum_cast<AlgoStatus>(algoStatusName);
+			if (!algoStatus)
+				throw std::invalid_argument("AlgoStatusJson.Read: '" + algoStatusName + "' is not an AlgoStatus");
+			return *algoStatus;
+		}
+	};
+
+	// Two cache lines: the first holds what the order path reads, the fee totals start the second
 	struct PositionHeader
 	{
 		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::Position);
@@ -725,13 +950,18 @@ namespace Execution
 		Tools::Nanouble AvgPrice = std::numeric_limits<double>::quiet_NaN();
 		double RealizedProfit = 0.0;
         int32_t QuantityTraded = 0;
-        Execution::AlgoStatus AlgoStatus = Execution::AlgoStatus::Paused;
+        Execution::AlgoStatus AlgoStatus = Execution::AlgoStatus::Stopped;
+		uint8_t _reserved0[7] = {};   // @57..@63: the first cache line ends here
+		double ExchangeFees = 0;      // @64: exchange fees paid on this book's fills, in dollars; negative is earned (rebates). Already taken out of RealizedProfit
+		double ClearingFees = 0;      // @72: clearing fees paid on this book's fills, in dollars. Already taken out of RealizedProfit
+		uint8_t _reserved1[48] = {};  // @80..@127
 
 		// The tickSize parameter is gone: fill.Price is already a price (leg fills arrive at
 		// increments finer than the trading grid, so ticks cannot represent them).
-		// RealizedProfit banks in dollars at the rate that applied when it was earned, as the clearer sweeps the day's yen: a
-		// realized figure never changes afterwards, so an audit line means the same tomorrow (see Spec.md).
-		void OnFill(const Fill& fill, double usdMultiplier)
+		// RealizedProfit is after fees: each fill takes its exchange and clearing fees, which are in dollars already, out of it and adds
+		// them to the two totals. The price profit banks in dollars at the rate that applied at the fill, as the clearer sweeps the day's
+		// yen: a realized figure never changes afterwards, so an audit line means the same tomorrow (see Spec.md).
+		void OnFill(const Fill& fill, const Data::Instrument& instrument)
 		{
 			int32_t quantity = fill.Quantity;
 			double price = fill.Price;
@@ -743,6 +973,16 @@ namespace Execution
 			int32_t fillSide = (quantity > 0) - (quantity < 0);
 
 			QuantityTraded += std::abs(quantity);
+			// Why not a transfer: the server moved a position between two books, so nothing traded and nothing is charged
+			if (fill.FillType != FillType::Transfer)
+			{
+				double contractValue = instrument.GetValue(price);   // one contract's dollar value at the fill price: what a basis-point fee is charged on
+				double exchangeFee = std::abs(quantity) * instrument.GetExchangeFee(fill.FillType).GetCost(contractValue);
+				double clearingFee = std::abs(quantity) * instrument.Header().ClearingFee.GetCost(contractValue);
+				ExchangeFees += exchangeFee;
+				ClearingFees += clearingFee;
+				RealizedProfit -= exchangeFee + clearingFee;
+			}
 
 			if (oldQty == 0 || oldSide == fillSide)
 			{
@@ -752,7 +992,7 @@ namespace Execution
 			else
 			{
 				int32_t closed = std::min(std::abs(oldQty), std::abs(quantity));
-				double pnl = (price - AvgPrice) * closed * oldSide * usdMultiplier;
+				double pnl = (price - AvgPrice) * closed * oldSide * instrument.UsdPointValue();
 				RealizedProfit += pnl;
 
 				if (newQty == 0)
@@ -777,6 +1017,9 @@ namespace Execution
 			return Tools::Json::Serialize(*this);
 		}
 
+		std::string_view GetAlgoStatusName() const { return AlgoStatusJson::Write(AlgoStatus); }
+		void SetAlgoStatusName(const std::string& algoStatusName) { AlgoStatus = AlgoStatusJson::Read(algoStatusName); }
+
 		struct glaze
 		{
 			using T = PositionHeader;
@@ -787,12 +1030,15 @@ namespace Execution
 				"AvgPrice", &T::AvgPrice,
 				"RealizedProfit", &T::RealizedProfit,
 				"QuantityTraded", &T::QuantityTraded,
-				"AlgoStatus", &T::AlgoStatus
+				"AlgoStatus", glz::custom<&T::SetAlgoStatusName, &T::GetAlgoStatusName>,
+				"ExchangeFees", &T::ExchangeFees,
+				"ClearingFees", &T::ClearingFees
 			);
 		};
 	};
 
-	static_assert(sizeof(PositionHeader) == 57, "PositionHeader must be 57 bytes");
+	static_assert(sizeof(PositionHeader) == 128, "PositionHeader must be 128 bytes");
+	static_assert(offsetof(PositionHeader, AlgoStatus) == 56 && offsetof(PositionHeader, ExchangeFees) == 64 && offsetof(PositionHeader, ClearingFees) == 72);
 
 	// Field offsets, not just sizes. Every divergence found against the C# side so far had the right
 	// total size and the wrong field order, which sizeof alone cannot catch.

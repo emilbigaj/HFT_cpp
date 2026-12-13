@@ -43,6 +43,9 @@ int main()
         server.SaveInstrument(allocateInstrument, week);
     };
 
+    // Every position the server holds that is not flat, whether or not its strategy is started (see Spec.md)
+    server.LoadPositions();
+
     server.Connect();
 
 }

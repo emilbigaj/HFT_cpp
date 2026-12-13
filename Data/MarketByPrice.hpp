@@ -365,10 +365,28 @@ namespace Data
 		Tools::Timestamp ExchangeTimestamp;
 		Tools::Timestamp SendingTimestamp;
 		Tools::Timestamp NicTimestamp;
+		int32_t RefusedTickCount = 0;   // @664: ticks refused as older than the last applied; 0 unless the builder feeding this book has a bug. Written by the book's one writer; Clear keeps it (see Spec.md "Refused ticks")
 
 		MarketByPrice64() : Bids(Side::Buy), Asks(Side::Sell), ExchangeTimestamp(0), SendingTimestamp(0), NicTimestamp(0)
 		{
 		}
+
+	private:
+		// Stamps the book with this tick's times, or refuses and counts a tick older than the last applied. Returns false if refused.
+		bool TryStamp(const TickHeader& tickHeader)
+		{
+			if (tickHeader.ExchangeTimestamp < ExchangeTimestamp)
+			{
+				RefusedTickCount++;
+				return false;
+			}
+			ExchangeTimestamp = tickHeader.ExchangeTimestamp;
+			SendingTimestamp = tickHeader.SendingTimestamp;
+			NicTimestamp = tickHeader.NicTimestamp;
+			return true;
+		}
+
+	public:
 
 		std::string ToString() const
 		{
@@ -447,16 +465,11 @@ namespace Data
         bool TrySetAsDeltas(std::span<uint8_t> src)
         {
             MarketByPrice& mbp = *reinterpret_cast<MarketByPrice*>(src.data());
-            
-            if (mbp.TickHeader.ExchangeTimestamp < ExchangeTimestamp)
-                return false;
-
+            // Why the snapshot check first: a snapshot here is a caller's bug, not a late tick to count
             if (mbp.TickHeader.TickType == TickType::MarketByPriceSnapshot)
                 throw std::invalid_argument("Not allowed, Unsupported.");
-
-            ExchangeTimestamp = mbp.TickHeader.ExchangeTimestamp;
-			SendingTimestamp = mbp.TickHeader.SendingTimestamp;
-            NicTimestamp = mbp.TickHeader.NicTimestamp;
+            if (!TryStamp(mbp.TickHeader))
+                return false;
 
             mbp.TickHeader.TickType = TickType::MarketByPriceDelta;
             bool any = false;
@@ -483,13 +496,8 @@ namespace Data
 		bool TrySet(std::span<const uint8_t> rsrc)
 		{
 			const MarketByPrice& mbp = *reinterpret_cast<const MarketByPrice*>(rsrc.data());
-			
-			if (mbp.TickHeader.ExchangeTimestamp < ExchangeTimestamp)
+			if (!TryStamp(mbp.TickHeader))
 				return false;
-
-			ExchangeTimestamp = mbp.TickHeader.ExchangeTimestamp;
-			SendingTimestamp = mbp.TickHeader.SendingTimestamp;
-			NicTimestamp = mbp.TickHeader.NicTimestamp;
 
 			if (mbp.TickHeader.TickType == TickType::MarketByPriceSnapshot)
 				Clear();
@@ -521,9 +529,9 @@ namespace Data
 		// levels' changes. deltaSpan holds at least trade.SizeOfDelta() bytes.
 		bool OnTrade(const Trade& trade, std::span<const uint8_t> src, std::span<uint8_t> deltaSpan)
 		{
-			// Step 1: the side the aggressor traded against; a trade with no aggressor names no side
-			Side restingSide = static_cast<Side>(-trade.Direction);
-			if (restingSide == Side::Flat)
+			// Step 1: the side the trade took lots from, here or through a leg; an implied, auction, hidden or unknown trade took none
+			Side restingSide = Side::Flat;
+			if (!AggressorSides::TryGetTakenSide(trade.AggressorSide, restingSide))
 				return false;
 			const SideByPrice64& sideByPrice = restingSide == Side::Buy ? Bids : Asks;
 
@@ -624,7 +632,8 @@ namespace Data
 	};
 	#pragma pack(pop)
 
-	static_assert(sizeof(MarketByPrice64) == 664);
+	static_assert(sizeof(MarketByPrice64) == 668);
+	static_assert(offsetof(MarketByPrice64, RefusedTickCount) == 664);
 	static_assert(offsetof(MarketByPrice64, Asks) == 320);
 	static_assert(offsetof(MarketByPrice64, ExchangeTimestamp) == 640);
 	static_assert(offsetof(MarketByPrice64, SendingTimestamp) == 648);
