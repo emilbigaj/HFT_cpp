@@ -170,7 +170,7 @@ public:
         // if needed). The early-return above makes it exactly-once: rolling with a spread whose
         // leg is already traded onboards nothing twice. Header-based - the instrument may not
         // exist yet - and runs on the allocated-but-not-onboarded path too.
-        if (ClientContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().Definition.InstrumentType == Data::InstrumentType::Spread)
+        if (ClientContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().Definition.InstrumentType == Data::InstrumentType::Spread)
         {
             Data::LeggedHeader leggedHeader = ClientContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsLegged();
             // Only a two-leg +1/-1 calendar is modelled (Spread builds its risk legs that way); refused here so the request never reaches the server.
@@ -182,14 +182,14 @@ public:
 
         if (!ClientContext.TryGetInstrumentId(instrumentHeaderId, instrumentId))
         {
-            const Data::InstrumentHeader256& header256 = ClientContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef();
+            const Data::InstrumentHeader& instrumentHeader = ClientContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef();
             Provider::AllocateInstrument allocateInstrument
             {
                 .Header = Data::Header<Provider::AllocateType>(Provider::AllocateType::Instrument),
                 .ClientId = ClientId,
                 .InstrumentHeaderId = instrumentHeaderId,
                 .InstrumentId = -1,
-                .Symbol = header256.Symbology()->ToString()
+                .Symbol = instrumentHeader.Symbology()->ToString()
             };
 
             _socket.Write(Socket::SocketChannel::Admin, allocateInstrument);
@@ -225,7 +225,7 @@ public:
         ClientContext.GetWorkingRisk(instrumentId).Write(Execution::WorkingRisk{ .Position = ClientContext.GetPositionHeader(instrumentId).GetReadonlyRef().Quantity });
 
         OpenInstrumentDataSocket(instrumentId, instrument.Symbol());
-        _coreGroupIds.Set(instrument.Header().CoreGroupId);
+        _coreGroupIds.Set(instrument.Header().State.CoreGroupId);
         return instrument;
     }
 
@@ -468,7 +468,7 @@ public:
         if (Validate(orderTarget, orderRejectedReasons))
         {
             ClientContext.GetOrderTarget(orderTarget.OrderHeader.OrderId).Write(orderTarget);
-            _socket.Write(ClientContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId()).Header().CoreGroupId, orderTarget);
+            _socket.Write(ClientContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId()).Header().State.CoreGroupId, orderTarget);
             return true;
         }
         else
@@ -499,7 +499,7 @@ public:
         if (orderRejected.IsDiscarded())
             return;
 
-        _socket.Write(ClientContext.GetInstrument(orderRejected.OrderHeader.OrderId.InstrumentId()).Header().CoreGroupId, orderRejected);
+        _socket.Write(ClientContext.GetInstrument(orderRejected.OrderHeader.OrderId.InstrumentId()).Header().State.CoreGroupId, orderRejected);
         if (OrderRejected) OrderRejected(orderRejected);
     }
 

@@ -31,7 +31,7 @@ public:
         Tools::Clock::SetMode(Tools::ClockMode::Simulation);
     }
 
-    Data::InstrumentHeader256 GetInstrumentHeader()
+    Data::InstrumentHeader GetInstrumentHeader()
     {
         std::string exchange = "XCME";
         std::string root = "6E";
@@ -40,18 +40,17 @@ public:
 
         for(int instrumentHeaderId = 0; instrumentHeaderId < _client.ClientContext.ServerHeader().GetReadonlyRef().InstrumentsCount; instrumentHeaderId++)
         {
-            Data::InstrumentHeader256 header256 = _client.ClientContext.GetInstrumentHeader(instrumentHeaderId).Read();
-            Data::InstrumentHeader& header = header256.AsInstrumentHeader();
+            Data::InstrumentHeader instrumentHeader = _client.ClientContext.GetInstrumentHeader(instrumentHeaderId).Read();
 
             // A realtime context holds spreads and unfilled slots too; AsFuture on those is a bad cast.
-            const Data::InstrumentDefinition& definition = header.Definition;
+            const Data::InstrumentDefinition& definition = instrumentHeader.Definition;
             if (definition.InstrumentType != Data::InstrumentType::Future || definition.Exchange != exchange || definition.Root != root)
                 continue;
 
             // A monthly still trading at expiry, as C#'s Scenario.GetFutureHeaderIds: a root may list weeklies or dailies beside its monthlies
-            const Data::FutureDefinition& future = header256.AsFuture().Future;
+            const Data::FutureDefinition& future = instrumentHeader.AsFuture().Future;
             if (future.Contract.PeriodType == Data::PeriodType::Month && future.LastTradeTimestamp >= expiry)
-                return header256;
+                return instrumentHeader;
         }
         throw std::runtime_error("No future instrument found");
     }
@@ -59,9 +58,9 @@ public:
 
     void BuildStrategy()
     {
-        Data::InstrumentHeader256 instrumentHeader128 = GetInstrumentHeader();
+        Data::InstrumentHeader instrumentHeader = GetInstrumentHeader();
 
-        Data::Instrument& instrument = _client.GetInstrument(instrumentHeader128.AsInstrumentHeader().InstrumentHeaderId);
+        Data::Instrument& instrument = _client.GetInstrument(instrumentHeader.State.InstrumentHeaderId);
 
         _strategy = std::make_unique<Strategy>(_client, instrument);
     }

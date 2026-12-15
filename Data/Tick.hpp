@@ -104,7 +104,7 @@ namespace Data
 		ClosePrice = 11,
 		UncrossingPrice = 16,
 		PriceLimit = 17,                // Databento's 17 and 18: PriceLimitUpdate.Side says which; 18 is never written
-		// Not kept (2026-12-11): 4, 5, 7, 8, 12, 13, 19, 21-23, 101, 102; (2026-12-12): 14, 15, 20, 24-26 (see Spec.md "Generic ticks")
+		// Not kept (2026-12-11): 4, 5, 7, 8, 12, 13, 19, 21-23, Databento's 10001 and 10002; (2026-12-12): 14, 15, 20, 24-26 (see Spec.md "Generic ticks")
 		ImpliedMatchingStatus = 100,    // Databento's status trading_event 3 and 4
 		ShortSaleStatus = 101,          // stocks only, never from CME
 		TradingSessionChange = 102,     // Databento's status trading_event 2

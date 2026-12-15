@@ -662,28 +662,49 @@ static void InstrumentTests()
         CHECK(ThrownMessage([] { Data::Symbology::FromString("Swap XCME X 1"); }) == "Symbology.FromString: 'Swap XCME X 1', type Swap has no name format");
     }
 
-    // The header layout: P64's definition and run time, every type's row, the bands at 192
+    // P83's row: the definition @0 holding the row's type, the type's own @64, the state @128, the type's state @200; zeros when new
     {
-        Data::InstrumentHeader256 header256;
-        Data::FutureHeader& future = header256.Future;
-        future.InstrumentHeader = Data::InstrumentHeader{};
-        future.InstrumentHeader.Definition.InstrumentType = Data::InstrumentType::Future;
-        future.InstrumentHeader.Definition.Exchange = "XCME";
-        future.InstrumentHeader.Definition.Root = "ES";
-        future.InstrumentHeader.Definition.PointValue = 50;
+        Data::InstrumentHeader instrumentHeader;
+        const uint8_t* raw = reinterpret_cast<const uint8_t*>(&instrumentHeader);
+        CHECK(std::all_of(raw, raw + 256, [](uint8_t byte) { return byte == 0; }));   // C#'s default row: no constructor, all zeros
+        instrumentHeader.Definition = Data::InstrumentDefinition{};
+        instrumentHeader.State = Data::InstrumentState{};
+        CHECK(raw[0] == 50 && instrumentHeader.State.UpperTicksBound == INT32_MAX && instrumentHeader.State.LowerTicksBound == INT32_MIN && !instrumentHeader.State.IsImpliedMatching);
+        instrumentHeader.Definition.InstrumentType = Data::InstrumentType::Future;
+        instrumentHeader.Definition.Exchange = "XCME";
+        instrumentHeader.Definition.Root = "ES";
+        instrumentHeader.Definition.ProductGroupRoot = "SNVDA";
+        instrumentHeader.Definition.PointValue = 50;
+        Data::FutureHeader& future = instrumentHeader.AsFuture();
         future.Future.Contract = ContractPeriod::FromString("2026-12");
-        CHECK(header256.Symbology()->Symbol() == "Future XCME ES 2026-12");
-        CHECK(ThrownMessage([&] { header256.AsOption(); }) == "InstrumentHeader256.As: the row is a Future, must be a Option");
-        CHECK(header256.Raw[4] == 51 && header256.Raw[8] == 'X' && header256.Raw[16] == 'E');
-        future.InstrumentHeader.SetTickSize(0.25);
-        CHECK(future.InstrumentHeader.InverseTickSize == 4 && future.InstrumentHeader.TickValue() == 12.5);
-        header256.TickBands() = Data::TickBands::FromBands(std::vector<Data::TickBand>{ { INT_MIN, 2 }, { -100, 1 }, { 101, 2 } });
+        future.IsFrontMonth = true;
+        CHECK(instrumentHeader.Symbology()->Symbol() == "Future XCME ES 2026-12" && instrumentHeader.IsFrontMonthOutright());
+        CHECK(ThrownMessage([&] { instrumentHeader.AsOption(); }) == "InstrumentHeader.As: the row is a Future, must be a Option");
+        CHECK(raw[0] == 51 && raw[8] == 'X' && raw[16] == 'E' && std::memcmp(raw + 24, "SNVDA", 5) == 0 && raw[80] == static_cast<uint8_t>(future.Future.Contract.PeriodType) && raw[200] == 1);
+        instrumentHeader.State.SetTickSize(0.25);
+        instrumentHeader.State.InstrumentHeaderId = 7;
+        CHECK(instrumentHeader.State.InverseTickSize == 4 && instrumentHeader.TickValue() == 12.5 && future.State.InstrumentHeaderId == 7);
+        int32_t upperTicksBound;
+        std::memcpy(&upperTicksBound, raw + 140, 4);
+        double tickSize;
+        std::memcpy(&tickSize, raw + 156, 8);
+        CHECK(upperTicksBound == INT32_MAX && tickSize == 0.25);
+        CHECK(Tools::Json::SerializeToLine(instrumentHeader.Definition).starts_with(R"({"InstrumentType":"Future","Currency":"USD")"));
+        Data::InstrumentDefinition parsed = Tools::Json::Deserialize<Data::InstrumentDefinition>(R"({"InstrumentType":"Option","Root":"EW1","ProductGroupRoot":"SNVDA"})");
+        CHECK(parsed.InstrumentType == Data::InstrumentType::Option && parsed.Header.Type == Data::InstrumentType::Option && parsed.ProductGroupRoot == "SNVDA");
+    }
+
+    // P83's tick bands: one row per rule, from its .tickrule file
+    {
+        Data::TickRule tickRule = Tools::Json::Deserialize<Data::TickRule>(R"({ "TickRuleType": "Rule17", "TickBands": [ { "FromTicks": -2147483648, "StepTicks": 2 }, { "FromTicks": -100, "StepTicks": 1 }, { "FromTicks": 101, "StepTicks": 2 } ] })");
+        CHECK(tickRule.TickRuleType == Data::TickRuleType::Rule17 && tickRule.TickBands.size() == 3 && Data::TickRule::s_capacity == 256);
+        Data::TickBands tickBands = Data::TickBands::FromBands(tickRule.TickBands);
         int32_t fromTicks;
-        std::memcpy(&fromTicks, header256.Raw + 192 + 8, 4);
+        std::memcpy(&fromTicks, reinterpret_cast<const uint8_t*>(&tickBands) + 8, 4);
         CHECK(fromTicks == -100);
-        CHECK(header256.TickBands().GetStepTicks(-101) == 2 && header256.TickBands().GetStepTicks(-100) == 1 && header256.TickBands().GetStepTicks(100) == 1 && header256.TickBands().GetStepTicks(101) == 2);
+        CHECK(tickBands.GetStepTicks(-101) == 2 && tickBands.GetStepTicks(-100) == 1 && tickBands.GetStepTicks(100) == 1 && tickBands.GetStepTicks(101) == 2);
         CHECK(Data::TickBands{}.GetStepTicks(5) == 1 && Data::TickBands{}.IsEmpty());
-        CHECK(ThrownMessage([] { Data::TickBands::FromBands(std::vector<Data::TickBand>{ { 5, 1 }, { 5, 2 } }); }) == "TickBands.FromBands: band 1 from 5 step 2, must start above the band before it with a step of 1 or more ticks; correct the catalog's TickBands entry");
+        CHECK(ThrownMessage([] { Data::TickBands::FromBands(std::vector<Data::TickBand>{ { 5, 1 }, { 5, 2 } }); }) == "TickBands.FromBands: band 1 from 5 step 2, must start above the band before it with a step of 1 or more ticks; correct the rule's .tickrule file");
         CHECK(ThrownMessage([] { Data::TickBands::FromBands(std::vector<Data::TickBand>(9, Data::TickBand{ 1, 1 })); }) == "TickBands.FromBands: 9 bands, must be 8 or fewer; widen TickBands");
     }
 
@@ -847,14 +868,16 @@ static void GenericTickTests()
 
     // An instrument's band starts unbounded; implied matching starts off
     {
-        Data::InstrumentHeader instrumentHeader;
-        CHECK(instrumentHeader.UpperTicksBound == INT32_MAX && instrumentHeader.LowerTicksBound == INT32_MIN && !instrumentHeader.IsImpliedMatching);
-        CHECK(offsetof(Data::InstrumentHeader, IsImpliedMatching) == 67 && offsetof(Data::InstrumentHeader, UpperTicksBound) == 68 && offsetof(Data::InstrumentHeader, TradingStatusTimestamp) == 76);
+        Data::InstrumentState instrumentState;
+        CHECK(instrumentState.UpperTicksBound == INT32_MAX && instrumentState.LowerTicksBound == INT32_MIN && !instrumentState.IsImpliedMatching);
+        CHECK(128 + offsetof(Data::InstrumentState, IsImpliedMatching) == 139 && 128 + offsetof(Data::InstrumentState, UpperTicksBound) == 140 && 128 + offsetof(Data::InstrumentState, LowerTicksBound) == 144);
+        CHECK(128 + offsetof(Data::InstrumentState, TradingStatusTimestamp) == 148 && 128 + offsetof(Data::InstrumentState, TickSize) == 156 && 128 + offsetof(Data::InstrumentState, ExchangeMakerFee) == 172 && 128 + offsetof(Data::InstrumentState, ClearingFee) == 190);
     }
 
     // P67-P80's smaller pieces: the calendar's currencies, and a moment's month
     {
         CHECK(Data::Currencies::FromString("CNY") == Data::Currency::CNY && Data::Currencies::FromString("All") == Data::Currency::All && static_cast<int>(Data::Currency::All) == 255);
+        CHECK(Data::Currencies::FromString("INR") == Data::Currency::INR && static_cast<int>(Data::Currency::INR) == 19 && static_cast<int>(Data::Currency::TRY) == 26 && Data::Currencies::FromString("TRY") == Data::Currency::TRY);
         CHECK(Data::ContractPeriod::FromTimestamp(Tools::Timestamp::FromString("2026-12-09", "%Y-%m-%d")) == Data::ContractPeriod(Data::PeriodType::Month, 2026, 12));
         CHECK(Data::ContractPeriod::FromTimestamp(Tools::Timestamp::FromString("2026-12-09", "%Y-%m-%d")).ToString() == "2026-12");
     }

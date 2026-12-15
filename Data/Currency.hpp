@@ -34,6 +34,14 @@ namespace Data
 		BTC = 16,
 		ETH = 17,
 		CNY = 18,    // onshore yuan: the economic calendar's China releases; no instrument pays in it yet
+		INR = 19,    // INR..TRY: the rest of the G20's currencies, so every G20 rate has a file in the template server; no instrument pays in them yet
+		BRL = 20,
+		KRW = 21,
+		IDR = 22,
+		ARS = 23,
+		RUB = 24,
+		SAR = 25,
+		TRY = 26,
 		All = 255,   // the economic calendar's event that moves every currency (OPEC, G20); never an instrument's or a rate's
 	};
 }
@@ -85,7 +93,7 @@ namespace Data
 		{
 			std::optional<Data::Currency> parsedCurrency = magic_enum::enum_cast<Data::Currency>(currency);
 			if (!parsedCurrency)
-				throw std::out_of_range("Currencies::FromString: '" + currency + "' is not a known currency; add it to the Currency enum and give it an .exchangerate file");
+				throw std::out_of_range("Currencies.FromString: '" + currency + "' is not a known currency; add it to the Currency enum and give it an .exchangerate file");
 			return *parsedCurrency;
 		}
 	};

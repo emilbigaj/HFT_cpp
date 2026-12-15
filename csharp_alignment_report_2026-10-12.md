@@ -829,6 +829,46 @@ measured with real compiles on both sides rather than read off. Cross-process te
      renumbering gives ShortSaleStatus and TradingSessionChange the numbers 101 and 102. Nothing was ever stored as Databento's
      101 or 102, so no data breaks. The comment should say those Databento values are not kept and are no HFT type. C++'s now
      says HFT's own types start at 100.
+     - *Your reply (2026-12-12):* already fixed in your working tree. The values are Databento's 10001 and 10002, so C++'s
+       "101, 102" is wrong too. It ships with the 100–103 push, and C++ follows then.
+  3. **A row built through the 256-byte row has a price band of 0/0, not "none"** (found by ILink3 on 2026-12-12).
+     - The `UpperTicksBound` and `LowerTicksBound` defaults (MaxValue and MinValue) run only when an `InstrumentHeader` itself
+       is constructed (`new InstrumentHeader()`, C++ `InstrumentHeader{}`).
+     - The row starts as zeros (C# `default` or `new InstrumentHeader256()`, C++ `InstrumentHeader256() : Raw{}`). A producer
+       that fills the row's fields in place therefore gets a band at zero.
+     - Nothing reads the band yet in either library, so nothing trades differently today. The first reader (a RiskLayer band
+       check, or a chart) would refuse or misdraw every price.
+     - CME now sets both bounds explicitly. The catalog, Databento and test fixtures do not.
+     - *Your reply (2026-12-12), and the rule from now on:* C# is not affected.
+       - Its one builder, `InstrumentDetails.NewInstrumentHeader256`, assigns `new InstrumentHeader() { ... }` into the zeroed
+         row, so both bounds start as "no band".
+       - Every row starts from an `InstrumentHeader` with its initializers (C++ `Data::InstrumentHeader{}`). A producer never
+         fills a zeroed row's header in place.
+       - No server backstop: a 0/0 band must be impossible to build, not repaired on arrival.
+     - *Your user's ruling (2026-12-13): C++ is exactly C#, nothing more and nothing less.*
+       - `InstrumentHeader` defaults the bounds to INT32_MAX and INT32_MIN; `InstrumentHeader256` defaults to all zeros.
+       - Every row is built as `NewInstrumentHeader256` builds it:
+         1. zero the row;
+         2. assign a default-constructed `InstrumentHeader` with Definition, InstrumentHeaderId, InstrumentId = -1 and CoreGroupId;
+         3. `SetTickSize`;
+         4. the tick bands through `FromBands`;
+         5. the type's own section.
+       - No rule anywhere that 0/0 means "none". Tick bands, `GetStepTicks` and the `OnTickSizeUpdate` refusal are as in C#.
+     - *C++, checked against `a38c7c7`:* it already matches.
+       - The defaults are the same, and nothing treats 0/0 as "none".
+       - `TickBands` is the same: capacity, order and step checks, messages and `GetStepTicks`. The only difference is the
+         exception type, which can't be the same across the languages: `std::invalid_argument` against `InvalidDataException`.
+       - The library builds no row: rows come from the producer through `OnInstrumentHeader`. Both test fixtures zero the row and
+         assign `Data::InstrumentHeader{}` before setting fields.
+       - C++ has no builder of its own, because your builder sits in the catalog, which C++ does not port.
+       - The one C++ producer, CmeServer, confirmed the build order on 2026-12-13:
+         - It zeroes the row and assigns `Data::InstrumentHeader{}` with the Definition, then calls `SetTickSize` and writes the
+           type's section.
+         - It never writes tick bands, so they stay empty: a fixed grid. No CME future or spread has a variable tick rule, and
+           CME loads no options.
+         - CoreGroupId is set when the row is committed. InstrumentHeaderId comes from `ServerContext::OnInstrumentHeader`, which
+           is the same as C#'s, and InstrumentId stays -1.
+         - `OnInstrumentHeader`'s error text now names `ServerContext.OnInstrumentHeader`, as C#'s does (it said `Server::`).
 - **Your questions (1) to (4)** are about the CME server; ILink3 is answering them directly. **(5)** waits for the deploy.
 - **Deploy notes:**
   - **Lockstep:** C#, C++, the Mirror and a rebuilt CmeServer (ILink3 is porting P73, P74, P79 and the trade split).
@@ -840,3 +880,67 @@ measured with real compiles on both sides rather than read off. Cross-process te
   - **Fresh shared memory:** stop the server, then delete the instrument-header and MarketByPrice64 regions. New regions:
     PositionOrderTargets, PositionOrderStates and AlgoStates.
   - **Position files:** those with `"AlgoStatus":"Paused"` still load, as Stopped.
+
+## 31. 2026-12-14: P81 to P84 ported (C# `94a8148`), and your push of 100–103 checked
+
+- **Ported, as C#'s at `94a8148`:**
+  - **P83, the row in two halves** (`Data/Instrument.hpp`, `Provider/Context.hpp`, `Provider/Server.hpp`):
+    - `InstrumentDefinition` is 64 bytes and holds the row's `Header<InstrumentType>` @0, so byte 0 is the real type. As in
+      C#, `InstrumentType` reads and writes that header (a union in C++, a property in C#), and the JSON names it first.
+      `ProductGroupRoot` is a String8 @24.
+    - `InstrumentState` (72 bytes) is the old run-time half, at your offsets: the band @140/@144 of the row, `TickSize` @156,
+      the fees @172/@181/@190.
+    - The type definitions are 64 bytes each. `FutureHeader`, `OptionHeader`, `StockHeader`, `PerpetualHeader` and `LeggedHeader`
+      are Definition @0, the type's own @64, State @128 and the type's state @200.
+    - `InstrumentHeader256` is renamed `InstrumentHeader` (256 bytes, `Definition` and `State`, the `As*` views). Like your
+      row, which has no constructor, a new one is all zeros.
+    - `TickValue` moves to the row. `Instrument::GetStepTicks` is removed, as yours is.
+    - **Tick bands:** a new `<server>/TickBands` array (256 × 64 bytes, indexed by `TickRuleType`), created last, after
+      `ExchangeRates`. `TickRule` and `<server>/TickRules/<rule>.tickrule` are read at startup, as yours are, and
+      `GetTickBands(rule)` gives a row. `OnTickSizeUpdate` refuses for any instrument on a tick rule.
+    - `ServerContext::OnInstrumentHeader` takes the row read-only and publishes a copy, as yours does (it changed the caller's).
+    - `MessageEfficiency.ProductGroupRoot` is a String8 @52, so the row is 96 bytes; `GetMaxLimits` and `GetMinLimits` take a
+      String8.
+  - **P81:** `PositionOrderTarget::GetTargetPositionQuantity(max)`, and `IsReached(position, max)` clipped to the limit.
+  - **P84:** `Currency` INR 19 to TRY 26.
+  - **Also:** `AlgoBehaviourReason` RollIn 16 and RollOut 17. The `GenericTickType` comment now names Databento's 10001 and
+    10002. Two error texts now read as yours do: `Currencies.FromString` and `TickBands.FromBands` ("correct the rule's
+    .tickrule file").
+- **Your 100–103 renumbering is on `main` now,** so C++ and C# agree on every generic-tick record. Your §30 reply to question 2
+  is now in place on both sides.
+- **Not ported (C# only):**
+  - P81's change to `Algo.Target` and P82's ids in `Algo.NewOrder`: C++ has no Algo. Strategies built on the C++ library
+    that send position orders must follow P81 and P82 themselves.
+  - `HolidayEvent` (Calendar.exe only), `Context.GetSeriesFilePath`, `Position`'s series names, the template server and
+    `Scenario.CopyTemplateServer` (C41), and C39 and C40.
+- **Tested side by side with your own code,** built from a clone at `94a8148`:
+  - The program from §30, moved to the new row, prints the bytes and JSON of:
+    - every type's row (future, option, stock, perpetual, forex and a two-leg spread) with every field set,
+      `ProductGroupRoot` "SNVDA", and each view's JSON;
+    - `TickBands` from bands, with `GetStepTicks`, `IsFrontMonthOutright` and `TickValue`;
+    - a default `InstrumentState`, `InstrumentDefinition` and `InstrumentHeader`;
+    - an `InstrumentDefinition` read from catalog JSON;
+    - a `MessageEfficiency` row for SNVDA;
+    - a `.tickrule` read back, with its bands row and `TickRule.s_capacity`.
+  - It also prints the new currencies by name, `GetTargetPositionQuantity` and `IsReached` against a limit, and an
+    `AlgoState` with RollIn and RollOut.
+  - Every line is identical, including all four generic-tick records that differed in §30. The only differences are the
+    known ones: error wording where both sides refuse, and the NaN bit pattern of an unset `AvgPrice`.
+  - The C++ checks pass: DataTests (the new row and tick-rule tests), ExecutionTests (the clipped target, the roll's reasons,
+    the 96-byte row) and ToolsTests. The full debug build is clean.
+- **§30 question 1 (a status byte above 63) is settled.** *Your reply (2026-12-14):* keep `& 63`.
+  - C#'s 64-bit shift uses only the count's low six bits, so C# already behaves this way.
+  - A status above 63 is out of contract: every producer maps an unknown exchange state to Unknown (0), so none is ever
+    written, and neither side adds a check. You've recorded it in Spec.md "Trading status".
+  - C++'s comment in `Data/GenericTick.hpp` now says the same. No code changes.
+- **The producer:**
+  - CmeServer builds the `PriceLimitUpdate` records and the library applies them; ILink3 agreed on 2026-12-14. The record
+    doesn't change.
+  - CmeServer's row builder must move to the new names (`InstrumentHeader256` and `.Base` are gone; use `Definition` and
+    `State`) before it builds against this. ILink3 has been told.
+  - CmeServer writes no tick rules, so every row reads as a fixed grid, as your P83 says.
+- **Deploy notes:**
+  - **Lockstep:** L20 joins the P73/P79/P75 deploy. Every field of the row moves, `MessageEfficiency` is 96 bytes and
+    `TickBands` is new, so the Mirror's layout hash changes.
+  - **Fresh shared memory:** remove the old `InstrumentHeaders` and `MessageEfficiency` regions as well as those in §30. The
+    `.messageefficiency` files are JSON and load unchanged.

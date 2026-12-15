@@ -4,6 +4,28 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The instrument row in two halves, tick bands per rule, 8-character product groups, the rest of the G20 (C# `94a8148`, P81-P84; report 2026-10-12 §31)
+
+- **P83** `Data/Instrument.hpp`, `Provider/Context.hpp`, `Provider/Server.hpp`, `Provider/Client.hpp`, `Provider/RiskLayer.hpp`,
+  `Strategy/Scenario.hpp`:
+  - `InstrumentDefinition` (64 bytes, the row's type header @0, `ProductGroupRoot` String8 @24) and `InstrumentState` (72 bytes
+    @128). Every type's row is Definition @0, its own @64, State @128 and its state @200.
+  - `InstrumentHeader256` is renamed `InstrumentHeader`. The old 128-byte `InstrumentHeader` is gone: read
+    `x.Definition.Y` or `x.State.Y`, and `instrument.Header().State.TickSize`.
+  - `<server>/TickBands` (one 64-byte row per tick rule, created last) and `<server>/TickRules/*.tickrule`; the bands left the
+    row. `Instrument::GetStepTicks` is removed.
+  - `OnInstrumentHeader` takes the row read-only and publishes a copy.
+- **P83** `Execution/RateLimit.hpp`: `MessageEfficiency.ProductGroupRoot` is a String8, so the row is 96 bytes.
+- **P81** `Execution/Order.hpp`: `PositionOrderTarget::GetTargetPositionQuantity` and `IsReached(position, max)`.
+- **P84** `Data/Currency.hpp`: INR 19 to TRY 26.
+- **Also:** `AlgoBehaviourReason` RollIn and RollOut; the Databento 10001/10002 comment; the error texts of
+  `Currencies.FromString` and `TickBands.FromBands`.
+- **Breaks:**
+  - CmeServer's build, until ILink3 moves it to `Definition` and `State`.
+  - Every shared-memory reader of the old row (lockstep L20, fresh shared memory).
+
+---
+
 ## Reduce-only switch, generic ticks and the full trading status, position orders, algo behaviours (C# `9cb016e`, `a38c7c7`, P67-P80; report 2026-10-12 §30)
 
 - **P67** `Execution/Order.hpp`, `Provider/Context.hpp`, `Provider/RiskLayer.hpp`, `Provider/Server.hpp`:

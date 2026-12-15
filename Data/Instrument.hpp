@@ -15,6 +15,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -46,7 +47,7 @@ namespace Data
 	static_assert(sizeof(Header<InstrumentType>) == 4);
 
 	// CoreGroup NAMES are no longer an enum here: the server names its groups in .coregroup files,
-	// published in the CoreGroups shared array (see Provider::CoreGroup). InstrumentHeader.CoreGroupId
+	// published in the CoreGroups shared array (see Provider::CoreGroup). InstrumentState.CoreGroupId
 	// stays the numeric key.
 
 	// TradingStatus lives in Tick.hpp now (it rides the instrument data ring as a tick).
@@ -177,22 +178,29 @@ namespace Data
 		return value < 0 ? -result : result;
 	}
 
-	// The facts every instrument has, owned by the catalog: the catalog record holds this struct and the header holds the same
-	// struct, so each is defined once, and nothing that changes after listing, nothing the server stamps and nothing derived is in
-	// it (see Spec.md "Instrument definitions"). 52 bytes. C# Data/Instrument.cs InstrumentDefinition.
+	// The facts every instrument has, owned by the catalog: the catalog record holds this struct and the row holds the same struct
+	// as its first 64 bytes, so each is defined once, and nothing that changes after listing, nothing the server stamps and nothing
+	// derived is in it (see Spec.md "Instrument definitions"). Its first byte is the row's type. 64 bytes. C# Data/Instrument.cs
+	// InstrumentDefinition.
 	struct InstrumentDefinition
 	{
-		Data::InstrumentType InstrumentType{};   // @0
-		Data::Currency Currency{};               // @1: what the contract is valued and paid in: a pair's quote, an inverse perpetual's base; USD when unstamped
-		Data::TickRuleType TickRuleType{};       // @2: CME's variable tick rule; None for a fixed grid
-		uint8_t _reserved0 = 0;                  // @3
-		Tools::String8 Exchange;                 // @4: the MIC (XCME, XNYM), or a fixed code where there is none (EQUS, BINANCE)
-		Tools::String8 Root;                     // @12: the product: ES, the option product EW1, a stock's ticker, an index's code, a pair BTC-USDT
-		Tools::String4 ProductGroupRoot;         // @20: the group CME counts message efficiency under (MDP3 SecurityGroup, tag 1151)
-		int32_t ExchangeInstrumentId = 0;        // @24: the venue's own id; reused across years, never a catalog key (-1 none)
-		double PointValue = 0;                   // @28: what a price move of 1.0 is worth, in Currency, on one contract (ES 50, ZC 50, BTC-USDT 0.00001)
-		double Multiplier = 0;                   // @36: one contract in its unit: 50 for ES, 5,000 bushels for ZC, 0.00001 BTC, 1,000,000 EUR, 1 share
-		double DisplayFactor = 0;                // @44: CME's display factor (tag 9787), which the C++ CME server reads
+		// @0: the type; the file's "InstrumentType". Why a union: C# reads the header's type through an InstrumentType property
+		union
+		{
+			Data::Header<Data::InstrumentType> Header = Data::Header<Data::InstrumentType>(Data::InstrumentType::Instrument);
+			Data::InstrumentType InstrumentType;
+		};
+		Data::Currency Currency{};               // @4: what the contract is valued and paid in: a pair's quote, an inverse perpetual's base; USD when unstamped
+		Data::TickRuleType TickRuleType{};       // @5: CME's variable tick rule, whose bands the server's TickBands holds; None for a fixed grid
+		uint8_t _reserved0[2] = {};              // @6..@7
+		Tools::String8 Exchange;                 // @8: the MIC (XCME, XNYM), or a fixed code where there is none (EQUS, BINANCE)
+		Tools::String8 Root;                     // @16: the product: ES, the option product EW1, a stock's ticker, an index's code, a pair BTC-USDT
+		Tools::String8 ProductGroupRoot;         // @24: the group CME counts message efficiency under (MDP3 SecurityGroup, tag 1151): ZC, SNVDA
+		int32_t ExchangeInstrumentId = 0;        // @32: the venue's own id; reused across years, never a catalog key (-1 none)
+		uint8_t _reserved1[4] = {};              // @36..@39
+		double PointValue = 0;                   // @40: what a price move of 1.0 is worth, in Currency, on one contract (ES 50, ZC 50, BTC-USDT 0.00001)
+		double Multiplier = 0;                   // @48: one contract in its unit: 50 for ES, 5,000 bushels for ZC, 0.00001 BTC, 1,000,000 EUR, 1 share
+		double DisplayFactor = 0;                // @56: CME's display factor (tag 9787), which the C++ CME server reads; ends @63
 
 		// The names a type with no definition of its own takes: an index's, and a pair's from its Root ("BTC-USDT")
 		std::unique_ptr<Data::IndexSymbology> NewIndexSymbology() const
@@ -223,32 +231,31 @@ namespace Data
 		};
 	};
 
-	static_assert(sizeof(InstrumentDefinition) == 52);
-	static_assert(offsetof(InstrumentDefinition, Exchange) == 4 && offsetof(InstrumentDefinition, Root) == 12 && offsetof(InstrumentDefinition, ProductGroupRoot) == 20);
-	static_assert(offsetof(InstrumentDefinition, ExchangeInstrumentId) == 24 && offsetof(InstrumentDefinition, PointValue) == 28 && offsetof(InstrumentDefinition, Multiplier) == 36 && offsetof(InstrumentDefinition, DisplayFactor) == 44);
+	static_assert(sizeof(InstrumentDefinition) == 64 && offsetof(InstrumentDefinition, Currency) == 4 && offsetof(InstrumentDefinition, TickRuleType) == 5);
+	static_assert(offsetof(InstrumentDefinition, Exchange) == 8 && offsetof(InstrumentDefinition, Root) == 16 && offsetof(InstrumentDefinition, ProductGroupRoot) == 24);
+	static_assert(offsetof(InstrumentDefinition, ExchangeInstrumentId) == 32 && offsetof(InstrumentDefinition, PointValue) == 40 && offsetof(InstrumentDefinition, Multiplier) == 48 && offsetof(InstrumentDefinition, DisplayFactor) == 56);
 
-	// What every published header starts with: the catalog's definition, then the run time: what the server stamps (ids, CoreGroup,
-	// trading status, fees, the price band) and the price grid now. A value that changes over a contract's life holds its current
-	// value here: live, the C++ server sets the tick size and the front month from CME (see Spec.md "Instrument definitions").
-	struct InstrumentHeader
+	// What the server allocates or the feed moves on every row, @128: its ids, CoreGroup, trading status and price band, the price
+	// grid now and the fees. A value that changes over a contract's life holds its current value here: the tick size from a TickSize
+	// generic tick (the catalog has the listing value); live, the C++ server sets it from CME. Each type's own run-time fields follow
+	// it @200 (see Spec.md "Instrument rows"). 72 bytes. C# Data/Instrument.cs InstrumentState.
+	struct InstrumentState
 	{
-		Data::Header<Data::InstrumentType> Header = Data::Header<Data::InstrumentType>(Data::InstrumentType::Instrument);   // @0
-		InstrumentDefinition Definition;            // @4: the catalog's, copied whole when the header is built
-		int32_t InstrumentHeaderId = 0;             // @56: its row; the server's
-		int32_t InstrumentId = 0;                   // @60: -1 until a client allocates it
-		uint8_t CoreGroupId = 0;                    // @64
-		Data::TradingStatus TradingStatus{};        // @65
-		int8_t ProductGroupId = 0;                  // @66: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
-		bool IsImpliedMatching = false;             // @67: the exchange makes implied prices in this book now; false until the feed says. Server only
-		int32_t UpperTicksBound = std::numeric_limits<int32_t>::max();   // @68: the exchange's daily price band now, in grid ticks: nothing trades above it; INT32_MAX none. Server only (see Spec.md "Generic ticks")
-		int32_t LowerTicksBound = std::numeric_limits<int32_t>::min();   // @72: nothing trades below it; INT32_MIN none. Server only
-		Tools::Timestamp TradingStatusTimestamp = Tools::Timestamp(0);   // @76: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
-		double TickSize = 0;                        // @84: the price grid now (see Spec.md "Prices and ticks")
-		double InverseTickSize = 0;                 // @92: 1 / TickSize, written with it by SetTickSize only
-		Fee ExchangeMakerFee;                       // @100: the exchange's fee when our order was the passive one. The server's Fees file
-		Fee ExchangeTakerFee;                       // @109: the exchange's fee when our order took liquidity
-		Fee ClearingFee;                            // @118: the clearing fee
-		uint8_t _reserved1 = 0;                     // @127
+		int32_t InstrumentHeaderId = 0;             // @0 (row @128): its row; the server's
+		int32_t InstrumentId = 0;                   // @4: -1 until a client allocates it
+		uint8_t CoreGroupId = 0;                    // @8
+		Data::TradingStatus TradingStatus{};        // @9
+		int8_t ProductGroupId = 0;                  // @10: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
+		bool IsImpliedMatching = false;             // @11: the exchange makes implied prices in this book now; false until the feed says. Server only
+		int32_t UpperTicksBound = std::numeric_limits<int32_t>::max();   // @12: the exchange's daily price band now, in grid ticks: nothing trades above it; INT32_MAX none. Server only (see Spec.md "Generic ticks")
+		int32_t LowerTicksBound = std::numeric_limits<int32_t>::min();   // @16: nothing trades below it; INT32_MIN none. Server only
+		Tools::Timestamp TradingStatusTimestamp = Tools::Timestamp(0);   // @20: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
+		double TickSize = 0;                        // @28: the price grid now: the catalog's listing value, moved by a TickSize generic tick (see Spec.md "No schedule")
+		double InverseTickSize = 0;                 // @36: 1 / TickSize, written with it by SetTickSize only
+		Fee ExchangeMakerFee;                       // @44: the exchange's fee when our order was the passive one. The server's Fees file
+		Fee ExchangeTakerFee;                       // @53: the exchange's fee when our order took liquidity
+		Fee ClearingFee;                            // @62: the clearing fee; ends @70
+		uint8_t _reserved0 = 0;                     // @71
 
 		// Moves the price grid: TickSize and its inverse together, the inverse exact in decimal so RoundToTicks agrees with the grid.
 		void SetTickSize(double tickSize)
@@ -260,9 +267,6 @@ namespace Data
 		// The grid tick nearest this price.
 		int32_t RoundToTicks(double price) const { return static_cast<int32_t>(Tools::RoundToInt(price * InverseTickSize)); }
 
-		// What one tick is worth, in Currency, at the tick size now (MZC 2.50, ES 12.50). Derived, never stored: a tick-size change would need it rescaled.
-		double TickValue() const { return Definition.PointValue * TickSize; }
-
 		std::string ToString() const
 		{
 			return Tools::Json::Serialize(*this);
@@ -270,10 +274,8 @@ namespace Data
 
 		struct glaze
 		{
-			using T = InstrumentHeader;
+			using T = InstrumentState;
 			static constexpr auto value = glz::object(
-				"Header", &T::Header,
-				"Definition", &T::Definition,
 				"InstrumentHeaderId", &T::InstrumentHeaderId,
 				"InstrumentId", &T::InstrumentId,
 				"CoreGroupId", &T::CoreGroupId,
@@ -292,14 +294,13 @@ namespace Data
 		};
 	};
 
-	static_assert(sizeof(InstrumentHeader) == 128, "InstrumentHeader size must be 128 bytes");
-	static_assert(offsetof(InstrumentHeader, Definition) == 4 && offsetof(InstrumentHeader, InstrumentHeaderId) == 56 && offsetof(InstrumentHeader, InstrumentId) == 60);
-	static_assert(offsetof(InstrumentHeader, CoreGroupId) == 64 && offsetof(InstrumentHeader, TradingStatus) == 65 && offsetof(InstrumentHeader, ProductGroupId) == 66);
-	static_assert(offsetof(InstrumentHeader, IsImpliedMatching) == 67 && offsetof(InstrumentHeader, UpperTicksBound) == 68 && offsetof(InstrumentHeader, LowerTicksBound) == 72);
-	static_assert(offsetof(InstrumentHeader, TradingStatusTimestamp) == 76 && offsetof(InstrumentHeader, TickSize) == 84 && offsetof(InstrumentHeader, InverseTickSize) == 92);
-	static_assert(offsetof(InstrumentHeader, ExchangeMakerFee) == 100 && offsetof(InstrumentHeader, ExchangeTakerFee) == 109 && offsetof(InstrumentHeader, ClearingFee) == 118);
+	static_assert(sizeof(InstrumentState) == 72, "InstrumentState size must be 72 bytes");
+	static_assert(offsetof(InstrumentState, InstrumentId) == 4 && offsetof(InstrumentState, CoreGroupId) == 8 && offsetof(InstrumentState, TradingStatus) == 9 && offsetof(InstrumentState, ProductGroupId) == 10);
+	static_assert(offsetof(InstrumentState, IsImpliedMatching) == 11 && offsetof(InstrumentState, UpperTicksBound) == 12 && offsetof(InstrumentState, LowerTicksBound) == 16);
+	static_assert(offsetof(InstrumentState, TradingStatusTimestamp) == 20 && offsetof(InstrumentState, TickSize) == 28 && offsetof(InstrumentState, InverseTickSize) == 36);
+	static_assert(offsetof(InstrumentState, ExchangeMakerFee) == 44 && offsetof(InstrumentState, ExchangeTakerFee) == 53 && offsetof(InstrumentState, ClearingFee) == 62);
 
-	// A future's own facts, owned by the catalog. 32 bytes.
+	// A future's own facts, owned by the catalog. 64 bytes: every type's own definition takes the row's @64-@127.
 	struct FutureDefinition
 	{
 		Tools::Timestamp LastTradeTimestamp = Tools::Timestamp(0);       // @0: when it stops trading (CME event type 7); it can move, so it is never in the name
@@ -307,7 +308,7 @@ namespace Data
 		Data::ContractPeriod Contract;                                  // @16: its own period (CME tag 200): a month, or the day of a daily or weekly; the name's contract part
 		Data::SettlementType SettlementType{};                          // @24
 		Data::AssetClass AssetClass{};                                  // @25: what it trades in (CME tag 462)
-		uint8_t _reserved0[6] = {};                                     // @26..@31
+		uint8_t _reserved0[38] = {};                                    // @26..@63
 
 		// The last moment a market maker who never takes delivery may hold it: the first position day's open for a physical contract
 		// (a long can be assigned delivery from then), else its last trade (see Spec.md "Flat by")
@@ -335,9 +336,9 @@ namespace Data
 		};
 	};
 
-	static_assert(sizeof(FutureDefinition) == 32 && offsetof(FutureDefinition, Contract) == 16 && offsetof(FutureDefinition, SettlementType) == 24 && offsetof(FutureDefinition, AssetClass) == 25);
+	static_assert(sizeof(FutureDefinition) == 64 && offsetof(FutureDefinition, Contract) == 16 && offsetof(FutureDefinition, SettlementType) == 24 && offsetof(FutureDefinition, AssetClass) == 25);
 
-	// An option's own facts, owned by the catalog. 32 bytes.
+	// An option's own facts, owned by the catalog. 64 bytes.
 	struct OptionDefinition
 	{
 		double StrikePrice = 0;                                      // @0: exact, in the underlying's price units; may be negative
@@ -347,7 +348,7 @@ namespace Data
 		Data::ExerciseType ExerciseType{};                          // @25
 		Data::SettlementType SettlementType{};                      // @26
 		Data::AssetClass AssetClass{};                              // @27: CME tag 462, or its underlying's where CME gives none
-		uint8_t _reserved0[4] = {};                                 // @28..@31
+		uint8_t _reserved0[36] = {};                                // @28..@63
 
 		std::unique_ptr<Data::OptionSymbology> NewSymbology(const InstrumentDefinition& definition) const
 		{
@@ -369,16 +370,16 @@ namespace Data
 		};
 	};
 
-	static_assert(sizeof(OptionDefinition) == 32 && offsetof(OptionDefinition, Contract) == 16 && offsetof(OptionDefinition, OptionType) == 24 && offsetof(OptionDefinition, SettlementType) == 26 && offsetof(OptionDefinition, AssetClass) == 27);
+	static_assert(sizeof(OptionDefinition) == 64 && offsetof(OptionDefinition, Contract) == 16 && offsetof(OptionDefinition, OptionType) == 24 && offsetof(OptionDefinition, SettlementType) == 26 && offsetof(OptionDefinition, AssetClass) == 27);
 
-	// A stock's own facts, owned by the catalog. 40 bytes.
+	// A stock's own facts, owned by the catalog. 64 bytes.
 	struct StockDefinition
 	{
 		Tools::String16 Isin;                                 // @0: survives a ticker change; empty when the source has none
 		Tools::String8 PrimaryExchange;                       // @16: the MIC of its primary exchange (XNAS, XNYS)
 		Tools::Timestamp ListingDate = Tools::Timestamp(0);   // @24: set only on a ticker reused by a later company, and then part of its name; MinValue otherwise
 		int32_t RoundLotSize = 0;                             // @32
-		uint8_t _reserved0[4] = {};                           // @36..@39
+		uint8_t _reserved0[28] = {};                          // @36..@63
 
 		std::unique_ptr<Data::StockSymbology> NewSymbology(const InstrumentDefinition& definition) const
 		{
@@ -397,14 +398,14 @@ namespace Data
 		};
 	};
 
-	static_assert(sizeof(StockDefinition) == 40 && offsetof(StockDefinition, ListingDate) == 24 && offsetof(StockDefinition, RoundLotSize) == 32);
+	static_assert(sizeof(StockDefinition) == 64 && offsetof(StockDefinition, ListingDate) == 24 && offsetof(StockDefinition, RoundLotSize) == 32);
 
-	// A perpetual swap's own facts, owned by the catalog: its pair is its Root, what it pays in its Currency. 16 bytes.
+	// A perpetual swap's own facts, owned by the catalog: its pair is its Root, what it pays in its Currency. 64 bytes.
 	struct PerpetualDefinition
 	{
 		Tools::Duration FundingInterval;   // @0: how often funding is paid (8 hours)
 		bool IsInverse = false;            // @8: profit paid in the base asset, which is then Definition.Currency; not supported yet
-		uint8_t _reserved0[7] = {};        // @9..@15
+		uint8_t _reserved0[55] = {};       // @9..@63
 
 		std::unique_ptr<Data::PerpetualSymbology> NewSymbology(const InstrumentDefinition& definition) const
 		{
@@ -421,7 +422,7 @@ namespace Data
 		};
 	};
 
-	static_assert(sizeof(PerpetualDefinition) == 16 && offsetof(PerpetualDefinition, IsInverse) == 8);
+	static_assert(sizeof(PerpetualDefinition) == 64 && offsetof(PerpetualDefinition, IsInverse) == 8);
 
 	// One band of a variable tick rule: from this price up (inclusive, in ticks of the instrument's grid) orders trade on this step.
 	// An exclusive bound is the next grid price: CME's "P > 500" on a 5 grid is FromTicks 101. 8 bytes.
@@ -440,15 +441,31 @@ namespace Data
 		};
 	};
 
-	// The current bands of an instrument's variable tick rule (CME tag 6350), lowest first: up to 8, since a rule's levels can
-	// mirror around zero (CME rules 17 and 18 have four levels a side from 2026-06-28). They change over time, so they are run time:
-	// dated TickBands entries in the catalog's schedule, applied by whoever runs the clock. Empty for a fixed grid. The last 64
-	// bytes of every type's 256-byte row, after the longest type header (LeggedHeader, 184). Read on the hot path. Whoever publishes
-	// a row writes all 64 bytes in that one row write.
+	// One variable tick rule's bands as its file states them: <server>/TickRules/<rule>.tickrule, static JSON the server loads at
+	// startup (see Spec.md "Tick bands"). Cold path. C# Data/Instrument.cs TickRule.
+	struct TickRule
+	{
+		static constexpr int32_t s_capacity = 256;   // the server's TickBands rows: one per TickRuleType value
+
+		Data::TickRuleType TickRuleType{};
+		std::vector<TickBand> TickBands;   // lowest first, in grid ticks of the rule's finest step
+
+		struct glaze
+		{
+			using T = TickRule;
+			static constexpr auto value = glz::object(
+				"TickRuleType", &T::TickRuleType,
+				"TickBands", &T::TickBands
+			);
+		};
+	};
+
+	// The bands of a variable tick rule (CME tag 6350), lowest first: up to 8, since a rule's levels can mirror around zero (CME
+	// rules 17 and 18 have four levels a side from 2026-06-28). One per rule, shared by every instrument on it: the server's
+	// TickBands, indexed by TickRuleType (see Spec.md "Tick bands"). Empty for a fixed grid. Read on the hot path.
 	struct TickBands
 	{
 		static constexpr int32_t s_capacity = 8;
-		static constexpr int32_t s_offset = 192;   // where every row holds them
 
 		TickBand _bands[s_capacity] = {};
 
@@ -471,17 +488,17 @@ namespace Data
 			return stepTicks;
 		}
 
-		// The bands as the catalog states them, checked: at most eight, ascending, every step at least one grid tick. Throws otherwise.
+		// The bands as a rule's file states them, checked: at most eight, ascending, every step at least one grid tick. Throws otherwise.
 		static TickBands FromBands(std::span<const TickBand> tickBands)
 		{
-			// Step 1: the catalog's bands must fit and make sense
+			// Step 1: the file's bands must fit and make sense
 			if (tickBands.size() > static_cast<size_t>(s_capacity))
 				throw std::invalid_argument("TickBands.FromBands: " + std::to_string(tickBands.size()) + " bands, must be " + std::to_string(s_capacity) + " or fewer; widen TickBands");
 			for (size_t bandIndex = 0; bandIndex < tickBands.size(); bandIndex++)
 			{
 				bool isAscending = bandIndex == 0 || tickBands[bandIndex].FromTicks > tickBands[bandIndex - 1].FromTicks;
 				if (!isAscending || tickBands[bandIndex].StepTicks < 1)
-					throw std::invalid_argument("TickBands.FromBands: band " + std::to_string(bandIndex) + " from " + std::to_string(tickBands[bandIndex].FromTicks) + " step " + std::to_string(tickBands[bandIndex].StepTicks) + ", must start above the band before it with a step of 1 or more ticks; correct the catalog's TickBands entry");
+					throw std::invalid_argument("TickBands.FromBands: band " + std::to_string(bandIndex) + " from " + std::to_string(tickBands[bandIndex].FromTicks) + " step " + std::to_string(tickBands[bandIndex].StepTicks) + ", must start above the band before it with a step of 1 or more ticks; correct the rule's .tickrule file");
 			}
 
 			// Step 2: copy them in, the rest of the slots left empty
@@ -493,18 +510,19 @@ namespace Data
 
 	static_assert(sizeof(TickBands) == 64 && Tools::PlainOldData<TickBands>);
 
-	struct InstrumentHeader256;
+	struct InstrumentHeader;
 
-	// A future's row: 161 bytes.
+	// A future's row: 201 bytes of the 256.
 	struct FutureHeader
 	{
-		Data::InstrumentHeader InstrumentHeader;   // @0
-		FutureDefinition Future;                   // @128: the catalog's
-		bool IsFrontMonth = false;                 // @160: the current value of the catalog's front-month timeline, applied by whoever runs the clock
+		InstrumentDefinition Definition;   // @0
+		FutureDefinition Future;           // @64: the catalog's
+		InstrumentState State;             // @128
+		bool IsFrontMonth = false;         // @200: live from CME's lead-month list
 
 		std::unique_ptr<Data::FutureSymbology> Symbology() const
 		{
-			return Future.NewSymbology(InstrumentHeader.Definition);
+			return Future.NewSymbology(Definition);
 		}
 
 		std::string ToString() const
@@ -517,25 +535,27 @@ namespace Data
 			using T = FutureHeader;
 			static constexpr auto value = glz::object(
 				"Symbology", glz::custom<glz::skip{}, Tools::NullIfThrows<&T::Symbology>>,
-				"InstrumentHeader", &T::InstrumentHeader,
+				"Definition", &T::Definition,
 				"Future", &T::Future,
+				"State", &T::State,
 				"IsFrontMonth", &T::IsFrontMonth
 			);
 		};
 	};
 
-	static_assert(sizeof(FutureHeader) == 161 && offsetof(FutureHeader, Future) == 128 && offsetof(FutureHeader, IsFrontMonth) == 160);
+	static_assert(sizeof(FutureHeader) == 201 && offsetof(FutureHeader, Future) == 64 && offsetof(FutureHeader, State) == 128 && offsetof(FutureHeader, IsFrontMonth) == 200);
 
-	// An option's row: 164 bytes.
+	// An option's row: 204 bytes of the 256.
 	struct OptionHeader
 	{
-		Data::InstrumentHeader InstrumentHeader;      // @0
-		OptionDefinition Option;                      // @128: the catalog's
-		int32_t UnderlyingInstrumentHeaderId = -1;    // @160: the underlying's row (a future, a stock or an index), resolved by name when the header is built; -1 none
+		InstrumentDefinition Definition;              // @0
+		OptionDefinition Option;                      // @64: the catalog's
+		InstrumentState State;                        // @128
+		int32_t UnderlyingInstrumentHeaderId = -1;    // @200: the underlying's row (a future, a stock or an index), resolved by name when the row is built; -1 none
 
 		std::unique_ptr<Data::OptionSymbology> Symbology() const
 		{
-			return Option.NewSymbology(InstrumentHeader.Definition);
+			return Option.NewSymbology(Definition);
 		}
 
 		std::string ToString() const
@@ -548,25 +568,27 @@ namespace Data
 			using T = OptionHeader;
 			static constexpr auto value = glz::object(
 				"Symbology", glz::custom<glz::skip{}, Tools::NullIfThrows<&T::Symbology>>,
-				"InstrumentHeader", &T::InstrumentHeader,
+				"Definition", &T::Definition,
 				"Option", &T::Option,
+				"State", &T::State,
 				"UnderlyingInstrumentHeaderId", &T::UnderlyingInstrumentHeaderId
 			);
 		};
 	};
 
-	static_assert(sizeof(OptionHeader) == 164 && offsetof(OptionHeader, UnderlyingInstrumentHeaderId) == 160);
+	static_assert(sizeof(OptionHeader) == 204 && offsetof(OptionHeader, Option) == 64 && offsetof(OptionHeader, State) == 128 && offsetof(OptionHeader, UnderlyingInstrumentHeaderId) == 200);
 
-	// A stock's row: 169 bytes.
+	// A stock's row: 201 bytes of the 256.
 	struct StockHeader
 	{
-		Data::InstrumentHeader InstrumentHeader;   // @0
-		StockDefinition Stock;                     // @128: the catalog's
-		Data::ShortSaleStatus ShortSaleStatus = Data::ShortSaleStatus::Unknown;   // @168: Unknown until the feed says (see Spec.md "Generic ticks"). Server only
+		InstrumentDefinition Definition;   // @0
+		StockDefinition Stock;             // @64: the catalog's
+		InstrumentState State;             // @128
+		Data::ShortSaleStatus ShortSaleStatus = Data::ShortSaleStatus::Unknown;   // @200: Unknown until the feed says (see Spec.md "Generic ticks"). Server only
 
 		std::unique_ptr<Data::StockSymbology> Symbology() const
 		{
-			return Stock.NewSymbology(InstrumentHeader.Definition);
+			return Stock.NewSymbology(Definition);
 		}
 
 		std::string ToString() const
@@ -579,28 +601,30 @@ namespace Data
 			using T = StockHeader;
 			static constexpr auto value = glz::object(
 				"Symbology", glz::custom<glz::skip{}, Tools::NullIfThrows<&T::Symbology>>,
-				"InstrumentHeader", &T::InstrumentHeader,
+				"Definition", &T::Definition,
 				"Stock", &T::Stock,
+				"State", &T::State,
 				"ShortSaleStatus", &T::ShortSaleStatus
 			);
 		};
 	};
 
-	static_assert(sizeof(StockHeader) == 169 && offsetof(StockHeader, ShortSaleStatus) == 168);
+	static_assert(sizeof(StockHeader) == 201 && offsetof(StockHeader, Stock) == 64 && offsetof(StockHeader, State) == 128 && offsetof(StockHeader, ShortSaleStatus) == 200);
 
-	// A perpetual swap's row: 176 bytes.
+	// A perpetual swap's row: 232 bytes of the 256.
 	struct PerpetualHeader
 	{
-		Data::InstrumentHeader InstrumentHeader;                       // @0
-		PerpetualDefinition Perpetual;                                 // @128: the catalog's
-		double FundingRate = 0;                                        // @144: the current period's rate, from the feed
-		Tools::Timestamp NextFundingTimestamp = Tools::Timestamp(0);   // @152: from the feed
-		double MarkPrice = 0;                                          // @160: from the feed
-		double IndexPrice = 0;                                         // @168: from the feed
+		InstrumentDefinition Definition;                               // @0
+		PerpetualDefinition Perpetual;                                 // @64: the catalog's
+		InstrumentState State;                                         // @128
+		double FundingRate = 0;                                        // @200: the current period's rate, from the feed
+		Tools::Timestamp NextFundingTimestamp = Tools::Timestamp(0);   // @208: from the feed
+		double MarkPrice = 0;                                          // @216: from the feed
+		double IndexPrice = 0;                                         // @224: from the feed
 
 		std::unique_ptr<Data::PerpetualSymbology> Symbology() const
 		{
-			return Perpetual.NewSymbology(InstrumentHeader.Definition);
+			return Perpetual.NewSymbology(Definition);
 		}
 
 		std::string ToString() const
@@ -613,8 +637,9 @@ namespace Data
 			using T = PerpetualHeader;
 			static constexpr auto value = glz::object(
 				"Symbology", glz::custom<glz::skip{}, Tools::NullIfThrows<&T::Symbology>>,
-				"InstrumentHeader", &T::InstrumentHeader,
+				"Definition", &T::Definition,
 				"Perpetual", &T::Perpetual,
+				"State", &T::State,
 				"FundingRate", &T::FundingRate,
 				"NextFundingTimestamp", &T::NextFundingTimestamp,
 				"MarkPrice", &T::MarkPrice,
@@ -623,7 +648,7 @@ namespace Data
 		};
 	};
 
-	static_assert(sizeof(PerpetualHeader) == 176 && offsetof(PerpetualHeader, FundingRate) == 144 && offsetof(PerpetualHeader, IndexPrice) == 168);
+	static_assert(sizeof(PerpetualHeader) == 232 && offsetof(PerpetualHeader, State) == 128 && offsetof(PerpetualHeader, FundingRate) == 200 && offsetof(PerpetualHeader, IndexPrice) == 224);
 
 	struct LegHeader
 	{
@@ -641,14 +666,16 @@ namespace Data
 	};
 	static_assert(sizeof(LegHeader) == 8, "LegHeader must be 8 bytes");
 
-	// A spread's row: 184 bytes. Legs may be on other roots, in ratios, and up to six; the catalog names them, the builder resolves
-	// them to rows.
+	// A spread's row: 200 bytes of the 256. Legs may be on other roots, in ratios, and up to six; the catalog names them, the
+	// builder resolves them to rows, and they are the spread's own definition @64.
 	struct LeggedHeader
 	{
-		Data::InstrumentHeader InstrumentHeader;   // @0
-		int32_t LegCount = 0;                      // @128
-		uint8_t _reserved0[4] = {};                // @132..@135
-		LegHeader Leg0, Leg1, Leg2, Leg3, Leg4, Leg5;   // @136 → 184
+		InstrumentDefinition Definition;                // @0
+		int32_t LegCount = 0;                           // @64
+		uint8_t _reserved0[4] = {};                     // @68..@71
+		LegHeader Leg0, Leg1, Leg2, Leg3, Leg4, Leg5;   // @72..@119
+		uint8_t _reserved1[8] = {};                     // @120..@127
+		InstrumentState State;                          // @128
 
 		// Live legs, in the name's order. Clamped: LegCount comes from shared memory and a span constructor does no validation.
 		std::span<const LegHeader> Legs() const
@@ -657,7 +684,7 @@ namespace Data
 		}
 
 		// Legs reference sibling headers by id; the context hooks this, like InstrumentDetails.GetLeg.
-		static inline std::function<InstrumentHeader256(int32_t)> GetLegHeader;
+		static inline std::function<InstrumentHeader(int32_t)> GetLegHeader;
 
 		std::unique_ptr<Data::SpreadSymbology> Symbology() const;
 
@@ -671,83 +698,66 @@ namespace Data
 			using T = LeggedHeader;
 			static constexpr auto value = glz::object(
 				"Symbology", glz::custom<glz::skip{}, Tools::NullIfThrows<&T::Symbology>>,
-				"InstrumentHeader", &T::InstrumentHeader,
+				"Definition", &T::Definition,
 				"LegCount", &T::LegCount,
 				"Leg0", &T::Leg0,
 				"Leg1", &T::Leg1,
 				"Leg2", &T::Leg2,
 				"Leg3", &T::Leg3,
 				"Leg4", &T::Leg4,
-				"Leg5", &T::Leg5
+				"Leg5", &T::Leg5,
+				"State", &T::State
 			);
 		};
 	};
 
-	static_assert(sizeof(LeggedHeader) == 184 && offsetof(LeggedHeader, LegCount) == 128 && offsetof(LeggedHeader, Leg0) == 136);
+	static_assert(sizeof(LeggedHeader) == 200 && offsetof(LeggedHeader, LegCount) == 64 && offsetof(LeggedHeader, Leg0) == 72 && offsetof(LeggedHeader, Leg5) == 112 && offsetof(LeggedHeader, State) == 128);
 
-	// Why every accessor is const-safe: rows are read through readonly refs (see C#'s note on InstrumentHeader256)
-	struct InstrumentHeader256
+	// One instrument's row in <server>/InstrumentHeaders, 256 bytes: its first half is what the catalog fixes (the definition @0,
+	// its type's own @64), its second what the server allocates or the feed moves (InstrumentState @128, its type's own @200), so a
+	// reader knows from where a field sits whether it can change (see Spec.md "Instrument rows"). Its type's fields are read through
+	// the As* views. All zeros when default-built, as C#'s default row. C# Data/Instrument.cs InstrumentHeader.
+	// Why every accessor is const-safe: rows are read through readonly refs (see C#'s note on InstrumentHeader)
+	struct InstrumentHeader
 	{
-		InstrumentHeader256() : Raw{}
+		InstrumentDefinition Definition;      // @0: the catalog's, copied whole when the row is built; @64-@127 the type's own
+		uint8_t _typeDefinition[64];          // @64: read through the As* views
+		InstrumentState State;                // @128: @200-@255 the type's own
+		uint8_t _typeState[56];               // @200: read through the As* views
+
+		// Why zeros: C#'s row has no constructor, so a new one is all zeros, its definition's type and its band's bounds included
+		InstrumentHeader()
 		{
+			std::memset(static_cast<void*>(this), 0, sizeof(InstrumentHeader));
 		}
 
-		// Why an overlay member for the bands: they sit at the same offset in every type's row
-		struct TickBandsOverlay
-		{
-			uint8_t _typeHeader[Data::TickBands::s_offset];
-			Data::TickBands TickBands;
-		};
-
-		union {
-			InstrumentHeader Base;
-			FutureHeader Future;
-			OptionHeader Option;
-			StockHeader Stock;
-			PerpetualHeader Perpetual;
-			LeggedHeader Legged;
-			TickBandsOverlay _tickBandsOverlay;
-			uint8_t Raw[256];
-		};
-
-		InstrumentHeader& AsInstrumentHeader()
-		{
-			return Base;
-		}
-
-		const InstrumentHeader& AsInstrumentHeader() const
-		{
-			return Base;
-		}
+		// What one tick is worth, in Currency, at the tick size now (MZC 2.50, ES 12.50). Derived, never stored: PointValue and TickSize are the facts.
+		double TickValue() const { return Definition.PointValue * State.TickSize; }
 
 		// CME charges message efficiency's full weight only for a lead-month outright, a tenth for a back month and for every
 		// spread (see Spec.md). Why not AsFuture: it throws for a spread, which is the common answer here, not an error.
 		bool IsFrontMonthOutright() const
 		{
-			return Base.Definition.InstrumentType == InstrumentType::Future && Future.IsFrontMonth;
+			return Definition.InstrumentType == InstrumentType::Future && reinterpret_cast<const FutureHeader*>(this)->IsFrontMonth;
 		}
 
-		// The row's variable tick bands, the same 64 bytes for every type (see TickBands)
-		Data::TickBands& TickBands() { return _tickBandsOverlay.TickBands; }
-		const Data::TickBands& TickBands() const { return _tickBandsOverlay.TickBands; }
-
-		// Overlay accessors are TYPE-GUARDED: a realtime context holds spreads and unfilled slots
-		// too, and reading the wrong overlay is silent garbage, not an error, without the check.
-		FutureHeader& AsFuture() { ThrowIfNot(Data::InstrumentType::Future); return Future; }
-		const FutureHeader& AsFuture() const { ThrowIfNot(Data::InstrumentType::Future); return Future; }
-		OptionHeader& AsOption() { ThrowIfNot(Data::InstrumentType::Option); return Option; }
-		const OptionHeader& AsOption() const { ThrowIfNot(Data::InstrumentType::Option); return Option; }
-		LeggedHeader& AsLegged() { ThrowIfNot(Data::InstrumentType::Spread); return Legged; }
-		const LeggedHeader& AsLegged() const { ThrowIfNot(Data::InstrumentType::Spread); return Legged; }
-		StockHeader& AsStock() { ThrowIfNot(Data::InstrumentType::Stock); return Stock; }
-		const StockHeader& AsStock() const { ThrowIfNot(Data::InstrumentType::Stock); return Stock; }
-		PerpetualHeader& AsPerpetual() { ThrowIfNot(Data::InstrumentType::Perpetual); return Perpetual; }
-		const PerpetualHeader& AsPerpetual() const { ThrowIfNot(Data::InstrumentType::Perpetual); return Perpetual; }
+		// Type-guarded views: a realtime context holds spreads and unfilled slots too, and reading the wrong view is silent garbage,
+		// not an error, without the check. Why reinterpret_cast: C#'s Unsafe.As; the build has -fno-strict-aliasing.
+		FutureHeader& AsFuture() { return As<FutureHeader>(Data::InstrumentType::Future); }
+		const FutureHeader& AsFuture() const { return As<FutureHeader>(Data::InstrumentType::Future); }
+		OptionHeader& AsOption() { return As<OptionHeader>(Data::InstrumentType::Option); }
+		const OptionHeader& AsOption() const { return As<OptionHeader>(Data::InstrumentType::Option); }
+		LeggedHeader& AsLegged() { return As<LeggedHeader>(Data::InstrumentType::Spread); }
+		const LeggedHeader& AsLegged() const { return As<LeggedHeader>(Data::InstrumentType::Spread); }
+		StockHeader& AsStock() { return As<StockHeader>(Data::InstrumentType::Stock); }
+		const StockHeader& AsStock() const { return As<StockHeader>(Data::InstrumentType::Stock); }
+		PerpetualHeader& AsPerpetual() { return As<PerpetualHeader>(Data::InstrumentType::Perpetual); }
+		const PerpetualHeader& AsPerpetual() const { return As<PerpetualHeader>(Data::InstrumentType::Perpetual); }
 
 		// The name its type's header writes; an Instrument has none.
 		std::unique_ptr<Data::Symbology> Symbology() const
 		{
-			Data::InstrumentType instrumentType = Base.Definition.InstrumentType;
+			Data::InstrumentType instrumentType = Definition.InstrumentType;
 			switch (instrumentType)
 			{
 				case Data::InstrumentType::Future:
@@ -761,26 +771,48 @@ namespace Data
 				case Data::InstrumentType::Perpetual:
 					return AsPerpetual().Symbology();
 				case Data::InstrumentType::Forex:
-					return Base.Definition.NewForexSymbology();
+					return Definition.NewForexSymbology();
 				case Data::InstrumentType::Index:
-					return Base.Definition.NewIndexSymbology();
+					return Definition.NewIndexSymbology();
 				default:
-					throw std::invalid_argument("InstrumentHeader256.Symbology: type " + Tools::EnumName(instrumentType) + " has no name");
+					throw std::invalid_argument("InstrumentHeader.Symbology: type " + Tools::EnumName(instrumentType) + " has no name");
 			}
 		}
 
+		struct glaze
+		{
+			using T = InstrumentHeader;
+			static constexpr auto value = glz::object(
+				"Definition", &T::Definition,
+				"State", &T::State
+			);
+		};
+
 	private:
+		template <typename THeader>
+		THeader& As(Data::InstrumentType instrumentType)
+		{
+			ThrowIfNot(instrumentType);
+			return *reinterpret_cast<THeader*>(this);
+		}
+
+		template <typename THeader>
+		const THeader& As(Data::InstrumentType instrumentType) const
+		{
+			ThrowIfNot(instrumentType);
+			return *reinterpret_cast<const THeader*>(this);
+		}
+
 		void ThrowIfNot(Data::InstrumentType instrumentType) const
 		{
-			if (Base.Definition.InstrumentType != instrumentType)
-				throw std::logic_error("InstrumentHeader256.As: the row is a " + Tools::EnumName(Base.Definition.InstrumentType) + ", must be a " + Tools::EnumName(instrumentType));
+			if (Definition.InstrumentType != instrumentType)
+				throw std::logic_error("InstrumentHeader.As: the row is a " + Tools::EnumName(Definition.InstrumentType) + ", must be a " + Tools::EnumName(instrumentType));
 		}
 	};
 
-	static_assert(sizeof(InstrumentHeader256) == 256, "InstrumentHeader256 size must be 256 bytes");
-	static_assert(offsetof(InstrumentHeader256, _tickBandsOverlay) == 0 && offsetof(InstrumentHeader256::TickBandsOverlay, TickBands) == 192);
-	static_assert(Tools::PlainOldData<InstrumentHeader256>, "InstrumentHeader256 must be POD");
-	static_assert(sizeof(LeggedHeader) <= TickBands::s_offset && sizeof(PerpetualHeader) <= TickBands::s_offset, "every type's header ends before the tick bands");
+	static_assert(sizeof(InstrumentHeader) == 256 && offsetof(InstrumentHeader, State) == 128, "InstrumentHeader: 256 bytes, the state @128");
+	static_assert(std::is_trivially_copyable_v<InstrumentHeader> && std::is_standard_layout_v<InstrumentHeader>, "InstrumentHeader must be POD");
+	static_assert(sizeof(LeggedHeader) <= 256 && sizeof(PerpetualHeader) <= 256 && sizeof(OptionHeader) <= 256, "every type's row fits the 256");
 
 	// Symbology built from the legs (signed-weight tokens), resolved through the GetLegHeader hook the context installs.
 	inline std::unique_ptr<Data::SpreadSymbology> LeggedHeader::Symbology() const
@@ -795,7 +827,7 @@ namespace Data
 			symbologies.push_back(GetLegHeader(legHeader.InstrumentHeaderId).Symbology());
 			weights.push_back(legHeader.Weight);
 		}
-		return std::make_unique<Data::SpreadSymbology>(InstrumentHeader.Definition.Exchange.ToString(), InstrumentHeader.Definition.Root.ToString(), std::move(symbologies), std::move(weights));
+		return std::make_unique<Data::SpreadSymbology>(Definition.Exchange.ToString(), Definition.Root.ToString(), std::move(symbologies), std::move(weights));
 	}
 
 	#pragma pack(pop)
@@ -811,7 +843,7 @@ namespace Data
 	class Instrument
 	{
 	protected:
-		Socket::SharedArrayEntry<InstrumentHeader256> _headerEntry;
+		Socket::SharedArrayEntry<InstrumentHeader> _headerEntry;
 		Socket::SharedArrayEntry<MarketByPrice64> _mbpEntry;
 		std::unique_ptr<Data::Symbology> _symbology;
 		double _multiplier = 0;   // one contract in its unit: 5,000 bushels for ZC, 50 for ES, 0.00001 BTC
@@ -819,7 +851,7 @@ namespace Data
 		// This instrument's currency's row in the server's ExchangeRates, handed over at construction: one load, no lookup, per fill.
 		Socket::SharedArrayEntry<double> _exchangeRateEntry;
 
-		Instrument(int32_t id, Socket::SharedArrayEntry<InstrumentHeader256> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry)
+		Instrument(int32_t id, Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry)
 		: _headerEntry(headerEntry),
 		  _mbpEntry(mbpEntry),
 		  _exchangeRateEntry(exchangeRateEntry),
@@ -845,7 +877,7 @@ namespace Data
 
 		// Raised on TRANSITIONS only. The duplicate filter compares against this private mirror,
 		// NOT the header row: the server writes the row before the tick reaches the ring, so a
-		// row-based guard never fires. Header().TradingStatus stays the any-time read.
+		// row-based guard never fires. Header().State.TradingStatus stays the any-time read.
 		std::function<void(const Data::TradingStatusUpdate&)> TradingStatusUpdateEvent;
 
 		// --- One strategy run per ReadSocket pass (see Spec.md / 2026-09-14 report) ---
@@ -929,7 +961,7 @@ namespace Data
 
 		const InstrumentHeader& Header() const
 		{
-			return _headerEntry.GetReadonlyRef().AsInstrumentHeader();
+			return _headerEntry.GetReadonlyRef();
 		}
 
 		const InstrumentDefinition& Definition() const
@@ -944,7 +976,7 @@ namespace Data
 
 		int32_t ProductGroupId() const
 		{
-			return Header().ProductGroupId;
+			return Header().State.ProductGroupId;
 		}
 
 		MarketByPrice64 MarketByPriceCopy()
@@ -964,12 +996,12 @@ namespace Data
 
 		double InverseTickSize() const
 		{
-			return Header().InverseTickSize;
+			return Header().State.InverseTickSize;
 		}
 
 		double TickSize() const
 		{
-			return Header().TickSize;
+			return Header().State.TickSize;
 		}
 
 		std::string Symbol() const
@@ -1012,16 +1044,10 @@ namespace Data
 		template <typename TFillType>
 		const Fee& GetExchangeFee(TFillType fillType) const
 		{
-			return fillType == TFillType::Maker ? Header().ExchangeMakerFee : Header().ExchangeTakerFee;
+			return fillType == TFillType::Maker ? Header().State.ExchangeMakerFee : Header().State.ExchangeTakerFee;
 		}
 
-		// The tradable step at this price, in grid ticks: 1 on a fixed grid, the variable tick rule's band otherwise (see TickBands)
-		int32_t GetStepTicks(int32_t priceTicks) const
-		{
-			return _headerEntry.GetReadonlyRef().TickBands().GetStepTicks(priceTicks);
-		}
-
-		// What CME's message-efficiency weight turns on: false for a spread and for a back month (see InstrumentHeader256).
+		// What CME's message-efficiency weight turns on: false for a spread and for a back month (see InstrumentHeader).
 		bool IsFrontMonthOutright() const
 		{
 			return _headerEntry.GetReadonlyRef().IsFrontMonthOutright();
@@ -1069,7 +1095,7 @@ namespace Data
 
 		bool TryGetQuote(Quote& quote)
 		{
-			if (Header().TradingStatus != TradingStatus::Open)
+			if (Header().State.TradingStatus != TradingStatus::Open)
 			{
 				quote = {};
 				return false;
@@ -1095,7 +1121,7 @@ namespace Data
 
                 // Session state IS the exchange's TradingStatus; Unknown counts as closed, so an
                 // instrument whose status was never published has no quote (see Spec.md).
-                if (Header().TradingStatus != TradingStatus::Open)
+                if (Header().State.TradingStatus != TradingStatus::Open)
                 {
                     quote = {};
                     return false;
@@ -1138,7 +1164,7 @@ namespace Data
 	class Future final : public Instrument
 	{
 	public:
-		Future(int32_t id, Socket::SharedArrayEntry<Data::FutureHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader256>(), mbpEntry, exchangeRateEntry)
+		Future(int32_t id, Socket::SharedArrayEntry<Data::FutureHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
 		{
 		}
 
@@ -1159,7 +1185,7 @@ namespace Data
 	class Option final : public Instrument
 	{
 	public:
-		Option(int32_t id, Socket::SharedArrayEntry<Data::OptionHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader256>(), mbpEntry, exchangeRateEntry)
+		Option(int32_t id, Socket::SharedArrayEntry<Data::OptionHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
 		{
 		}
 
@@ -1179,7 +1205,7 @@ namespace Data
 	class Stock final : public Instrument
 	{
 	public:
-		Stock(int32_t id, Socket::SharedArrayEntry<Data::StockHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader256>(), mbpEntry, exchangeRateEntry)
+		Stock(int32_t id, Socket::SharedArrayEntry<Data::StockHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
 		{
 		}
 
@@ -1194,7 +1220,7 @@ namespace Data
 	class Index final : public Instrument
 	{
 	public:
-		Index(int32_t id, Socket::SharedArrayEntry<InstrumentHeader256> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry, mbpEntry, exchangeRateEntry)
+		Index(int32_t id, Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry, mbpEntry, exchangeRateEntry)
 		{
 		}
 	};
@@ -1204,7 +1230,7 @@ namespace Data
 	class Forex final : public Instrument
 	{
 	public:
-		Forex(int32_t id, Socket::SharedArrayEntry<InstrumentHeader256> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry, mbpEntry, exchangeRateEntry)
+		Forex(int32_t id, Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry, mbpEntry, exchangeRateEntry)
 		{
 		}
 	};
@@ -1214,7 +1240,7 @@ namespace Data
 	class Perpetual final : public Instrument
 	{
 	public:
-		Perpetual(int32_t id, Socket::SharedArrayEntry<Data::PerpetualHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader256>(), mbpEntry, exchangeRateEntry)
+		Perpetual(int32_t id, Socket::SharedArrayEntry<Data::PerpetualHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
 		{
 		}
 
@@ -1241,7 +1267,7 @@ namespace Data
 		}
 
 	public:
-		Spread(int32_t id, Socket::SharedArrayEntry<Data::LeggedHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry, std::vector<const Instrument*> legInstruments) : Instrument(id, headerEntry.Cast<Data::InstrumentHeader256>(), mbpEntry, exchangeRateEntry), _legInstruments(std::move(legInstruments))
+		Spread(int32_t id, Socket::SharedArrayEntry<Data::LeggedHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry, std::vector<const Instrument*> legInstruments) : Instrument(id, headerEntry.Cast<Data::InstrumentHeader>(), mbpEntry, exchangeRateEntry), _legInstruments(std::move(legInstruments))
 		{
 			// Step 1: the legs as the risk loops read them, with the header's own weights
 			std::span<const LegHeader> legHeaders = Legged().Legs();

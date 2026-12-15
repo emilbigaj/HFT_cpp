@@ -1,3 +1,4 @@
+#include "RateLimit.hpp"
 #include "Order.hpp"
 #include <algorithm>
 #include <cmath>
@@ -362,15 +363,16 @@ int main()
         auto newFuture = [](Row& headerRow, Row& bookRow, Row& rateRow, double pointValue, double usdRate, Data::Fee maker, Data::Fee taker, Data::Fee clearing)
         {
             Data::FutureHeader& header = *reinterpret_cast<Data::FutureHeader*>(headerRow.Bytes + 64);
-            header.InstrumentHeader = Data::InstrumentHeader{};
-            header.InstrumentHeader.Definition.InstrumentType = Data::InstrumentType::Future;
-            header.InstrumentHeader.Definition.Exchange = "XCME";
-            header.InstrumentHeader.Definition.Root = "ES";
-            header.InstrumentHeader.Definition.PointValue = pointValue;
-            header.InstrumentHeader.SetTickSize(0.25);
-            header.InstrumentHeader.ExchangeMakerFee = maker;
-            header.InstrumentHeader.ExchangeTakerFee = taker;
-            header.InstrumentHeader.ClearingFee = clearing;
+            header.Definition = Data::InstrumentDefinition{};
+            header.State = Data::InstrumentState{};
+            header.Definition.InstrumentType = Data::InstrumentType::Future;
+            header.Definition.Exchange = "XCME";
+            header.Definition.Root = "ES";
+            header.Definition.PointValue = pointValue;
+            header.State.SetTickSize(0.25);
+            header.State.ExchangeMakerFee = maker;
+            header.State.ExchangeTakerFee = taker;
+            header.State.ClearingFee = clearing;
             header.Future.Contract = Data::ContractPeriod::FromString("2026-12");
             *reinterpret_cast<double*>(rateRow.Bytes + 64) = usdRate;
             new (bookRow.Bytes + 64) Data::MarketByPrice64();
@@ -451,7 +453,9 @@ int main()
         positionOrderTarget.OrderHeader.Seq = 5;
         Execution::PositionOrderState positionOrderState;
         positionOrderState.OrderHeader.Seq = 4;
-        CHECK(!positionOrderTarget.IsConfirmedBy(positionOrderState) && positionOrderTarget.IsReached(-3) && !positionOrderTarget.IsReached(3));
+        CHECK(!positionOrderTarget.IsConfirmedBy(positionOrderState) && positionOrderTarget.IsReached(-3, 10) && !positionOrderTarget.IsReached(3, 10));
+        // P81: the target within the strategy's position limit; one past it trades to the limit and ends there
+        CHECK(positionOrderTarget.GetTargetPositionQuantity(2) == -2 && positionOrderTarget.IsReached(-2, 2) && !positionOrderTarget.IsReached(-3, 2) && positionOrderTarget.GetTargetPositionQuantity(0) == 0);
         positionOrderState.OrderHeader.Seq = 5;
         CHECK(positionOrderTarget.IsConfirmedBy(positionOrderState));
         Execution::PositionOrderTarget readBack = Tools::Json::Deserialize<Execution::PositionOrderTarget>(Tools::Json::SerializeToLine(positionOrderTarget));
@@ -465,6 +469,19 @@ int main()
         algoState.ReasonsByBehaviour[static_cast<size_t>(Execution::AlgoBehaviour::WidenExits)].Set(static_cast<int32_t>(Execution::AlgoBehaviourReason::EconomicEvent));
         CHECK(algoState.BehavioursString() == "Pull(InvalidQuote) | WidenExits(VolatilitySpike, EconomicEvent)");
         CHECK(Tools::Json::SerializeToLine(algoState).rfind("{\"BehavioursString\":\"Pull(InvalidQuote) | WidenExits(VolatilitySpike, EconomicEvent)\"", 0) == 0);
+
+        // The roll's reasons, appended after risk (2026-12-14)
+        algoState.ReasonsByBehaviour[static_cast<size_t>(Execution::AlgoBehaviour::Pull)].Set(static_cast<int32_t>(Execution::AlgoBehaviourReason::RollOut));
+        CHECK(static_cast<int>(Execution::AlgoBehaviourReason::RollIn) == 16 && static_cast<int>(Execution::AlgoBehaviourReason::RollOut) == 17);
+        CHECK(algoState.BehavioursString() == "Pull(InvalidQuote, RollOut) | WidenExits(VolatilitySpike, EconomicEvent)");
+    }
+
+    // P83: a product group's root is 8 characters, so the message-efficiency row is 96 bytes
+    {
+        Execution::MessageEfficiency messageEfficiency = Execution::MessageEfficiency::GetMinLimits(Tools::String8("SNVDA"));
+        CHECK(sizeof(Execution::MessageEfficiency) == 96 && messageEfficiency.ProductGroupRoot == "SNVDA" && messageEfficiency.ProductGroupId == -1);
+        Execution::MessageEfficiency readBack = Tools::Json::Deserialize<Execution::MessageEfficiency>(Tools::Json::SerializeToLine(messageEfficiency));
+        CHECK(readBack.ProductGroupRoot == "SNVDA" && readBack.TierEMT.DailyRawMessages == messageEfficiency.TierEMT.DailyRawMessages);
     }
 
     if (s_failures == 0)

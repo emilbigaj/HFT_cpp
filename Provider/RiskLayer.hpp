@@ -106,7 +106,7 @@ public:
 
         // Session state IS the exchange's TradingStatus; Unknown counts as closed. The server must
         // publish each instrument's status at startup or nothing trades (see Spec.md).
-        if (!MaySend(instrument.Header().TradingStatus, venue, Execution::OrderTargetAction::Create))
+        if (!MaySend(instrument.Header().State.TradingStatus, venue, Execution::OrderTargetAction::Create))
         {
             orderRejectedReasons.Set(static_cast<int32_t>(GetNotInSessionReason(instrument.Header())));
         }
@@ -135,7 +135,7 @@ public:
     // The reason a session refusal of this instrument carries: in flight within the window of its last status change, else NotInSession.
     ALWAYS_INLINE static Execution::OrderRejectedReason GetNotInSessionReason(const Data::InstrumentHeader& instrumentHeader)
     {
-        bool isWithinWindow = Tools::Clock::UtcNow() - instrumentHeader.TradingStatusTimestamp <= NotInSessionInFlightWindow;
+        bool isWithinWindow = Tools::Clock::UtcNow() - instrumentHeader.State.TradingStatusTimestamp <= NotInSessionInFlightWindow;
         return isWithinWindow ? Execution::OrderRejectedReason::NotInSessionInFlight : Execution::OrderRejectedReason::NotInSession;
     }
 
@@ -503,7 +503,7 @@ public:
             // owns the row.
             if (_orderRejectedSource == Execution::OrderRejectedSource::Server)
             {
-                Execution::RollingRateLimit& rollingRateLimit = _context.GetRateLimit(instrument.Header().CoreGroupId).GetRef();
+                Execution::RollingRateLimit& rollingRateLimit = _context.GetRateLimit(instrument.Header().State.CoreGroupId).GetRef();
 
                 // A cancel, or a reduce that really is one against the order's current state, is counted but never refused:
                 // both only take risk off. A reduce that can't be verified (one behind an unacked replace) is throttled like any amend.

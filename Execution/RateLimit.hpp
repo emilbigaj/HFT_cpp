@@ -39,7 +39,7 @@ namespace Execution
 	static_assert(sizeof(MessageEfficiencyTier) == 8);
 
 	// One product group's CME messaging-efficiency day: a shared row in <server>/MessageEfficiency, indexed by
-	// InstrumentHeader::ProductGroupId. The server claims and loads it at allocation, ends the day on Closed and posts it on
+	// InstrumentState::ProductGroupId. The server claims and loads it at allocation, ends the day on Closed and posts it on
 	// its audit channel; C# strategies count into it. C++ only reads and writes the row: it never counts.
 	struct MessageEfficiency
 	{
@@ -50,13 +50,13 @@ namespace Execution
 		MessageEfficiencyTier Tier1;                                                               // 28, 8
 		MessageEfficiencyTier Tier2;                                                               // 36, 8
 		MessageEfficiencyTier Tier3;                                                               // 44, 8
-		Tools::String4 ProductGroupRoot;                                                           // 52, 4
-		int32_t ProductGroupId = -1;                                                               // 56, 4
-		int32_t RawMessages = 0;                                                                   // 60, 4
-		double WeightedMessages = 0;                                                               // 64, 8
-		double InverseQuantityTraded = 1;                                                          // 72, 8
-		int32_t QuantityTraded = 0;                                                                // 80, 4
-		double EMTWeightedMessages = 0;                                                            // 84, 8   the EMT's score: as WeightedMessages, without the overnight discount
+		Tools::String8 ProductGroupRoot;                                                           // 52, 8   the CME group these counts are for (tag 1151): ZC, SNVDA
+		int32_t ProductGroupId = -1;                                                               // 60, 4
+		int32_t RawMessages = 0;                                                                   // 64, 4
+		double WeightedMessages = 0;                                                               // 68, 8
+		double InverseQuantityTraded = 1;                                                          // 76, 8
+		int32_t QuantityTraded = 0;                                                                // 84, 4
+		double EMTWeightedMessages = 0;                                                            // 88, 8   the EMT's score: as WeightedMessages, without the overnight discount
 
 		// Starts the next day once dateTime reaches the day's end; true when it did. The new day is today's if dateTime is
 		// before today's TradeTime, else tomorrow's: a restart before the close must not skip that close.
@@ -96,7 +96,7 @@ namespace Execution
 		}
 
 		// Permissive default (simulation): tiers so high every message is allowed.
-		static MessageEfficiency GetMaxLimits(Tools::String4 productGroupRoot)
+		static MessageEfficiency GetMaxLimits(Tools::String8 productGroupRoot)
 		{
 			MessageEfficiency messageEfficiency;
 			messageEfficiency.ProductGroupRoot = productGroupRoot;
@@ -105,7 +105,7 @@ namespace Execution
 		}
 
 		// Realtime default for a group with no file: no MEP program (tiers of 0), and CME's EMT, which applies to every group.
-		static MessageEfficiency GetMinLimits(Tools::String4 productGroupRoot)
+		static MessageEfficiency GetMinLimits(Tools::String8 productGroupRoot)
 		{
 			MessageEfficiency messageEfficiency;
 			messageEfficiency.ProductGroupRoot = productGroupRoot;
@@ -142,9 +142,11 @@ namespace Execution
 		};
 	};
 	static_assert(Tools::PlainOldData<MessageEfficiency>);
-	static_assert(sizeof(MessageEfficiency) == 92 && offsetof(MessageEfficiency, TradeDate) == 4 && offsetof(MessageEfficiency, TierEMT) == 20
-		&& offsetof(MessageEfficiency, ProductGroupRoot) == 52 && offsetof(MessageEfficiency, QuantityTraded) == 80 && offsetof(MessageEfficiency, EMTWeightedMessages) == 84,
-		"MessageEfficiency must match the C# row (92 bytes)");
+	static_assert(sizeof(MessageEfficiency) == 96 && offsetof(MessageEfficiency, TradeDate) == 4 && offsetof(MessageEfficiency, TierEMT) == 20
+		&& offsetof(MessageEfficiency, ProductGroupRoot) == 52 && offsetof(MessageEfficiency, ProductGroupId) == 60 && offsetof(MessageEfficiency, RawMessages) == 64
+		&& offsetof(MessageEfficiency, WeightedMessages) == 68 && offsetof(MessageEfficiency, InverseQuantityTraded) == 76
+		&& offsetof(MessageEfficiency, QuantityTraded) == 84 && offsetof(MessageEfficiency, EMTWeightedMessages) == 88,
+		"MessageEfficiency must match the C# row (96 bytes)");
 
 	struct RateLimit
 	{

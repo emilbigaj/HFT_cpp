@@ -70,8 +70,8 @@ namespace Data
 		uint64_t CanModifyOrderTradingStatuses = 0;   // a Replace or a Reduce
 		uint64_t CanCancelOrderTradingStatuses = 0;
 
-		// Why "& 63": C#'s ulong shift masks its count so; C++ must not shift past the word. No status reaches 64 (report §30 asks C#
-		// whether one that did should allow nothing)
+		// Why "& 63": C#'s ulong shift masks its count so; C++ must not shift past the word. A status above 63 is out of contract:
+		// every producer maps an unknown exchange state to Unknown (0), so none is written and no check is added (C#, 2026-12-14)
 		constexpr bool CanSendOrder(TradingStatus tradingStatus) const { return IsSet(CanSendOrderTradingStatuses, tradingStatus); }
 		constexpr bool CanModifyOrder(TradingStatus tradingStatus) const { return IsSet(CanModifyOrderTradingStatuses, tradingStatus); }
 		constexpr bool CanCancelOrder(TradingStatus tradingStatus) const { return IsSet(CanCancelOrderTradingStatuses, tradingStatus); }
@@ -216,7 +216,7 @@ namespace Data
 		};
 	};
 
-	// Whether the exchange makes implied prices in this instrument's book now; the server copies it to InstrumentHeader.IsImpliedMatching.
+	// Whether the exchange makes implied prices in this instrument's book now; the server copies it to InstrumentState.IsImpliedMatching.
 	struct ImpliedMatchingStatusUpdate
 	{
 		Data::TickHeader TickHeader;      // @0
@@ -400,7 +400,7 @@ namespace Data
 	using ClearedVolumeUpdate = QuantityStatistic<6>;   // the contracts cleared on TradingDate
 	using OpenInterestUpdate = QuantityStatistic<9>;    // the contracts open after TradingDate
 
-	// One side of the exchange's daily price band; the server copies it to InstrumentHeader.UpperTicksBound or LowerTicksBound, and a
+	// One side of the exchange's daily price band; the server copies it to InstrumentState.UpperTicksBound or LowerTicksBound, and a
 	// deleted limit leaves that side unbounded. A side CME sends with no price is sent as no bound: INT32_MAX upper, INT32_MIN lower.
 	struct PriceLimitUpdate
 	{

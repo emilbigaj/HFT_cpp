@@ -243,7 +243,7 @@ public:
     void EnqueueOrderTarget(const Execution::OrderTarget& orderTarget)
     {
         Data::Instrument& instrument = _serverContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId());
-        int32_t coreGroupId = instrument.Header().CoreGroupId;
+        int32_t coreGroupId = instrument.Header().State.CoreGroupId;
         Tools::ByteQueue& queue = *_orderTargetQueues[static_cast<size_t>(coreGroupId)];
         Tools::RAIISpinLock lock(_sendToExchangeLocks[static_cast<size_t>(coreGroupId)].Flag);
         std::span<uint8_t> dst;
@@ -411,7 +411,7 @@ private:
         riskLimitEntry.ReleaseLock();
 
         // Step 3: on record, where its file is read back at allocation
-        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().CoreGroupId, riskLimit);
+        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId, riskLimit);
     }
 
 public:
@@ -444,7 +444,7 @@ public:
         positionEntry.Write(positionHeader);
 
         // Step 3: on record as a fill's rows are
-        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().CoreGroupId, positionHeader);
+        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId, positionHeader);
     }
 
     // CoreGroup thread only: the position rows' sole writer, as OnFill. Moves part of one book's position into another as two Transfer
@@ -486,7 +486,7 @@ public:
     {
         int32_t strategyId = fill.OrderHeader.OrderId.StrategyId();
         int32_t instrumentId = fill.OrderHeader.OrderId.InstrumentId();
-        int32_t coreGroupId = _serverContext.GetInstrument(instrumentId).Header().CoreGroupId;
+        int32_t coreGroupId = _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId;
         WriteToExecution(strategyId, coreGroupId, fill);
         WriteToExecution(strategyId, coreGroupId, _serverContext.GetPositionHeader(strategyId, instrumentId).GetRef());
         WriteToAudit(coreGroupId, fill);
@@ -512,7 +512,7 @@ public:
 
         // Step 3: the row, then on record as a switch's row is
         positionOrderTargetEntry.Write(acceptedPositionOrderTarget);
-        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().CoreGroupId, acceptedPositionOrderTarget);
+        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId, acceptedPositionOrderTarget);
     }
 
     // Cancels the working algo orders a user's stop or reduce-only governs: the master switch every strategy's on the instrument, a strategy's
@@ -636,9 +636,9 @@ public:
         }
     }
 
-    void OnInstrumentHeader(Data::InstrumentHeader256& instrumentHeader128)
+    void OnInstrumentHeader(const Data::InstrumentHeader& instrumentHeader)
     {
-        _serverContext.OnInstrumentHeader(instrumentHeader128);
+        _serverContext.OnInstrumentHeader(instrumentHeader);
     }
 
     void OnQuantityAhead(Execution::OrderId clientOrderId, int32_t quantityAhead, int32_t quantityBehind)
@@ -789,9 +789,9 @@ public:
         int32_t instrumentId = _serverContext.AllocateInstrument(allocateInstrument.InstrumentHeaderId);
         allocateInstrument.InstrumentId = instrumentId;
 
-        Data::InstrumentHeader256& header256 = _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetRef();
-        allocateInstrument.Symbol = header256.Symbology()->ToString();
-        allocateInstrument.ExchangeInstrumentId = header256.AsInstrumentHeader().Definition.ExchangeInstrumentId;
+        Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetRef();
+        allocateInstrument.Symbol = instrumentHeader.Symbology()->ToString();
+        allocateInstrument.ExchangeInstrumentId = instrumentHeader.Definition.ExchangeInstrumentId;
 
         if (_instrumentData[static_cast<size_t>(instrumentId)])
             return instrumentId; // already attached + seeded
@@ -818,11 +818,11 @@ public:
         // them and throws otherwise. Each leg is fully client-allocated too (the client tracks leg
         // positions and fills), but only the SPREAD - the instrument the client asked for - echoes
         // an admin reply: the client's GetInstrument handshake reads exactly one. See Spec.md.
-        const Data::InstrumentHeader256& header256 = _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetReadonlyRef();
-        if (header256.AsInstrumentHeader().Definition.InstrumentType == Data::InstrumentType::Spread)
+        const Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeader(allocateInstrument.InstrumentHeaderId).GetReadonlyRef();
+        if (instrumentHeader.Definition.InstrumentType == Data::InstrumentType::Spread)
         {
             Provider::AllocateInstrument allocateLegInstrument = allocateInstrument;
-            Data::LeggedHeader leggedHeader = header256.AsLegged();
+            Data::LeggedHeader leggedHeader = instrumentHeader.AsLegged();
             for (const Data::LegHeader& legHeader : leggedHeader.Legs())
             {
                 allocateLegInstrument.InstrumentHeaderId = legHeader.InstrumentHeaderId;
@@ -867,7 +867,7 @@ private:
             _serverContext.AllocatePosition(Execution::OrderIdAllocator::ServerStrategyId, instrumentId);
 
         // Remember this client now trades the instrument's CoreGroup, so ReadExecution polls that channel.
-        int32_t coreGroupId = _serverContext.GetInstrument(instrumentId).Header().CoreGroupId;
+        int32_t coreGroupId = _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId;
         _clientIdsByCoreGroupId[static_cast<size_t>(coreGroupId)].AtomicSet(clientId);
     }
 
@@ -879,12 +879,12 @@ public:
         int32_t instrumentId = allocatePosition.InstrumentId;
         _serverContext.ThrowIfInstrumentIdOutOfRange(instrumentId);
         int32_t instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
-        const Data::InstrumentHeader256& header256 = _serverContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef();
-        if (header256.AsInstrumentHeader().Definition.InstrumentType == Data::InstrumentType::Spread)
+        const Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef();
+        if (instrumentHeader.Definition.InstrumentType == Data::InstrumentType::Spread)
         {
-            Data::LeggedHeader leggedHeader = header256.AsLegged();
+            Data::LeggedHeader leggedHeader = instrumentHeader.AsLegged();
             for (const Data::LegHeader& legHeader : leggedHeader.Legs())
-                OnAllocatePosition(clientId, _serverContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().InstrumentId);
+                OnAllocatePosition(clientId, _serverContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId);
         }
 
         OnAllocatePosition(clientId, instrumentId);
@@ -955,7 +955,7 @@ public:
             _serverContext.GetPositionHeader(instrumentId).ReleaseLock();
         }
 
-        int32_t coreGroupId = _serverContext.GetInstrument(orderState.OrderHeader.OrderId.InstrumentId()).Header().CoreGroupId;
+        int32_t coreGroupId = _serverContext.GetInstrument(orderState.OrderHeader.OrderId.InstrumentId()).Header().State.CoreGroupId;
         WriteToExecution(existingOrderState);
         for (const Execution::Fill& fill : fills)
         {
@@ -1004,26 +1004,25 @@ public:
     {
         // Step 1: the instrument's header
         int32_t instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(tick.TickHeader.InstrumentId).GetReadonlyRef();
-        Data::InstrumentHeader256& instrumentHeader256 = _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
-        Data::InstrumentHeader& instrumentHeader = instrumentHeader256.AsInstrumentHeader();
+        Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
 
         // Step 2: what the tick changes in it
         switch (tick.TickHeader.GenericTickType)
         {
             case Data::GenericTickType::TradingStatus:
-                OnTradingStatusUpdate(instrumentHeader, tick.As<Data::TradingStatusUpdate>());
+                OnTradingStatusUpdate(instrumentHeader.State, tick.As<Data::TradingStatusUpdate>());
                 break;
             case Data::GenericTickType::PriceLimit:
-                OnPriceLimitUpdate(instrumentHeader, tick.As<Data::PriceLimitUpdate>());
+                OnPriceLimitUpdate(instrumentHeader.State, tick.As<Data::PriceLimitUpdate>());
                 break;
             case Data::GenericTickType::ImpliedMatchingStatus:
-                std::atomic_ref<bool>(instrumentHeader.IsImpliedMatching).store(tick.As<Data::ImpliedMatchingStatusUpdate>().IsImpliedMatching, std::memory_order_release);
+                std::atomic_ref<bool>(instrumentHeader.State.IsImpliedMatching).store(tick.As<Data::ImpliedMatchingStatusUpdate>().IsImpliedMatching, std::memory_order_release);
                 break;
             case Data::GenericTickType::ShortSaleStatus:
-                std::atomic_ref<Data::ShortSaleStatus>(instrumentHeader256.AsStock().ShortSaleStatus).store(tick.As<Data::ShortSaleStatusUpdate>().ShortSaleStatus, std::memory_order_release);
+                std::atomic_ref<Data::ShortSaleStatus>(instrumentHeader.AsStock().ShortSaleStatus).store(tick.As<Data::ShortSaleStatusUpdate>().ShortSaleStatus, std::memory_order_release);
                 break;
             case Data::GenericTickType::TickSize:
-                OnTickSizeUpdate(instrumentHeader256, tick.As<Data::TickSizeUpdate>());
+                OnTickSizeUpdate(instrumentHeader, tick.As<Data::TickSizeUpdate>());
                 break;
             default:
                 break;
@@ -1035,52 +1034,52 @@ public:
 
 private:
     // Moves the instrument's status; the exchange closing it ends its session: its product group's message-efficiency day and its fills count (see Spec.md)
-    void OnTradingStatusUpdate(Data::InstrumentHeader& instrumentHeader, const Data::TradingStatusUpdate& tradingStatusUpdate)
+    void OnTradingStatusUpdate(Data::InstrumentState& instrumentState, const Data::TradingStatusUpdate& tradingStatusUpdate)
     {
-        if (instrumentHeader.TradingStatus != tradingStatusUpdate.TradingStatus)
+        if (instrumentState.TradingStatus != tradingStatusUpdate.TradingStatus)
         {
             // Why: the time before the status, so a reader that sees the new status sees its time (see Spec.md)
-            instrumentHeader.TradingStatusTimestamp = tradingStatusUpdate.TickHeader.ExchangeTimestamp;
-            std::atomic_ref<Data::TradingStatus>(instrumentHeader.TradingStatus).store(tradingStatusUpdate.TradingStatus, std::memory_order_release);
+            instrumentState.TradingStatusTimestamp = tradingStatusUpdate.TickHeader.ExchangeTimestamp;
+            std::atomic_ref<Data::TradingStatus>(instrumentState.TradingStatus).store(tradingStatusUpdate.TradingStatus, std::memory_order_release);
         }
         if (Data::TradingStatuses::IsClosed(tradingStatusUpdate.TradingStatus))
         {
-            EndMessageEfficiencyDay(instrumentHeader, tradingStatusUpdate);
+            EndMessageEfficiencyDay(instrumentState, tradingStatusUpdate);
             _riskLayer.OnSessionClosed(tradingStatusUpdate.TickHeader.InstrumentId);
         }
     }
 
     // Moves one side of the price band; a deleted limit leaves that side unbounded
-    static void OnPriceLimitUpdate(Data::InstrumentHeader& instrumentHeader, const Data::PriceLimitUpdate& priceLimitUpdate)
+    static void OnPriceLimitUpdate(Data::InstrumentState& instrumentState, const Data::PriceLimitUpdate& priceLimitUpdate)
     {
         bool isUpperPriceLimit = priceLimitUpdate.Side == Data::Side::Buy;
-        int32_t& ticksBound = isUpperPriceLimit ? instrumentHeader.UpperTicksBound : instrumentHeader.LowerTicksBound;
+        int32_t& ticksBound = isUpperPriceLimit ? instrumentState.UpperTicksBound : instrumentState.LowerTicksBound;
         int32_t unboundedTicks = isUpperPriceLimit ? std::numeric_limits<int32_t>::max() : std::numeric_limits<int32_t>::min();
         std::atomic_ref<int32_t>(ticksBound).store(priceLimitUpdate.StatisticHeader.IsDeleted ? unboundedTicks : priceLimitUpdate.Ticks, std::memory_order_release);
     }
 
     // Moves the price grid when the tick says a new one; a day's restatement of the same grid changes nothing
-    static void OnTickSizeUpdate(Data::InstrumentHeader256& instrumentHeader256, const Data::TickSizeUpdate& tickSizeUpdate)
+    static void OnTickSizeUpdate(Data::InstrumentHeader& instrumentHeader, const Data::TickSizeUpdate& tickSizeUpdate)
     {
-        if (instrumentHeader256.AsInstrumentHeader().TickSize == tickSizeUpdate.TickSize)
+        if (instrumentHeader.State.TickSize == tickSizeUpdate.TickSize)
             return;
-        // Why refused: a variable-tick instrument's grid is its rule's finest step and its bands are counted in it (see Spec.md "Tick bands")
-        if (!instrumentHeader256.TickBands().IsEmpty())
-            throw std::runtime_error(std::format("Server.OnTickSizeUpdate: tick size {} for instrument {}, which has tick bands, must not happen; the converter must not write one", tickSizeUpdate.TickSize, tickSizeUpdate.TickHeader.InstrumentId));
-        instrumentHeader256.AsInstrumentHeader().SetTickSize(tickSizeUpdate.TickSize);
+        // Why refused: a variable-tick instrument's grid is its rule's finest step and its rule's bands are counted in it (see Spec.md "Tick bands")
+        if (instrumentHeader.Definition.TickRuleType != Data::TickRuleType::None)
+            throw std::runtime_error(std::format("Server.OnTickSizeUpdate: tick size {} for instrument {}, which is on tick rule {}, must not happen; the converter must not write one", tickSizeUpdate.TickSize, tickSizeUpdate.TickHeader.InstrumentId, Tools::EnumName(instrumentHeader.Definition.TickRuleType)));
+        instrumentHeader.State.SetTickSize(tickSizeUpdate.TickSize);
     }
 
 public:
     // Starts the next message-efficiency day of this instrument's product group; in Realtime the day that ended is posted on the
     // audit channel and Logging appends it to the group's file. CoreGroup thread: no I/O.
-    void EndMessageEfficiencyDay(const Data::InstrumentHeader& instrumentHeader, const Data::TradingStatusUpdate& tradingStatusUpdate)
+    void EndMessageEfficiencyDay(const Data::InstrumentState& instrumentState, const Data::TradingStatusUpdate& tradingStatusUpdate)
     {
-        Execution::MessageEfficiency& messageEfficiency = _serverContext.GetMessageEfficiency(instrumentHeader.ProductGroupId).GetRef();
+        Execution::MessageEfficiency& messageEfficiency = _serverContext.GetMessageEfficiency(instrumentState.ProductGroupId).GetRef();
         Execution::MessageEfficiency endedMessageEfficiency = messageEfficiency;
         Tools::DateTime local = Tools::Session::CME().ConvertToLocal(tradingStatusUpdate.TickHeader.ExchangeTimestamp);
         // Why only on a change: every instrument of the group closes; the first ends the day, the rest find it already ended
         if (messageEfficiency.Reset(local) && Tools::Clock::Mode() == Tools::ClockMode::Realtime)
-            WriteToAudit(instrumentHeader.CoreGroupId, endedMessageEfficiency);
+            WriteToAudit(instrumentState.CoreGroupId, endedMessageEfficiency);
     }
 
     // Posts every product group's message-efficiency row on the audit channel at shutdown; Logging appends each to its group's file,
@@ -1183,7 +1182,7 @@ public:
     void WriteToExecution(const T& value)
     {
         const Execution::OrderHeader& orderHeader = value.OrderHeader;
-        int32_t coreGroupId = _serverContext.GetInstrument(orderHeader.OrderId.InstrumentId()).Header().CoreGroupId;
+        int32_t coreGroupId = _serverContext.GetInstrument(orderHeader.OrderId.InstrumentId()).Header().State.CoreGroupId;
         WriteToExecution(orderHeader.OrderId.ClientId(), coreGroupId, value);
     }
 
@@ -1492,7 +1491,7 @@ private:
     void OnClientOpened(int32_t clientId)
     {
         for (int32_t instrumentId : _serverContext.GetPositionIdsByClientId(clientId).GetReadonlyRef())
-            _clientIdsByCoreGroupId[_serverContext.GetInstrument(instrumentId).Header().CoreGroupId].AtomicSet(clientId);
+            _clientIdsByCoreGroupId[_serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId].AtomicSet(clientId);
     }
 
     void OnClientDeallocated(const Socket::SocketHeader& socketHeader)

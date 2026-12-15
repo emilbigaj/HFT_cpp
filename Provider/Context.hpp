@@ -163,6 +163,7 @@ public:
 	const std::filesystem::path CoreGroupsDirectoryPath;
 	const std::filesystem::path ExchangeRatesDirectoryPath;
 	const std::filesystem::path FeesDirectoryPath;
+	const std::filesystem::path TickRulesDirectoryPath;
 	const std::filesystem::path AuditDirectoryPath;
 	const std::filesystem::path SeriesDirectoryPath;
 	const std::filesystem::path WorkspaceDirectoryPath;
@@ -174,7 +175,7 @@ protected:
 	Socket::SharedArray<Socket::SocketHeader> _clientSocketHeaders;
 
 	// instruments
-	Socket::SharedArray<Data::InstrumentHeader256> _instrumentHeaders;
+	Socket::SharedArray<Data::InstrumentHeader> _instrumentHeaders;
 	Socket::SharedArray<int32_t> _instrumentHeaderIdByInstrumentId;
 	
 	// subscriptions
@@ -186,7 +187,7 @@ protected:
 
 	// execution
 	Socket::SharedArray<Execution::RiskLimit> _serverRiskLimits;   // per instrument: the firm's limit, every order the server reads
-	// One row per product group (index == InstrumentHeader::ProductGroupId): the server claims, loads and ends each
+	// One row per product group (index == InstrumentState::ProductGroupId): the server claims, loads and ends each
 	// group's day; strategies count into it.
 	Socket::SharedArray<Execution::MessageEfficiency> _messageEfficiency;
 	// One row per CoreGroup, server-written. RollingRateLimit today; another model would be a
@@ -219,6 +220,8 @@ protected:
 	Socket::SharedArray<Execution::WorkingRisk> _localWorkingRisks;
 	// Per Currency: dollars for one of its units, server-written at startup.
 	Socket::SharedArray<double> _exchangeRates;
+	// Per TickRuleType: a rule's bands, shared by every instrument on it, server-written at startup.
+	Socket::SharedArray<Data::TickBands> _tickBands;
 
 	// The allocation ThrowIfInstrumentIdOutOfRange tests: ServerHeader.InstrumentIds for the server,
 	// InstrumentIdsByClientId[ClientId] for a client (C# overrides it per context). Set by each derived
@@ -248,6 +251,7 @@ protected:
     CoreGroupsDirectoryPath(directoryPath / "CoreGroups"),
     ExchangeRatesDirectoryPath(directoryPath / "ExchangeRates"),
     FeesDirectoryPath(directoryPath / "Fees"),
+    TickRulesDirectoryPath(directoryPath / "TickRules"),
     AuditDirectoryPath(GetAuditDirectoryPath(directoryPath)),
     SeriesDirectoryPath(directoryPath / "Series"),
     WorkspaceDirectoryPath(directoryPath / "Workspaces"),
@@ -280,7 +284,9 @@ protected:
     // Why writable on both sides: the server seeds each row at allocation, the strategy moves it
     _localWorkingRisks(serverName / "LocalWorkingRisks", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess == Tools::Access::Write ? Tools::Access::Write : ClientAccess, false),
     // Dollars for one unit of each currency, by Currency value. The server loads it at startup; the Mirror copies it to every desk.
-    _exchangeRates(serverName / "ExchangeRates", Data::Currencies::s_capacity, ServerAccess)
+    _exchangeRates(serverName / "ExchangeRates", Data::Currencies::s_capacity, ServerAccess),
+    // One row per tick rule, by TickRuleType: every instrument on a rule reads its bands here (see Spec.md "Tick bands")
+    _tickBands(serverName / "TickBands", Data::TickRule::s_capacity, ServerAccess)
 	{
         std::cout << Tools::GetTypeName(typeid(*this)) << "(" << serverName << ", " << directoryPath.string() << ", "
                   << static_cast<int>(serverAccess) << ", " << static_cast<int>(clientAccess) << ")" << std::endl;
@@ -294,6 +300,7 @@ protected:
         std::filesystem::create_directories(CoreGroupsDirectoryPath);
         std::filesystem::create_directories(ExchangeRatesDirectoryPath);
         std::filesystem::create_directories(FeesDirectoryPath);
+        std::filesystem::create_directories(TickRulesDirectoryPath);
         std::filesystem::create_directories(AuditDirectoryPath);
         std::filesystem::create_directories(SeriesDirectoryPath);
         std::filesystem::create_directories(WorkspaceDirectoryPath);
@@ -527,6 +534,12 @@ public:
 		return _exchangeRates[static_cast<int32_t>(currency)];
 	}
 
+	// One per tick rule, server-written at startup: the bands every instrument on the rule trades on; empty for a fixed grid.
+	Socket::SharedArrayEntry<Data::TickBands>& GetTickBands(Data::TickRuleType tickRuleType)
+	{
+		return _tickBands[static_cast<int32_t>(tickRuleType)];
+	}
+
 	Socket::SharedArrayEntry<Execution::MessageEfficiency>& GetMessageEfficiency(int32_t productGroupId)
 	{
 		return _messageEfficiency[productGroupId];
@@ -581,7 +594,7 @@ public:
 	}
 
 	// Common shared memory accessors
-	Socket::SharedArrayEntry<Data::InstrumentHeader256>& GetInstrumentHeader(int32_t instrumentHeaderId)
+	Socket::SharedArrayEntry<Data::InstrumentHeader>& GetInstrumentHeader(int32_t instrumentHeaderId)
 	{
 		ThrowIfInstrumentHeaderIdOutOfRange(instrumentHeaderId);
 		return _instrumentHeaders[instrumentHeaderId];
@@ -677,7 +690,7 @@ protected:
 		// CreateInstrument (self-deadlock; shipped and caught on the C# side). Value copy via
 		// GetReadonlyRef - clients map headers read-only, GetRef would throw.
 		int32_t instrumentHeaderId = GetInstrumentHeaderIdByInstrumentId(instrumentId).Read();
-		if (GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsInstrumentHeader().Definition.InstrumentType == Data::InstrumentType::Spread)
+		if (GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().Definition.InstrumentType == Data::InstrumentType::Spread)
 		{
 			Data::LeggedHeader leggedHeader = GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().AsLegged();
 			for (const Data::LegHeader& legHeader : leggedHeader.Legs())
@@ -688,38 +701,38 @@ protected:
         if (_instruments[static_cast<size_t>(instrumentId)])
             return;
 
-		Socket::SharedArrayEntry<Data::InstrumentHeader256>& header256Entry = GetInstrumentHeader(instrumentHeaderId);
-		const Data::InstrumentHeader& instrHeader = header256Entry.GetReadonlyRef().AsInstrumentHeader();
-		Socket::SharedArrayEntry<double>& exchangeRateEntry = GetExchangeRate(instrHeader.Definition.Currency);
+		Socket::SharedArrayEntry<Data::InstrumentHeader>& instrumentHeaderEntry = GetInstrumentHeader(instrumentHeaderId);
+		const Data::InstrumentDefinition definition = instrumentHeaderEntry.GetReadonlyRef().Definition;
+		Socket::SharedArrayEntry<double>& exchangeRateEntry = GetExchangeRate(definition.Currency);
 
 		Socket::SharedArrayEntry<Data::MarketByPrice64>& mbpEntry = _marketsByPrice[instrumentId];
 		std::unique_ptr<Data::Instrument> instrument = nullptr;
 
-		switch (instrHeader.Definition.InstrumentType)
+		switch (definition.InstrumentType)
 		{
 			case Data::InstrumentType::Future:
-				instrument = std::make_unique<class Data::Future>(instrumentId, header256Entry.Cast<Data::FutureHeader>(), mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Future>(instrumentId, instrumentHeaderEntry.Cast<Data::FutureHeader>(), mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Option:
-				instrument = std::make_unique<class Data::Option>(instrumentId, header256Entry.Cast<Data::OptionHeader>(), mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Option>(instrumentId, instrumentHeaderEntry.Cast<Data::OptionHeader>(), mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Stock:
-				instrument = std::make_unique<class Data::Stock>(instrumentId, header256Entry.Cast<Data::StockHeader>(), mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Stock>(instrumentId, instrumentHeaderEntry.Cast<Data::StockHeader>(), mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Index:
-				instrument = std::make_unique<class Data::Index>(instrumentId, header256Entry, mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Index>(instrumentId, instrumentHeaderEntry, mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Forex:
-				instrument = std::make_unique<class Data::Forex>(instrumentId, header256Entry, mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Forex>(instrumentId, instrumentHeaderEntry, mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Perpetual:
-				instrument = std::make_unique<class Data::Perpetual>(instrumentId, header256Entry.Cast<Data::PerpetualHeader>(), mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Perpetual>(instrumentId, instrumentHeaderEntry.Cast<Data::PerpetualHeader>(), mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Spread:
-				instrument = std::make_unique<class Data::Spread>(instrumentId, header256Entry.Cast<Data::LeggedHeader>(), mbpEntry, exchangeRateEntry, GetLegInstruments(header256Entry.GetReadonlyRef().AsLegged()));
+				instrument = std::make_unique<class Data::Spread>(instrumentId, instrumentHeaderEntry.Cast<Data::LeggedHeader>(), mbpEntry, exchangeRateEntry, GetLegInstruments(instrumentHeaderEntry.GetReadonlyRef().AsLegged()));
 				break;
 			default:
-				throw std::runtime_error(std::string(typeid(*this).name()) + ".CreateInstrument(" + std::to_string(instrumentId) + "), Unknown instrument type: " + std::to_string(static_cast<int32_t>(instrHeader.Definition.InstrumentType)));
+				throw std::runtime_error(std::string(typeid(*this).name()) + ".CreateInstrument(" + std::to_string(instrumentId) + "), Unknown instrument type: " + std::to_string(static_cast<int32_t>(definition.InstrumentType)));
 		}
 
 		_instruments[static_cast<size_t>(instrumentId)] = std::move(instrument);
@@ -741,8 +754,8 @@ protected:
     int32_t GetInstrumentId(int32_t instrumentHeaderId) 
     {
 		ThrowIfInstrumentHeaderIdOutOfRange(instrumentHeaderId);
-		const Data::InstrumentHeader256& header256 = _instrumentHeaders[instrumentHeaderId].GetReadonlyRef();
-		return header256.AsInstrumentHeader().InstrumentId;
+		const Data::InstrumentHeader& instrumentHeader = _instrumentHeaders[instrumentHeaderId].GetReadonlyRef();
+		return instrumentHeader.State.InstrumentId;
 	}
 };
 
@@ -768,7 +781,7 @@ public:
 		int32_t instrumentsCount = ServerHeader().GetReadonlyRef().InstrumentsCount;
 		for (int32_t instrumentHeaderId = 0; instrumentHeaderId < instrumentsCount; instrumentHeaderId++)
 		{
-			if (_instrumentHeaders[instrumentHeaderId].GetReadonlyRef().AsInstrumentHeader().Definition.ExchangeInstrumentId == exchangeInstrumentId)
+			if (_instrumentHeaders[instrumentHeaderId].GetReadonlyRef().Definition.ExchangeInstrumentId == exchangeInstrumentId)
 				return instrumentHeaderId;
 		}
 		return -1;
@@ -856,6 +869,15 @@ public:
 				ThrowIfExchangeRateIsNotValid(currency, usdRate);
 				_exchangeRates[static_cast<int32_t>(currency)].Write(usdRate);
 			}
+
+			// Every tick rule that has a file, one static JSON TickRule each; a rule with none is a fixed grid (see Spec.md "Tick bands")
+			for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(TickRulesDirectoryPath))
+			{
+				if (!entry.is_regular_file() || entry.path().extension() != ".tickrule")
+					continue;
+				Data::TickRule tickRule = Tools::Json::Deserialize<Data::TickRule>(Tools::ReadAllText(entry.path()));
+				_tickBands[static_cast<int32_t>(tickRule.TickRuleType)].Write(Data::TickBands::FromBands(tickRule.TickBands));
+			}
 		}
 	}
 
@@ -871,15 +893,15 @@ public:
 
 	// What the server can price: a point value above 0 for every traded type (0 means whoever built its header did not stamp it), and
 	// a linear perpetual only. Why not a spread or an index: a spread's fills post to its legs, and an index is never traded.
-	static void ThrowIfNotPriceable(const Data::InstrumentHeader256& header256)
+	static void ThrowIfNotPriceable(const Data::InstrumentHeader& instrumentHeader)
 	{
-		const Data::InstrumentDefinition& definition = header256.AsInstrumentHeader().Definition;
+		const Data::InstrumentDefinition& definition = instrumentHeader.Definition;
 		bool isPriced = definition.InstrumentType != Data::InstrumentType::Spread && definition.InstrumentType != Data::InstrumentType::Index;
 		// Why not <= 0: NaN walks past that test
 		if (isPriced && !(definition.PointValue > 0))
 			throw std::runtime_error("ServerContext::ThrowIfNotPriceable(" + definition.Root.ToString() + "): PointValue is " + std::to_string(definition.PointValue)
 				+ ", must be greater than 0; rebuild its InstrumentDetails with a PointValue.");
-		if (definition.InstrumentType == Data::InstrumentType::Perpetual && header256.AsPerpetual().Perpetual.IsInverse)
+		if (definition.InstrumentType == Data::InstrumentType::Perpetual && instrumentHeader.AsPerpetual().Perpetual.IsInverse)
 			throw std::runtime_error("ServerContext::ThrowIfNotPriceable(" + definition.Root.ToString() + "): an inverse perpetual pays profit in its base asset, which positions do not support yet; trade a linear one.");
 	}
 
@@ -1028,23 +1050,24 @@ public:
 		return true;
 	}
 
-    void OnInstrumentHeader(Data::InstrumentHeader256& header256)
+    void OnInstrumentHeader(const Data::InstrumentHeader& instrumentHeader)
     {
         Socket::SharedArrayEntry<Provider::ServerHeader> serverHeaderEntry = ServerHeader();
         Provider::ServerHeader& serverHeader = serverHeaderEntry.GetRef();
         if (serverHeader.InstrumentsCount >= serverHeader.InstrumentsCapacity)
-            throw std::out_of_range("Server::OnInstrumentHeader: InstrumentsCount(" + std::to_string(serverHeader.InstrumentsCount) + ") >= InstrumentsCapacity(" + std::to_string(serverHeader.InstrumentsCapacity) + ")");
+            throw std::out_of_range("ServerContext.OnInstrumentHeader: InstrumentsCount(" + std::to_string(serverHeader.InstrumentsCount) + ") >= InstrumentsCapacity(" + std::to_string(serverHeader.InstrumentsCapacity) + ")");
 
-        Data::InstrumentHeader& header = header256.AsInstrumentHeader();
-        header.InstrumentId = -1;
-        header.ProductGroupId = -1;
-        header.InstrumentHeaderId = serverHeader.InstrumentsCount;
-        const Data::Fees& fees = GetFees(header.Definition.Exchange, header.Definition.Root);
-        header.ExchangeMakerFee = fees.ExchangeMakerFee;
-        header.ExchangeTakerFee = fees.ExchangeTakerFee;
-        header.ClearingFee = fees.ClearingFee;
-        Socket::SharedArrayEntry<Data::InstrumentHeader256> header256Entry = _instrumentHeaders[header.InstrumentHeaderId];
-        header256Entry.Write(header256);
+        Data::InstrumentHeader publishedInstrumentHeader = instrumentHeader;   // Why a copy: the caller's row is read-only here
+        publishedInstrumentHeader.State.InstrumentId = -1;
+        publishedInstrumentHeader.State.ProductGroupId = -1;
+        publishedInstrumentHeader.State.InstrumentHeaderId = serverHeader.InstrumentsCount;
+        const Data::Fees& fees = GetFees(publishedInstrumentHeader.Definition.Exchange, publishedInstrumentHeader.Definition.Root);
+        publishedInstrumentHeader.State.ExchangeMakerFee = fees.ExchangeMakerFee;
+        publishedInstrumentHeader.State.ExchangeTakerFee = fees.ExchangeTakerFee;
+        publishedInstrumentHeader.State.ClearingFee = fees.ClearingFee;
+
+        Socket::SharedArrayEntry<Data::InstrumentHeader> instrumentHeaderEntry = _instrumentHeaders[publishedInstrumentHeader.State.InstrumentHeaderId];
+        instrumentHeaderEntry.Write(publishedInstrumentHeader);
 
         serverHeaderEntry.AcquireLock();
         serverHeader.InstrumentsCount++;
@@ -1073,11 +1096,9 @@ public:
 	{
 		Socket::SharedArrayEntry<Provider::ServerHeader> serverHeaderEntry = ServerHeader();
 		Provider::ServerHeader& serverHeader = serverHeaderEntry.GetRef();
-		Socket::SharedArrayEntry<Data::InstrumentHeader256>& header256Entry = GetInstrumentHeader(instrumentHeaderId);
-		Data::InstrumentHeader256& header256 = header256Entry.GetRef();
-		Data::InstrumentHeader& header = header256.AsInstrumentHeader();
+		Data::InstrumentHeader& instrumentHeader = GetInstrumentHeader(instrumentHeaderId).GetRef();
 
-		int32_t instrumentId = header.InstrumentId;
+		int32_t instrumentId = instrumentHeader.State.InstrumentId;
 		if (instrumentId >= 0 && GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef() == instrumentHeaderId)
 		{
 			return instrumentId;
@@ -1086,8 +1107,8 @@ public:
 		if (serverHeader.InstrumentIds.IsFull())
 			throw std::runtime_error(std::string(typeid(*this).name()) + ".AllocateInstrument(" + std::to_string(instrumentHeaderId) + "), InstrumentIds is Full.");
 		// The server refuses an instrument it cannot price. Why before the lock: a throw past AcquireLock leaves the ServerHeader row odd for every reader
-		ThrowIfExchangeRateIsNotValid(header.Definition.Currency, GetExchangeRate(header.Definition.Currency).GetReadonlyRef());
-		ThrowIfNotPriceable(header256);
+		ThrowIfExchangeRateIsNotValid(instrumentHeader.Definition.Currency, GetExchangeRate(instrumentHeader.Definition.Currency).GetReadonlyRef());
+		ThrowIfNotPriceable(instrumentHeader);
 
 		instrumentId = serverHeader.InstrumentIds.LowestClear();
 
@@ -1097,8 +1118,8 @@ public:
 		_clientIdsByInstrumentId[instrumentId].Write(Tools::Bitset64{});
 		_instrumentHeaderIdByInstrumentId[instrumentId].Write(instrumentHeaderId);
 
-		header.ProductGroupId = static_cast<int8_t>(AllocateProductGroupId(header));   // Why a byte fits: one row per instrument id, at most 64
-		header.InstrumentId = instrumentId;
+		instrumentHeader.State.ProductGroupId = static_cast<int8_t>(AllocateProductGroupId(instrumentHeader));   // Why a byte fits: one row per instrument id, at most 64
+		instrumentHeader.State.InstrumentId = instrumentId;
 		serverHeader.InstrumentIds.Set(instrumentId);
 
 		serverHeaderEntry.ReleaseLock();
@@ -1109,12 +1130,12 @@ public:
 private:
 	// Returns the message-efficiency row of this instrument's product group, claiming the first empty row and loading the group's
 	// file into it on the group's first instrument. Admin thread, at allocation only.
-	int32_t AllocateProductGroupId(const Data::InstrumentHeader& header)
+	int32_t AllocateProductGroupId(const Data::InstrumentHeader& instrumentHeader)
 	{
 		// Step 1: an instrument of a group already claimed shares its row
-		Tools::String4 productGroupRoot = header.Definition.ProductGroupRoot;
+		Tools::String8 productGroupRoot = instrumentHeader.Definition.ProductGroupRoot;
 		if (productGroupRoot.ToString().empty())
-			throw std::runtime_error("ServerContext::AllocateProductGroupId: instrument header " + std::to_string(header.InstrumentHeaderId) + " (" + header.Definition.Root.ToString() + ") has no ProductGroupRoot, must have one; the feed or simulator that builds the header sets it");
+			throw std::runtime_error("ServerContext::AllocateProductGroupId: instrument header " + std::to_string(instrumentHeader.State.InstrumentHeaderId) + " (" + instrumentHeader.Definition.Root.ToString() + ") has no ProductGroupRoot, must have one; the feed or simulator that builds the header sets it");
 		int32_t productGroupCount = ServerHeader().GetReadonlyRef().InstrumentIds.Length();
 		int32_t productGroupId = 0;
 		for (; productGroupId < productGroupCount && !_messageEfficiency[productGroupId].IsEmpty(); productGroupId++)
@@ -1181,8 +1202,7 @@ public:
 		// Why first: a position is never allocated before its instrument, so holding the position implies holding the instrument (see Spec.md)
 		AllocateInstrument(clientId, instrumentId);
 
-		Data::InstrumentHeader256& header256 = GetInstrumentHeader(instrumentHeaderId).GetRef();
-		std::unique_ptr<Data::Symbology> symbology = header256.Symbology();
+		std::unique_ptr<Data::Symbology> symbology = GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef().Symbology();
 
 		std::string clientName = GetClientName(clientId);
 		std::string positionPath = GetPositionFilePath(clientName, symbology->Symbol()).string();
@@ -1476,7 +1496,7 @@ inline bool Position::TryGetQuote(Data::Quote& quote)
 	NextOrder:;
 	}
 
-	if (Instrument.Header().TradingStatus != Data::TradingStatus::Open || mbp.BidsCount() == 0 || mbp.AsksCount() == 0)
+	if (Instrument.Header().State.TradingStatus != Data::TradingStatus::Open || mbp.BidsCount() == 0 || mbp.AsksCount() == 0)
 	{
 		quote = Data::Quote
 		{

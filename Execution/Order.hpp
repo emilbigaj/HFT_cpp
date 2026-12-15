@@ -96,6 +96,9 @@ namespace Execution
 		WeatherEvent = 14,
 		// Risk
 		DailyStopLoss = 15,
+		// The roll. Why after risk: appended, not renumbered into the calendar group, so rows written before keep their meaning
+		RollIn = 16,           // the contract is the one being rolled into: the position is moving onto it
+		RollOut = 17,          // the contract is the one being rolled out of: the position is moving off it
 	};
 
 	enum class TimeInForce : uint8_t
@@ -808,8 +811,11 @@ namespace Execution
 		// True when the algo has seen this revision: the state has reached its seq.
 		bool IsConfirmedBy(const PositionOrderState& positionOrderState) const;
 
-		// True once the position stands at the target.
-		bool IsReached(int32_t positionQuantity) const { return positionQuantity == TargetPositionQuantity; }
+		// The target within the strategy's position limit: one past it trades to the limit and ends there (see Spec.md "Position orders").
+		int32_t GetTargetPositionQuantity(int32_t maxPositionQuantity) const { return std::clamp(TargetPositionQuantity, -maxPositionQuantity, maxPositionQuantity); }
+
+		// True once the position stands at the target within the limit: the order ends and the strategy trades again.
+		bool IsReached(int32_t positionQuantity, int32_t maxPositionQuantity) const { return positionQuantity == GetTargetPositionQuantity(maxPositionQuantity); }
 
 		// The algo's acknowledgement of this revision: its header, written now, with whether it still trades toward the target.
 		void NewPositionOrderState(OrderStateStatus positionOrderStateStatus, Tools::Timestamp now, PositionOrderState& positionOrderState) const;
@@ -978,7 +984,7 @@ namespace Execution
 			{
 				double contractValue = instrument.GetValue(price);   // one contract's dollar value at the fill price: what a basis-point fee is charged on
 				double exchangeFee = std::abs(quantity) * instrument.GetExchangeFee(fill.FillType).GetCost(contractValue);
-				double clearingFee = std::abs(quantity) * instrument.Header().ClearingFee.GetCost(contractValue);
+				double clearingFee = std::abs(quantity) * instrument.Header().State.ClearingFee.GetCost(contractValue);
 				ExchangeFees += exchangeFee;
 				ClearingFees += clearingFee;
 				RealizedProfit -= exchangeFee + clearingFee;
