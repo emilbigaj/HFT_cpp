@@ -1140,3 +1140,34 @@ code that is in C++ matches C#.
 - **P86** is still held for your built C# commit.
 - **Checks:** the full debug build is clean with warnings as errors. ToolsTests, DataTests and ExecutionTests pass. CME was
   built against this tree in a scratch folder: clean.
+
+## 35. 2026-12-16: two C++ bugs from the reconciliation fixed; series file names as C#; C# `0424384`, C49 and C50 noted
+
+- **`Tools::Join` is C#'s `Thread.Join(timeout)`** (`Tools/Tools.hpp`). It is used by `ServerSocket::Stop`, like C#'s
+  `_listenThread?.Join(500)`.
+  - The old version had two bugs:
+    - It detached the thread while a `std::async` task was still joining it, which is undefined behaviour.
+    - The async future's destructor blocked until the thread ended, so the 500 ms timeout was never enforced.
+  - Now a detached helper joins the thread and the caller waits on a promise. Join returns true once the thread has ended, and
+    false at the timeout with the thread left running, as C#.
+  - ToolsTests check both cases and that a thread left running runs on.
+- **`Tools::GetTypeName` is C#'s `Type.Name`.**
+  - The old `find_last_of("::")` cut template names apart, so alert text could show `Point>`.
+  - Now it returns the name after the last top-level `::`, without template arguments and with the generic arity:
+    - `Socket::SharedArray<Data::Point>` gives ``SharedArray`1``;
+    - `Outer<int>::Inner` gives `Inner`.
+- **Series file names are C#'s:**
+  - `Context::GetSeriesFilePath<T>(seriesName)` gives `<Series>/<name>.<type name in lower case>`, as C#
+    `Context.GetSeriesFilePath`. For example, "Latency FillWire Equity.point".
+  - `Server::NewSeries` uses it. The C++ static `Server::GetSeriesFilePath` is gone; C# has no such helper.
+  - CmeServer's latency series were written as `.Point`. Its next build writes `.point`. The 40 `.Point` files in
+    CME_Production/Series stay as they are; renaming them to lower case keeps one file per series.
+- **C# `0424384` (C48: test groups skipped by the Calendar's sessions, failing sources retried): C# only.** The Calendar is not
+  in C++.
+- **C49 (`StringN` zeroed by the constructor; fixes D1) and C50 (the server's injection queue is a seqlock ring): C# only.**
+  - C++ `StringN` was already zero-initialised.
+  - B20 stays as you ruled: C++ spins when its injection queue is full. C#'s ring now overwrites its oldest entry after a whole
+    lap, and the close-out's retry sends it again. That is the one recorded difference.
+- **Checks:**
+  - The full debug build is clean; ToolsTests, DataTests and ExecutionTests pass.
+  - CME builds against this tree in a scratch folder.

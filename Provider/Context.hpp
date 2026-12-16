@@ -176,6 +176,14 @@ public:
 	const std::filesystem::path TickRulesDirectoryPath;
 	const std::filesystem::path AuditDirectoryPath;
 	const std::filesystem::path SeriesDirectoryPath;
+	// The file a series of this name and item type is written to, in the Series directory: "Profit ES Dec26.point" (C# Context.GetSeriesFilePath).
+	template <typename T>
+	std::filesystem::path GetSeriesFilePath(const std::string& seriesName) const
+	{
+		std::string typeName = Tools::GetTypeName<T>();
+		std::transform(typeName.begin(), typeName.end(), typeName.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		return SeriesDirectoryPath / (seriesName + "." + typeName);
+	}
 	const std::filesystem::path WorkspaceDirectoryPath;
 
 protected:

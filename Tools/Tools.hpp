@@ -4,6 +4,7 @@
 #include <cmath>
 #include <csignal>
 #include <future>
+#include <memory>
 #include <iostream>
 #include <span>
 #include <string>
@@ -30,16 +31,18 @@
 
 namespace Tools
 {
-    inline void Join(std::thread& thread, std::chrono::milliseconds timeout)
+    // C#'s Thread.Join(timeout): waits at most timeout for the thread to end; true if it did. A thread still running is
+    // left running, as in C#. The thread is handed to a detached helper that joins it, so nothing joins and detaches the
+    // same std::thread at once, and a promise's future (unlike std::async's) never blocks in its destructor. Either way
+    // the caller's std::thread is left empty, so its destructor is safe.
+    inline bool Join(std::thread& thread, std::chrono::milliseconds timeout)
     {
-        if (thread.joinable())
-        {
-            auto future = std::async(std::launch::async, [&thread]() { thread.join(); });
-            if (future.wait_for(timeout) == std::future_status::timeout)
-            {
-                thread.detach();
-            }
-        }
+        if (!thread.joinable())
+            return true;
+        std::shared_ptr<std::promise<void>> joined = std::make_shared<std::promise<void>>();
+        std::future<void> future = joined->get_future();
+        std::thread([owned = std::move(thread), joined]() mutable { owned.join(); joined->set_value(); }).detach();
+        return future.wait_for(timeout) == std::future_status::ready;
     }
 
     inline static std::string Sanitize(const std::string& input)
@@ -56,6 +59,43 @@ namespace Tools
 
 
 
+    // C#'s Type.Name of a demangled C++ name: the name after the last "::" outside template arguments, and for a template
+    // its argument count after a backtick ("Socket::SharedArray<Data::Point>" gives "SharedArray`1", "Data::Point" gives "Point").
+    inline std::string TypeNameOf(const std::string& fullName)
+    {
+        // The last top-level segment: "Outer<int>::Inner" is Inner, as C#'s nested type's Name
+        size_t segmentStart = 0;
+        int32_t depth = 0;
+        for (size_t i = 0; i < fullName.size(); ++i)
+        {
+            char c = fullName[i];
+            if (c == '<' || c == '(' || c == '[')
+                ++depth;
+            else if (c == '>' || c == ')' || c == ']')
+                --depth;
+            else if (depth == 0 && c == ':' && i + 1 < fullName.size() && fullName[i + 1] == ':')
+                segmentStart = ++i + 1;
+        }
+        std::string segment = fullName.substr(segmentStart);
+
+        size_t templateStart = segment.find('<');
+        if (templateStart == std::string::npos)
+            return segment;
+        int32_t argumentCount = 1;
+        depth = 0;
+        for (size_t i = templateStart; i < segment.size(); ++i)
+        {
+            char c = segment[i];
+            if (c == '<' || c == '(' || c == '[')
+                ++depth;
+            else if (c == '>' || c == ')' || c == ']')
+                --depth;
+            else if (c == ',' && depth == 1)
+                ++argumentCount;
+        }
+        return segment.substr(0, templateStart) + "`" + std::to_string(argumentCount);
+    }
+
     inline std::string GetTypeName(const std::type_info& info)
     {
         int status = -1;
@@ -68,13 +108,7 @@ namespace Tools
             std::string fullName(demangled);
             std::free(demangled);
 
-            size_t lastScope = fullName.find_last_of("::");
-            if (lastScope != std::string::npos)
-            {
-                return fullName.substr(lastScope + 1);
-            }
-
-            return fullName;
+            return TypeNameOf(fullName);
         }
 
         return std::string(mangledName);

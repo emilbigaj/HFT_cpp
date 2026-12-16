@@ -4,6 +4,19 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## Tools::Join and GetTypeName as C#; series file names in lower case (report 2026-10-12 §35)
+
+- `Tools/Tools.hpp`:
+  - `Join` waits at most its timeout and returns true when the thread ended (C#'s `Thread.Join(timeout)`). The old version
+    detached a thread that was still being joined, and it blocked in the async future's destructor.
+  - `GetTypeName` returns C#'s `Type.Name` (``SharedArray`1``); the old one cut template names apart.
+- `Provider/Context.hpp`: `GetSeriesFilePath<T>(name)` returns `<name>.<type in lower case>`, as C#.
+  `Provider/Server.hpp`: `NewSeries` uses it.
+- **Breaks:** CmeServer's latency series files are now named `.point`, not `.Point`. Rename the existing files to keep one file
+  per series.
+
+---
+
 ## The reconciliation: C++ does what C# does (C++ audit against C# `182209f`; report 2026-10-12 §34)
 
 - **Regions:** no per-client `MarketsByPrice` (client books live in process memory); `<server>/Latency` added; regions created in

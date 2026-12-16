@@ -211,16 +211,9 @@ public:
     }
 
     template <typename T> requires Tools::PlainOldData<T>
-    inline static std::filesystem::path GetSeriesFilePath(const std::filesystem::path& seriesDirectoryPath, const std::string& name)
-    {
-        std::string fileName = name + "." + Tools::GetTypeName<T>();
-        return seriesDirectoryPath / fileName;
-    }
-
-    template <typename T> requires Tools::PlainOldData<T>
     Series<T>& NewSeries(const std::string& name)
     {
-        std::filesystem::path filePath = GetSeriesFilePath<T>(_serverContext.SeriesDirectoryPath, name);
+        std::filesystem::path filePath = _serverContext.GetSeriesFilePath<T>(name);
         std::unique_ptr<Series<T>> series = std::make_unique<Series<T>>(filePath.string(), _serverContext.LoggingServerName);
 
         if (std::filesystem::exists(filePath) && Tools::Clock::Mode() == Tools::ClockMode::Realtime)

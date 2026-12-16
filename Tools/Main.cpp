@@ -14,7 +14,10 @@
 #include <filesystem>
 #include <fstream>
 
+#include <atomic>
 #include <chrono>
+#include <thread>
+#include <utility>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -317,6 +320,68 @@ static bool Throws(F&& f)
 
 // The C# alignment of 2026-12-15: malformed JSON values throw catchable exceptions, keys are case-insensitive, doubles parse as
 // C#'s DoubleJsonConverter, Bitset64 masks its index, ReadLastLine as C# Tools.ReadLastLine, saturating casts, C#'s NaN bits.
+// Tools::GetTypeName is C#'s Type.Name: no namespace, no template arguments, the generic arity after a backtick.
+static bool TestTypeName()
+{
+    const std::pair<const char*, const char*> cases[] = {
+        { "Data::Point", "Point" },
+        { "Point", "Point" },
+        { "std::runtime_error", "runtime_error" },
+        { "Socket::SharedArray<Data::Point>", "SharedArray`1" },
+        { "std::map<int, std::pair<int, int>>", "map`2" },
+        { "Outer<Tools::StringN<8ul>>::Inner", "Inner" },
+        { "Tools::Bitset64<Execution::OrderFlags, (unsigned char)3>", "Bitset64`2" },
+    };
+    for (const std::pair<const char*, const char*>& c : cases)
+    {
+        std::string name = Tools::TypeNameOf(c.first);
+        if (name != c.second)
+        {
+            std::cout << "FAIL: TypeNameOf(" << c.first << ") gave " << name << ", expected " << c.second << std::endl;
+            return false;
+        }
+    }
+    if (Tools::GetTypeName<std::runtime_error>() != "runtime_error")
+    {
+        std::cout << "FAIL: GetTypeName<std::runtime_error>() gave " << Tools::GetTypeName<std::runtime_error>() << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// Tools::Join is C#'s Thread.Join(timeout): true once the thread has ended, false at the timeout with the thread left running,
+// and it returns at the timeout (the old std::async version blocked in the future's destructor until the thread ended).
+static bool TestJoin()
+{
+    std::thread quick([]() {});
+    if (!Tools::Join(quick, std::chrono::milliseconds(1000)) || quick.joinable())
+    {
+        std::cout << "FAIL: Join of a finished thread" << std::endl;
+        return false;
+    }
+
+    std::atomic<bool> release{false};
+    std::atomic<bool> ended{false};
+    std::thread slow([&]() { while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); ended.store(true); });
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    bool joined = Tools::Join(slow, std::chrono::milliseconds(50));
+    std::chrono::milliseconds waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+    release.store(true);
+    if (joined || slow.joinable() || waited > std::chrono::milliseconds(1000))
+    {
+        std::cout << "FAIL: Join of a running thread: joined " << joined << ", waited " << waited.count() << " ms" << std::endl;
+        return false;
+    }
+    for (int32_t i = 0; i < 1000 && !ended.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!ended.load())
+    {
+        std::cout << "FAIL: a thread left running by Join did not run on" << std::endl;
+        return false;
+    }
+    return true;
+}
+
 static bool TestCSharpAlignment()
 {
     bool ok = true;
@@ -450,6 +515,12 @@ int main()
         return 1;
 
     if (!TestCSharpAlignment())
+        return 1;
+
+    if (!TestJoin())
+        return 1;
+
+    if (!TestTypeName())
         return 1;
 
     if (!TestClock())
