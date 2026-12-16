@@ -173,7 +173,7 @@ namespace Tools
 		Telegram(Telegram&&) = delete;
 		Telegram& operator=(Telegram&&) = delete;
 
-		// C#'s Logger { get; set; }: where delivery failures go; none means they are not reported (C#'s Logger?.Log).
+		// C#'s Logger { get; set; }: where delivery failures go; none (or a failing one) means the console.
 		Tools::Logger* GetLogger() const
 		{
 			std::lock_guard<std::mutex> lock(_state->LoggerMutex);
@@ -224,7 +224,7 @@ namespace Tools
 			}
 
 			_state->IsDisposed.store(true, std::memory_order_release);
-			// The owner's Logger may be gone once this returns; a thread still running then reports nothing.
+			// The owner's Logger may be gone once this returns; a thread still running reports to the console instead.
 			SetLogger(nullptr);
 		}
 
@@ -330,11 +330,14 @@ namespace Tools
 		}
 
 	private:
+		// A delivery failure to the Logger; with none, to the console, as C#'s (C# 547bd50). A Logger that throws: the caller prints.
 		template <typename... Args>
-		static void Log(State& state, Args&&... args)
+		static void Log(State& state, const std::exception& exception, Args&&... args)
 		{
 			std::lock_guard<std::mutex> lock(state.LoggerMutex);
-			if (state.Logger != nullptr)
+			if (state.Logger == nullptr)
+				std::cout << Tools::GetTypeName(typeid(exception)) << ": " << exception.what() << std::endl;
+			else
 				state.Logger->Log("Telegram", std::forward<Args>(args)...);
 		}
 
@@ -372,8 +375,8 @@ namespace Tools
 			}
 			catch (const std::exception& exception)
 			{
-				try { Log(state, std::string(exception.what())); }
-				catch (...) { std::cout << exception.what() << std::endl; }
+				try { Log(state, exception, std::string(exception.what())); }
+				catch (...) { std::cout << Tools::GetTypeName(typeid(exception)) << ": " << exception.what() << std::endl; }
 			}
 		}
 
@@ -462,8 +465,8 @@ namespace Tools
 			}
 			catch (const std::exception& exception)
 			{
-				try { Log(state, text, std::string(exception.what())); }
-				catch (...) { std::cout << exception.what() << std::endl; }
+				try { Log(state, exception, text, std::string(exception.what())); }
+				catch (...) { std::cout << Tools::GetTypeName(typeid(exception)) << ": " << exception.what() << std::endl; }
 			}
 
 			std::this_thread::sleep_for(SendInterval);

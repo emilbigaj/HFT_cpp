@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## A Ctrl+C stop always exits 130; Telegram failures go to the console (report 2026-10-12 §48)
+
+- `Tools/Application.hpp`: after a signal-started exit chain, a later `OnExit` caller never returns, so the signal thread alone
+  ends the process with 128 + the signal. CmeServer's main used to race it: ILink3 saw exit status 1 on a Ctrl+C stop.
+- `Tools/Telegram.hpp`: with no Logger, a delivery failure prints to the console, as C#.
+- **Breaks:** nothing. After Ctrl+C, CmeServer no longer prints "CmeServer stopped." (main never returns); the exit status is
+  always 130.
+
+---
+
 ## C#'s audit, Data, Execution and Provider sections (report 2026-10-12 §47)
 
 - Data, Execution, Provider: texts, member order, access levels, comments and small behaviours as C#. AlertManager formats

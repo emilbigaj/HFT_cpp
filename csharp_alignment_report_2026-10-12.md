@@ -1543,3 +1543,20 @@ For C#, sent and done in C# `547bd50`: the unused `serverHeader` in `RiskLayer.V
 
 **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass (new CSharpAuditDataTests and RiskLayer
 cases); CME's default and test targets build in a scratch copy.
+
+## 48. 2026-12-16: a Ctrl+C stop always exits 130; Telegram failures go to the console (C# `547bd50`)
+
+- **`Tools/Application.hpp`, the exit status race ILink3 found on the box:**
+  - The bug: two Ctrl+C stops of CmeServer on `12de632` exited 1 and 130. After the signal-started chain, main's waiting
+    `OnExit` returned, main returned 0 and ran exit(), racing the signal thread's re-raise.
+  - Now, after a chain a signal started, a later `OnExit` caller never returns: it parks, and the signal thread alone ends the
+    process with 128 + the signal.
+  - If a normal exit's chain is already running when a signal arrives, the signal thread doesn't re-raise; the normal exit ends
+    the process with its own status.
+  - The test runs CmeServer's shape (wait for IsExiting, OnExit, return 0) ten times under SIGINT. All ten die by SIGINT. Against
+    the old code the same test fails (exit 0, and status 2 after main had returned).
+- **SIGTERM** stays registered unconditionally, as C# (P90 as amended: .NET replaces SIGTERM's disposition before Main, so C# can't
+  see an inherited-ignored SIGTERM). SIGINT and SIGQUIT inherited ignored stay ignored, as .NET's CancelKeyPress.
+- **`Tools/Telegram.hpp`, as C# `547bd50`:** a delivery failure with no Logger is printed to the console ("<Type>: <what>"),
+  where it was dropped. A Logger that throws also falls back to the console.
+- **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME builds in a scratch copy.

@@ -780,6 +780,21 @@ static bool TestToolsAlignment()
         check(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM, "SIGTERM ends the process by SIGTERM (143)");
         check(output.find("Terminate Signal (SIGTERM) Captured. Shutting down...") != std::string::npos && output.find("signal-mode exit action ran") != std::string::npos, "SIGTERM prints C#'s line and runs the exit chain: " + output);
 
+        // CmeServer's main: wait for IsExiting, call OnExit, return 0. Its return must never race the signal thread's re-raise (ILink3
+        // saw status 1 and 130 on two Ctrl+C stops): a post-signal OnExit caller parks, and the process always dies by the signal.
+        bool isAlwaysSignalled = true;
+        for (int32_t run_ = 0; run_ < 10; run_++)
+        {
+            output.clear();
+            status = run({ self, "--signal-wait-mode" }, SIGINT, 0, output);
+            if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGINT) || output.find("main returned") != std::string::npos)
+            {
+                isAlwaysSignalled = false;
+                std::cout << "run " << run_ << " status " << status << ": " << output << std::endl;
+            }
+        }
+        check(isAlwaysSignalled, "a main that waits on OnExit after Ctrl+C never returns: the process dies by SIGINT (130), ten of ten");
+
         output.clear();
         status = run({ "/usr/bin/env", "--ignore-signal=INT", self, "--signal-mode" }, SIGINT, 300, output);
         check(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM && output.find("Terminal Signal") == std::string::npos, "a SIGINT inherited ignored stays ignored, as .NET: " + output);
@@ -819,6 +834,18 @@ int main(int argc, char** argv)
         Tools::Application::AddExitAction("signal-mode", [] { std::cout << "signal-mode exit action ran" << std::endl; });
         std::cout << "ready" << std::endl;
         std::this_thread::sleep_for(std::chrono::seconds(10));
+        return 0;
+    }
+
+    // CmeServer's shape: the main loop waits for IsExiting, then OnExit, then returns 0.
+    if (argc > 1 && std::string(argv[1]) == "--signal-wait-mode")
+    {
+        Tools::Application::AddExitAction("signal-wait-mode", [] { std::this_thread::sleep_for(std::chrono::milliseconds(100)); });
+        std::cout << "ready" << std::endl;
+        while (!Tools::Application::IsExiting())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Tools::Application::OnExit();
+        std::cout << "main returned" << std::endl;
         return 0;
     }
 

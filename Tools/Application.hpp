@@ -55,6 +55,7 @@ namespace Tools
 			std::mutex Mutex;
 			std::vector<std::shared_ptr<ExitAction>> Actions;   // in registration order (C#'s ConcurrentQueue)
 			std::atomic<int> Exiting{ 0 };
+			std::atomic<int> Signal{ 0 };   // the signal that started the chain; 0 for a normal exit
 
 			// C#'s s_exited: set when the first caller's chain has finished.
 			std::mutex ExitedMutex;
@@ -121,7 +122,8 @@ namespace Tools
 				std::cout << "Hang-up Signal (SIGHUP) Captured. Shutting down..." << std::endl;
 			else
 				std::cout << "Terminal Signal (Ctrl+C) Captured. Shutting down..." << std::endl;   // SIGINT, or SIGQUIT (C#'s CancelKeyPress takes both)
-			OnExit();
+			if (!RunExitChain(signal))
+				return;   // a normal exit's chain was already running: it ends the process, with its own status
 
 			// As C#'s handlers leaving Cancel false: the signal's default action ends the process (status 128 + signal).
 			std::signal(signal, SIG_DFL);
@@ -221,16 +223,35 @@ namespace Tools
 		}
 
 		// Runs all exit actions exactly once. A later caller (the atexit handler after the main loop saw IsExiting and
-		// returned, or a signal during the chain) blocks until the first caller's chain has finished.
+		// returned, or a signal during the chain) blocks until the first caller's chain has finished. After a chain a signal
+		// started, a later caller never returns: the signal thread alone ends the process, with 128 + the signal, so a main
+		// that waits on OnExit and then returns 0 cannot race it to another exit status.
 		static void OnExit()
+		{
+			RunExitChain(/*signal*/ 0);
+		}
+
+	private:
+		// signal: the signal the signal thread took, 0 for any other caller. True for the caller that ran the chain, false for one
+		// that waited for another's.
+		static bool RunExitChain(int signal)
 		{
 			State& state = GetState();
 			if (state.Exiting.exchange(1, std::memory_order_acq_rel) == 1)
 			{
-				std::unique_lock<std::mutex> lock(state.ExitedMutex);
-				state.ExitedCondition.wait(lock, [&state] { return state.IsExited; });
-				return;
+				{
+					std::unique_lock<std::mutex> lock(state.ExitedMutex);
+					state.ExitedCondition.wait(lock, [&state] { return state.IsExited; });
+				}
+				if (signal == 0 && state.Signal.load(std::memory_order_acquire) != 0)
+				{
+					while (true)
+						pause();   // the signal thread is ending the process
+				}
+				return false;
 			}
+			// Set before any action runs, long before IsExited: a later caller reads it only after IsExited
+			state.Signal.store(signal, std::memory_order_release);
 
 			std::cout << "Application::OnExit() - Running cleanup actions..." << std::endl;
 
@@ -271,6 +292,7 @@ namespace Tools
 				state.IsExited = true;
 			}
 			state.ExitedCondition.notify_all();
+			return true;
 		}
 	};
 }
