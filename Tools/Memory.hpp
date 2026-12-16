@@ -72,13 +72,11 @@ namespace Tools
 
 		// Rounds `length` up to a multiple of `alignment` (which must be a power of two). The
 		// single rounding primitive reused by ByteQueue, Protocol, and the factories below.
-		// Branchless: the add is done in size_t so it never overflows. Callers that accept
-		// arbitrary lengths (AlignLength) guard the upper bound once, on their cold path, so
-		// the int32 result can't truncate; hot-path callers pass values far below INT32_MAX.
-		[[nodiscard]] ALWAYS_INLINE static int32_t GetAlignedLength(int32_t length, int32_t alignment)
+		// In int64, as C#'s long. Callers that accept arbitrary lengths (AlignLength) guard the upper bound once, on their cold
+		// path, so the add can't overflow.
+		[[nodiscard]] ALWAYS_INLINE static int64_t GetAlignedLength(int64_t length, int32_t alignment)
 		{
-			size_t rounded = (static_cast<size_t>(length) + static_cast<size_t>(alignment - 1)) & ~static_cast<size_t>(alignment - 1);
-			return static_cast<int32_t>(rounded);
+			return (length + alignment - 1) & ~(static_cast<int64_t>(alignment) - 1);
 		}
 
 	private:
@@ -86,7 +84,7 @@ namespace Tools
 
 	public:
 		uint8_t* Ptr;
-		int32_t Length;
+		int64_t Length;
 		bool Huge;
 
 		// Backing-file identity, kept so Dispose() can reclaim the file (named only).
@@ -97,7 +95,7 @@ namespace Tools
 
 		// ---- factories ----
 
-		static Memory CreateAnonymous(int32_t length)
+		static Memory CreateAnonymous(int64_t length)
 		{
 			EnsureMLocked();
 			bool useHugePages = length >= HugePageLength;
@@ -118,7 +116,7 @@ namespace Tools
 			return memory;
 		}
 
-		static Memory CreateOrOpenShared(const std::string& name, int32_t length)
+		static Memory CreateOrOpenShared(const std::string& name, int64_t length)
 		{
 			std::string lockName = Tools::Sanitize(name);
 			// Region files are HFT_<lockName>; lock files are HFT_Lock_<lockName>. A region
@@ -362,12 +360,12 @@ namespace Tools
 		}
 
 		// C#'s AlignLengthForPage. Cold path (region allocation): validate the caller-supplied length here — once —
-		// so the rounded result always fits int32 and GetAlignedLength stays branchless.
+		// so the rounded result always fits int64 and GetAlignedLength stays branchless.
 		// Huge regions round to a whole 2 MB page, small regions to a cache line.
-		static int32_t AlignLength(int32_t length, bool useHugePages)
+		static int64_t AlignLength(int64_t length, bool useHugePages)
 		{
 			int32_t alignment = useHugePages ? HugePageLength : CacheLine;
-			if (length <= 0 || length > INT32_MAX - alignment)
+			if (length <= 0 || length > INT64_MAX - alignment)
 				throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'length')");
 			return GetAlignedLength(length, alignment);
 		}

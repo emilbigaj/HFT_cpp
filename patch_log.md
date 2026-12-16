@@ -4,6 +4,14 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## Memory lengths are int64 (report 2026-10-12 §44)
+
+- `Tools/Memory.hpp`, `Socket/SharedMemory.hpp`, `Socket/Socket.hpp`: region and view lengths are int64, as C#'s long.
+- **Breaks:** code that stored `Memory::Length` or `SharedMemory::Length()` in an int32 no longer compiles under -Wconversion;
+  CME has none.
+
+---
+
 ## The Strategy/Scenario harness is deleted; Client.IsServerAlive and the simulation audit wipe (report 2026-10-12 §43)
 
 - `Strategy/`: deleted; it was a C++-only toy nothing used.

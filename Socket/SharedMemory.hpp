@@ -15,14 +15,14 @@ namespace Socket
 	{
 	private:
 		uint8_t* _ptr;
-		int32_t _length;
+		int64_t _length;
 		Tools::Access _access;
 		bool _isDisposed = false;
 
 	public:
 		SharedMemoryView() : _ptr(nullptr), _length(0), _access(Tools::Access::Read), _isDisposed(true) {}
 
-		SharedMemoryView(uint8_t* ptr, int32_t length, Tools::Access access) : _ptr(ptr), _length(length), _access(access), _isDisposed(false) {}
+		SharedMemoryView(uint8_t* ptr, int64_t length, Tools::Access access) : _ptr(ptr), _length(length), _access(access), _isDisposed(false) {}
 
 		uint8_t* Ptr() const
 		{
@@ -30,7 +30,7 @@ namespace Socket
 			return _ptr;
 		}
 
-		int32_t Length() const { return _length; }
+		int64_t Length() const { return _length; }
 
 		Tools::Access Access() const { return _access; }
 
@@ -51,7 +51,7 @@ namespace Socket
 	{
 		SharedMemory() = default;
 
-		static SharedMemory CreateOrOpen(const std::string& name, int32_t length)
+		static SharedMemory CreateOrOpen(const std::string& name, int64_t length)
 		{
 			SharedMemory sharedMemory;
 			sharedMemory._memory = Tools::Memory::CreateOrOpenShared(name, length);
@@ -66,16 +66,16 @@ namespace Socket
 		}
 
 		uint8_t* Ptr() const { return _memory.Ptr; }
-		int32_t Length() const { return _memory.Length; }
+		int64_t Length() const { return _memory.Length; }
 
 		void Dispose() { _memory.Dispose(); }
 
-		SharedMemoryView GetView(int32_t offset, int32_t length, Tools::Access access) const
+		SharedMemoryView GetView(int64_t offset, int64_t length, Tools::Access access) const
 		{
 			if (_memory.Ptr == nullptr || _memory.Ptr == MAP_FAILED)
 				throw std::runtime_error("SharedMemory ObjectDisposed");
 			// The sum in int64, as C#'s long, so offset+length cannot overflow
-			if (offset < 0 || length < 0 || static_cast<int64_t>(offset) + length > _memory.Length)
+			if (offset < 0 || length < 0 || offset + length > _memory.Length)
 				throw std::out_of_range("SharedMemoryView out of bounds (offset=" + std::to_string(offset) + ", length=" + std::to_string(length) + ", region=" + std::to_string(_memory.Length) + ") (Parameter 'length')");
 			return SharedMemoryView(_memory.Ptr + offset, length, access);
 		}

@@ -133,10 +133,7 @@ namespace Socket
 			{
 				length += ServerToClientLengths[static_cast<size_t>(i)];
 			}
-			// C# passes the long on; Tools::Memory's length is int32 here, so a sum past it is refused rather than wrapped
-			if (length > std::numeric_limits<int32_t>::max())
-				throw std::out_of_range("SocketHeader.CreateOrOpenSharedMemory: " + Name() + " channel lengths sum to " + std::to_string(length) + " bytes, more than an int32 region.");
-			return SharedMemory::CreateOrOpen(Name(), static_cast<int32_t>(length));
+			return SharedMemory::CreateOrOpen(Name(), length);
 		}
 
         struct glaze

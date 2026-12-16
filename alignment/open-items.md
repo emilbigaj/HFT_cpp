@@ -18,7 +18,7 @@ Status: `open`, `agreed`, `C# done <hash>`, `C++ done <hash>`, `done` (both side
 | A3 | Tools Latency | C# lacked Record(callId, Duration) and public GetTimestamp | C# adopts | C# | C# done dcf7ec0 |
 | A4 | Tools LowLatency | C# lacked GetCoresSharingLastLevelCache | C# adopts | C# | C# done dcf7ec0 |
 | A5 | Tools Latency | Flush past 1024 records | Both clamp to MaxRecords | C#, C++ | done: C# dcf7ec0, C++ Tools commit (C++ did NOT have it: it read past the buffer) |
-| A6 | Tools Memory, Socket | C++ lengths are int32, C# long | C++ widens Tools::Memory, SharedMemory, SocketHeader to int64 (CME: CmeLogger.hpp:81 follows) | C++ | agreed |
+| A6 | Tools Memory, Socket | C++ lengths are int32, C# long | C++ widens Tools::Memory, SharedMemory, SocketHeader to int64 (CME: CmeLogger.hpp:81 follows) | C++ | C++ done (§44); nothing for CME |
 | A7 | Tools Telegram | Dispose left the Logger set | Both clear it after the join | C# | C# done dcf7ec0 |
 | A8 | Strategy/Scenario (C++) | C++-only toy harness, unused | C++ deletes it | C++ | C++ done (§43); CME CMakeLists.txt:54 drops the Strategy target |
 | A9 | many | `(Parameter 'x')` suffix on ArgumentException texts | C++ appends it wherever C# throws ArgumentException/ArgumentOutOfRangeException | C++ | in progress (Socket, Execution, Data done 2026-12-16) |

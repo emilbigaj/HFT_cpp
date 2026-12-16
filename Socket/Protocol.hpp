@@ -44,7 +44,7 @@ namespace Socket
 
         static inline int32_t GetAlignedEntryLength(int32_t valueLength)
         {
-            return Tools::Memory::GetAlignedLength(HeaderLength + valueLength, Tools::Memory::CacheLine);
+            return (HeaderLength + valueLength + (Tools::Memory::CacheLine - 1)) & ~(Tools::Memory::CacheLine - 1);   // in int, as C#'s
         }
 
         template <typename T> requires Tools::PlainOldData<T>

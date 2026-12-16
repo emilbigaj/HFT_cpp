@@ -1411,3 +1411,17 @@ C# is the reference unless it is wrong; then C# changes first and C++ follows.
     only C#'s AlgoClient, so there is no type test.
 - **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass. In a scratch copy of CME, with line 54
   fixed, every default target builds, and so do CmeServerTests, OfflineTests and NewReleaseTests.
+
+## 44. 2026-12-16: memory lengths are int64, as C#'s long (A6)
+
+- `Tools/Memory.hpp`: `Memory::Length`, `GetAlignedLength`, `CreateAnonymous`, `CreateOrOpenShared` and `AlignLength`
+  take and return int64. `AlignLength` refuses a length above `INT64_MAX - alignment`, as C#'s `long.MaxValue - alignment`.
+  `HugePageLength` and `SmallPageLength` stay int, as C#'s `const int`.
+- `Socket/SharedMemory.hpp`: `SharedMemoryView`'s length, `SharedMemory::CreateOrOpen`, `Length()` and `GetView` are int64.
+- `Socket/Socket.hpp`: `SocketHeader::CreateOrOpenSharedMemory` passes its int64 sum on, as C#; the int32 refusal added in §38
+  is gone.
+- `Socket/Protocol.hpp`: `GetAlignedEntryLength` computes in int inline, as C#'s.
+- `SharedArray` keeps its int32 limit with C#'s own text, as C# does.
+- **Checked:** the debug build is clean; ToolsTests, DataTests, ExecutionTests and `SocketTests inprocess` pass; CME's default and
+  test targets build in a scratch copy. CME stores no length in an int32 (`CmeServer.hpp:238` casts to size_t;
+  `CmeLogger.hpp:81` takes `HugePageLength`, still int).
