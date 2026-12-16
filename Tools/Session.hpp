@@ -13,11 +13,16 @@ namespace Tools
     // "Central Standard Time"; it is America/Chicago.
     struct Session
     {
+        bool DoesCloseForWeekend = false;
         std::string Name;
         const std::chrono::time_zone* TimeZone;
         TimeSpan Open{};
         TimeSpan Close{};
-        bool DoesCloseForWeekend = false;
+
+        Session(const std::string& name, const std::chrono::time_zone* timeZoneInfo, TimeSpan open, TimeSpan close, bool doesCloseForWeekend)
+            : DoesCloseForWeekend(doesCloseForWeekend), Name(name), TimeZone(timeZoneInfo), Open(open), Close(close)
+        {
+        }
 
         static const Session& CME()
         {

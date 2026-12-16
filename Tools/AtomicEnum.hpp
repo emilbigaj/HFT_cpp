@@ -48,6 +48,9 @@ namespace Tools
 			}
 		};
 
+		// C#'s default struct: word 0, state 0 at epoch 0.
+		AtomicEnum() : _word(0) {}
+
 		explicit AtomicEnum(TState state) : _word(Pack(0, state)) {}
 
 		inline Snapshot Load() const

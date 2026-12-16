@@ -148,6 +148,18 @@ namespace Tools
             return _bits == ~0ULL;
         }
 
+        /// <summary>Lowest set bit index or −1 if empty.</summary>
+        int32_t LowestSet() const
+        {
+            return _bits == 0ULL ? -1 : static_cast<int32_t>(std::countr_zero(_bits));
+        }
+
+        /// <summary>Highest set bit index or −1 if empty.</summary>
+        int32_t HighestSet() const
+        {
+            return _bits == 0ULL ? -1 : static_cast<int32_t>(63 - std::countl_zero(_bits));
+        }
+
         int32_t HighestClear() const
         {
             uint64_t inverted = ~_bits;
@@ -166,24 +178,6 @@ namespace Tools
                 return -1;
                 
             return static_cast<int32_t>(std::countr_zero(inverted));
-        }
-
-        int32_t GetNthSetBit(int32_t n) const
-        {
-            uint64_t result = _pdep_u64(Bit(n), _bits);
-            return static_cast<int32_t>(std::countr_zero(result));
-        }
-
-        /// <summary>Lowest set bit index or Bitset64::-1 if empty.</summary>
-        int32_t LowestSet() const
-        {
-            return _bits == 0ULL ? -1 : static_cast<int32_t>(std::countr_zero(_bits));
-        }
-
-        /// <summary>Highest set bit index or Bitset64::-1 if empty.</summary>
-        int32_t HighestSet() const
-        {
-            return _bits == 0ULL ? -1 : static_cast<int32_t>(63 - std::countl_zero(_bits));
         }
 
         // ─────────────────────────────────────────────────────────────────────────
@@ -271,6 +265,12 @@ namespace Tools
             index = static_cast<int32_t>(63 - std::countl_zero(b));
             _bits &= ~Bit(index);
             return true;
+        }
+
+        int32_t GetNthSetBit(int32_t n) const
+        {
+            uint64_t result = _pdep_u64(Bit(n), _bits);
+            return static_cast<int32_t>(std::countr_zero(result));
         }
 
         // ─────────────────────────────────────────────────────────────────────────

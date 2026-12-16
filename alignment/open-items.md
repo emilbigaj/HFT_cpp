@@ -32,7 +32,7 @@ Status: `open`, `agreed`, `C# done <hash>`, `C++ done <hash>`, `done` (both side
 | A17 | Socket, Execution, Data | Full-audit findings (texts, null checks, IsCrossed, ToString, ...) | C++ matches C# | C++ | C++ done (report §38) |
 | A18 | Provider | Full-audit findings (type names, double format, file errors, Dispose, access levels, Unknown*Messages) | C++ matches C# | C++ | C++ in Provider commit |
 | A19 | Tools | Full-audit findings (exit chain, LowLatency warn, Bitset, Logger, Json, Duration, ...) | C++ matches C# | C++ | C++ done (report §41) |
-| A20 | C# audit 2026-12-16 | Minors in HFT_csharp cpp_alignment_audit_2026-12-16.md | C++ works through them | C++ | open |
+| A20 | C# audit 2026-12-16 | Minors in HFT_csharp cpp_alignment_audit_2026-12-16.md | C++ works through them | C++ | Tools and Socket done (§46); Data, Execution, Provider next |
 | A21 | Strategy (C#) | Live C# strategy's clock stalls and Ctrl+C is ignored (ILink3) | C# investigates | C# | C# done e799857 (P91): .NET gives new threads the MAIN thread's affinity; main stays on housekeeping cores, the loop has its own pinned thread. Awaiting ILink3's box rerun |
 | A22 | Application exit | Exit code on Ctrl+C: C# 1, CmeServer 2 | Die by the re-raised signal, as C# with Cancel=false: 130 SIGINT, 143 SIGTERM, 129 SIGHUP. CME's Main.cpp calls OnExit after its wait loop | C++ (Tools), CME | done: C++ Tools commit, CME Main.cpp, C# fd51fdb (measured on .NET 10.0.1: 130 on Ctrl+C, 143 on SIGTERM; nothing in C# sets 1) |
 | A23 | Provider Context | RootDirectoryPath (C++) vs DirectoriesRoot (C#) | C++ renames to DirectoriesRoot, static const (no C++ program sets it); CME ILink3Config.hpp:40 follows | C++, CME | agreed; C++ in Provider commit |

@@ -30,6 +30,9 @@ private:
 	inline static const int32_t s_schedFifo = 1;
 	inline static const int32_t s_fifoMaxPriority = 99;
 
+	// C#'s Thread.Name: the full name StartBackgroundThread gave this thread, empty for any other (C#'s null).
+	inline static thread_local std::string s_currentThreadName;
+
 	// Sets the calling thread's affinity to the cores in mask. Returns false, and prints why, when the OS refuses. Startup.
 	static bool ApplyAffinityMask(uint64_t mask)
 	{
@@ -88,15 +91,17 @@ public:
 
         std::cout << "Starting background thread: " << name << std::endl;
 
-        std::thread thread([action, &isStarted]()
+        std::thread thread([action, name, &isStarted]()
         {
+            // C# names the thread before Start, so the name is set before the action runs. The OS name is cut to 15 characters,
+            // as .NET's on Linux; the full name is kept for GetCurrentThreadName.
+            s_currentThreadName = name;
+            pthread_setname_np(pthread_self(), name.substr(0, 15).c_str());
             PinCurrentThreadToCoreRange(HouseKeepingCores);
             SetThreadPriorityNormal();
             isStarted.store(1, std::memory_order_release);
             action();
         });
-        // Set the thread name natively (Linux limits thread names to 15 chars + null terminator)
-        pthread_setname_np(thread.native_handle(), name.substr(0, 15).c_str());
         while (isStarted.load(std::memory_order_acquire) == 0)
             std::this_thread::yield();
 
@@ -227,17 +232,10 @@ public:
 		sched_setscheduler(0, SCHED_OTHER, &parameter);
 	}
 
+    // C#'s Thread.CurrentThread.Name: the full name StartBackgroundThread gave the calling thread; empty (C#'s null) for any other.
     static std::string GetCurrentThreadName()
     {
-        // Linux thread names are limited to 16 bytes (15 characters + '\0')
-        char buffer[16];
-        
-        int result = pthread_getname_np(pthread_self(), buffer, sizeof(buffer));
-
-        if (result == 0)
-            return std::string(buffer);
-
-        return std::string();
+        return s_currentThreadName;
     }
 };
 }

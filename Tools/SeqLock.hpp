@@ -54,7 +54,13 @@ namespace Tools
 			}
 		}
 
-		/// <summary>Validate that no writer intervened.</summary>
+		/// <summary>Validate that no writer intervened and post value is still even.</summary>
+		ALWAYS_INLINE static bool Validate(uint64_t beforeSequence, uint64_t afterSequence)
+		{
+			return beforeSequence == afterSequence && IsStable(afterSequence);
+		}
+
+		/// <summary>Validate that no writer intervened and post value is still even.</summary>
 		ALWAYS_INLINE static bool Validate(uint64_t beforeSequence, const std::atomic<uint64_t>& sequence)
 		{
 			// COMPILER BARRIER (Load-Load Fence):
@@ -64,6 +70,12 @@ namespace Tools
 
 			uint64_t afterSequence = sequence.load(std::memory_order_relaxed);
 			return beforeSequence == afterSequence && IsStable(afterSequence);
+		}
+
+		/// <summary>Acquire read then coerce to nearest even (mask off LSB) for diagnostics/metrics.</summary>
+		ALWAYS_INLINE static uint64_t CurrentEven(const std::atomic<uint64_t>& sequence)
+		{
+			return Read(sequence) & ~1ULL;
 		}
 
 		// ---------- Pointer helpers ----------
@@ -76,6 +88,11 @@ namespace Tools
 		ALWAYS_INLINE static uint64_t BeginRead(const std::atomic<uint64_t>* sequencePtr)
 		{
 			return BeginRead(*sequencePtr);
+		}
+
+		ALWAYS_INLINE static uint64_t CurrentEven(const std::atomic<uint64_t>* sequencePtr)
+		{
+			return CurrentEven(*sequencePtr);
 		}
 	};
 
@@ -111,9 +128,12 @@ namespace Tools
 	// ===============================================================
 	class MultiSeqLockWriter final
 	{
-		alignas(64) std::atomic<uint64_t> _sequence{ 0 };
+		std::atomic<uint64_t> _sequence{ 0 };
 
 	public:
+		// The shared sequence word, for SeqLockReader. Read-only outside of Begin/End write sections.
+		const std::atomic<uint64_t>& SeqRef() const { return _sequence; }
+
 		// Instance API, as C#'s ISeqLockWriter
 		void BeginWrite() { AcquireLock(&_sequence); }
 		void EndWrite() { ReleaseLock(&_sequence); }
@@ -123,39 +143,23 @@ namespace Tools
 
         ALWAYS_INLINE static void AcquireLock(std::atomic<uint64_t>* sequencePtr)
 		{
-			// 1. Initial Load
-			uint64_t currentSeq = sequencePtr->load(std::memory_order_acquire);
-
+			// As C#: every failed attempt pauses, a lost CAS on an even value included.
 			while (true)
 			{
-				// 2. Check if Even (Unlocked)
-				if ((currentSeq & 1UL) == 0UL)
+				uint64_t currentSeq = sequencePtr->load(std::memory_order_acquire);
+				if ((currentSeq & 1UL) == 0UL && sequencePtr->compare_exchange_strong(currentSeq, currentSeq + 1UL, std::memory_order_seq_cst))
 				{
-					// 3. Try CAS
-					// If successful: returns true, we own the lock.
-					// If failed: returns false, AND updates 'currentSeq' with the actual value seen.
-					// We use 'acquire' to prevent payload hoisting on success.
-					// We use 'relaxed' on failure because we just want to loop again.
-					if (sequencePtr->compare_exchange_weak(currentSeq, currentSeq + 1UL, 
-						std::memory_order_acquire, 
-						std::memory_order_relaxed))
-					{
-						return;
-					}
+					// acquired even -> odd; seq_cst, as C#'s Interlocked: a full fence
+					return;
 				}
-				else
-				{
-					// Lock is held by someone else (Odd).
-					// Reload to check for updates, using Relaxed to minimize coherence cost while spinning.
-					_mm_pause();
-					currentSeq = sequencePtr->load(std::memory_order_relaxed);
-				}
+				_mm_pause();
 			}
 		}
 
 		ALWAYS_INLINE static void ReleaseLock(std::atomic<uint64_t>* sequencePtr)
 		{
-			sequencePtr->fetch_add(1, std::memory_order_release);
+			// odd -> even; seq_cst, as C#'s Interlocked.Increment: a full fence
+			sequencePtr->fetch_add(1, std::memory_order_seq_cst);
 		}
 
 		ALWAYS_INLINE static void Reset(std::atomic<uint64_t>* sequencePtr)

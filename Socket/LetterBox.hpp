@@ -76,6 +76,12 @@ namespace Socket
 		LetterBox(const LetterBox&) = delete;
 		LetterBox& operator=(const LetterBox&) = delete;
 
+		// C#'s ObjectDisposedException(Name).Message
+		std::string DisposedMessage() const
+		{
+			return "Cannot access a disposed object.\nObject name: '" + Name + "'.";
+		}
+
 		void AcquireLock()
 		{
 			Tools::MultiSeqLockWriter::AcquireLock(&_headerPtr->Sequence);
@@ -93,20 +99,20 @@ namespace Socket
 
 		T& GetRef()
 		{
-			if (_disposed) throw std::runtime_error("ObjectDisposed");
+			if (_disposed) throw std::runtime_error(DisposedMessage());
 			if (_view.Access() == Tools::Access::Read) throw std::logic_error("LetterBox '" + Name + "' is ReadOnly.");
 			return *_valuePtr;
 		}
 
 		const T& GetReadonlyRef()
 		{
-			if (_disposed) throw std::runtime_error("ObjectDisposed");
+			if (_disposed) throw std::runtime_error(DisposedMessage());
 			return *_valuePtr;
 		}
 
 		SharedArrayEntry<T>& GetEntry()
 		{
-			if (_disposed) throw std::runtime_error("ObjectDisposed");
+			if (_disposed) throw std::runtime_error(DisposedMessage());
 			return _entry;
 		}
 
@@ -116,7 +122,7 @@ namespace Socket
 
 			// 1. Validate Object Lifecycle
 			if (_disposed)
-				throw std::runtime_error("ObjectDisposed");
+				throw std::runtime_error(DisposedMessage());
 				
 			SharedArrayEntry<T>& entry = GetEntry();
 			
@@ -150,7 +156,7 @@ namespace Socket
 			if (_view.Access() == Tools::Access::Read)
 				throw std::logic_error("LetterBox '" + Name + "' is ReadOnly.");
 			if (_disposed)
-				throw std::runtime_error("ObjectDisposed");
+				throw std::runtime_error(DisposedMessage());
 				
 			// 2. Acquire Sequence Lock (Multi-writer safe)
 			Tools::RAIILock<Tools::MultiSeqLockWriter> guard(&_headerPtr->Sequence);
@@ -172,7 +178,7 @@ namespace Socket
 			
 			// 1. Validate Lifecycle State
 			if (_disposed)
-				throw std::runtime_error("ObjectDisposed");
+				throw std::runtime_error(DisposedMessage());
 
 			// 2. Lock-free early exit check (saves pounding the SeqLock)
 			if (IsEmpty())

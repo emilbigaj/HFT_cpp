@@ -3,7 +3,9 @@
 #include "Tools.hpp"
 #include "Protocol.hpp"
 #include "SharedMemory.hpp"
+#include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -80,6 +82,19 @@ namespace Socket
 		{
 			ReadStatus readStatus = Protocol::TryRead(_headerPtr, value, _seq);
 			return readStatus;
+		}
+
+		// The row, as C#'s TryCopy takes it: false while it is unwritten or being written, and never a wait, so a writer that died
+		// mid-write cannot hang the reader. The value is meaningless when false.
+		inline bool TryCopy(T& value) const
+		{
+			value = T{};
+			uint64_t seq = GetSeq();
+			if (seq == 0ULL || Protocol::IsWriteInProgress(seq))
+				return false;
+			std::memcpy(static_cast<void*>(&value), GetPtr(), sizeof(T));
+			std::atomic_thread_fence(std::memory_order_seq_cst);   // C#'s Thread.MemoryBarrier
+			return GetSeq() == seq;
 		}
 
 		inline T Read()

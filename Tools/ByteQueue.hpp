@@ -49,7 +49,7 @@ namespace Tools
 		alignas(CacheLine) std::atomic<size_t> _writeSequence;
 		size_t _writeSequencePending;
 		size_t _readSequenceCached;
-		size_t _commitLength;   // aligned size reserved by the last Enqueue, consumed by Commit
+		size_t _commitLength;   // aligned size reserved by the last TryEnqueue, consumed by Commit
 
 		// -------- Consumer cache line: published read cursor, isolated on its own line --------
 		alignas(CacheLine) std::atomic<size_t> _readSequence;
@@ -147,12 +147,12 @@ namespace Tools
 	public:
 		// -------- Producer (Writer) --------
 
-		// Non-throwing reserve in the classic C# Try-pattern: returns true and fills `dst` with
+		// Non-throwing reserve in the Try-pattern: returns true and fills `dst` with
 		// the writable region (exactly `length` bytes) on success; returns false and leaves
 		// `dst` untouched when the queue is full. A producer that must not lose data (e.g. an
 		// exchange callback on a thread we don't own) can spin/back off on false instead of
-		// throwing across that boundary. Fill `dst`, then Commit().
-		// (C#: bool TryEnqueue(int length, out Span<byte> dst).)
+		// throwing across that boundary. Fill `dst`, then Commit(). C++ only: C#'s ByteQueue is a different, growing,
+		// single-threaded type with no TryEnqueue.
 		[[nodiscard]] ALWAYS_INLINE bool TryEnqueue(int32_t length, std::span<uint8_t>& dst)
 		{
 			if (_disposed)
@@ -205,7 +205,7 @@ namespace Tools
 		}
 
 	public:
-		// Publishes the entry reserved by the preceding Enqueue/TryEnqueue. No length argument:
+		// Publishes the entry reserved by the preceding TryEnqueue. No length argument:
 		// the reserved size is cached from the reserve call, so the caller can't desync it (and
 		// a stray double-Commit is a no-op, since the cached size is cleared here).
 		ALWAYS_INLINE void Commit()

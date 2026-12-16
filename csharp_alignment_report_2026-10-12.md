@@ -1434,3 +1434,56 @@ C# is the reference unless it is wrong; then C# changes first and C++ follows.
     It used to print JSON.
 - `Tools/Tools.hpp`: `GetFullTypeName`, the namespace and the name joined by '.'; a template shows its arity, as `GetTypeName`.
 - **Checked:** the debug build is clean; ToolsTests (new cases), DataTests and ExecutionTests pass; CME builds in a scratch copy.
+
+## 46. 2026-12-16: C#'s audit (`cpp_alignment_audit_2026-12-16.md`), Tools and Socket sections, worked through (A20, part 1)
+
+Every finding in these sections is classified. The ones already fixed by §38–§45 are not repeated. Changed now, as C#:
+- **Application:**
+  - SIGQUIT is taken as C#'s CancelKeyPress (Ctrl+Break) and prints the Ctrl+C line.
+  - A SIGINT or SIGQUIT inherited ignored stays ignored, as .NET does.
+  - SIGTERM prints C#'s "Terminate Signal (SIGTERM) Captured. Shutting down...". A test re-runs the binary to check each signal.
+- **AtomicEnum:** default constructor (word 0). **Bitset:** member order and comments.
+- **Tools:**
+  - `IsProcessAlive` is true for its own pid, as `ProcessId.IsAlive`.
+  - `Types.hpp` and `ArrayList.hpp` deleted (C++-only, unused here and in CME).
+- **Latency:** `enum class CallId` with C#'s values, and an `explicit Latency(CallId)` constructor. `MaxRecords` is private.
+- **LetterBox:** a disposed box throws .NET's text: "Cannot access a disposed object.\nObject name: '<Name>'.".
+- **LowLatency:** a background thread's full name is set before its body runs; pthread keeps its first 15 characters.
+- **Protocol:**
+  - `CacheLine` and `HeaderLength` constants.
+  - `Header64` keeps `alignas(64)`, so its layout is unchanged.
+  - Member order and section comments as C#; exception texts as .NET's.
+- **SeqLock:**
+  - `SeqLockReader::Validate(s0, s1)` and `CurrentEven`. `MultiSeqLockWriter::SeqRef()`, and its field loses `alignas(64)`;
+    it lives only in process memory, never in a shared layout.
+  - `AcquireLock` is C#'s loop (pause after every failed attempt); acquire and release are seq_cst, as C#'s Interlocked.
+- **Session:** members and constructor in C#'s order.
+- **SharedArray:** `TryCopy`.
+- **Socket:**
+  - `TryReadToEnd`. `ChannelDirection : int32_t`.
+  - ClientSocket texts include the length; Connect's "No socket" is a logic_error.
+  - Member order and comments as C#.
+- **String:** `GetHashCode()` (FNV-1a to the first zero) and `std::hash`.
+- **HashMap:** .NET texts; `MixHash`/`ComputeMixedHash` private. **ByteQueue:** comments (CME still uses it; kept).
+- **Logger:**
+  - The thread label is the thread's name, else "Thread-N".
+  - Logging after Dispose prints C#'s InvalidOperationException text; the write loop survives any exception.
+- **Telegram:** .NET's reason phrases in HTTP errors.
+- **Timestamp:**
+  - C#'s mismatch and blank-string texts.
+  - Double overloads of `AddMilliseconds/Seconds/Minutes/Hours/Days`, so `AddSeconds(0.5)` adds 500 ms, as C#.
+
+Can't match (language): Bitset's indexer setter, the .NET exception object and stack trace in texts, `Thread.IsBackground`,
+C#'s delegate method names, ManagedThreadId numbers. Not applicable: Windows-only, GUI-only, Mirror-only and phone-only members.
+B6 (C++ refuses timestamps before 1970) stays an accepted difference.
+
+For C#, sent to HFT_csharp:
+- `Application.Actions` should be private.
+- Skip the SIGTERM registration when SIGTERM was inherited ignored. A .NET probe shows the registration fires anyway, runs the
+  chain, and the process then keeps running.
+- AtomicEnum.cs comments hold mojibake ("â€”").
+- Logger should be sealed, with `LogQueue` and `WriteLoop` private.
+- The Telegram Dispose comment says errors go to the console, but with a null Logger they are dropped.
+
+**Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME's default and test targets build in a
+scratch copy.

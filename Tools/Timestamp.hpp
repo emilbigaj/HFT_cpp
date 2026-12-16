@@ -137,7 +137,7 @@ namespace Tools
         friend Duration operator/(Duration a, double d) { return a.Divide(d); }
         friend double operator/(Duration a, Duration b) { return a.Divide(b); }
 
-        // Canonical form: "[-]d.HH:MM:SS.nnn_uuu_mmm"
+        // Canonical form: "[-]d.HH:MM:SS.mmm_uuu_nnn"
         std::string ToString() const
         {
             using namespace std::chrono;
@@ -246,7 +246,13 @@ namespace Tools
             return Duration(static_cast<int64_t>(negative ? 0 - totalNanoseconds : totalNanoseconds));
         }
 
-        void Set(const std::string& input) { *this = FromString(input); }
+        // C#'s DurationJsonConverter.Read: white space or nothing is refused before the parse.
+        void Set(const std::string& input)
+        {
+            if (Tools::Text::IsWhiteSpace(input))
+                throw std::runtime_error("Duration string is null or empty.");
+            *this = FromString(input);
+        }
 
         struct glaze
         {
@@ -342,6 +348,13 @@ namespace Tools
         [[nodiscard]] Timestamp AddMinutes(int64_t m) const { return Timestamp(NanosSinceEpoch + m * Nanoseconds::PerMinute); }
         [[nodiscard]] Timestamp AddHours(int64_t h) const { return Timestamp(NanosSinceEpoch + h * Nanoseconds::PerHour); }
         [[nodiscard]] Timestamp AddDays(int64_t d) const { return Timestamp(NanosSinceEpoch + d * Nanoseconds::PerDay); }
+
+        // C#'s double overloads, (long)(x * unit): templates, so an integer still takes the overload above (C# prefers long to double)
+        template <std::floating_point F> [[nodiscard]] Timestamp AddMilliseconds(F ms) const { return Timestamp(NanosSinceEpoch + SaturatingCast<int64_t>(static_cast<double>(ms) * Nanoseconds::PerMillisecond)); }
+        template <std::floating_point F> [[nodiscard]] Timestamp AddSeconds(F s) const { return Timestamp(NanosSinceEpoch + SaturatingCast<int64_t>(static_cast<double>(s) * Nanoseconds::PerSecond)); }
+        template <std::floating_point F> [[nodiscard]] Timestamp AddMinutes(F m) const { return Timestamp(NanosSinceEpoch + SaturatingCast<int64_t>(static_cast<double>(m) * Nanoseconds::PerMinute)); }
+        template <std::floating_point F> [[nodiscard]] Timestamp AddHours(F h) const { return Timestamp(NanosSinceEpoch + SaturatingCast<int64_t>(static_cast<double>(h) * Nanoseconds::PerHour)); }
+        template <std::floating_point F> [[nodiscard]] Timestamp AddDays(F d) const { return Timestamp(NanosSinceEpoch + SaturatingCast<int64_t>(static_cast<double>(d) * Nanoseconds::PerDay)); }
 
         // Rounding
         [[nodiscard]] Timestamp RoundUp(int64_t quantumNanos) const
@@ -447,6 +460,8 @@ namespace Tools
             return !iss.fail() && (!exact || iss.peek() == std::char_traits<char>::eof());
         }
 
+        // The format is a std::chrono::parse format ("%Y-%m-%d %H:%M:%S"), not C#'s .NET custom format ("yyyy-MM-dd HH:mm:ss"),
+        // so a format written for one side does not work on the other. No caller passes one; all use the default.
         static Timestamp FromString(const std::string& input, const std::string& format = "%Y-%m-%d %H:%M:%S")
         {
             std::string cleaned = input;
@@ -464,7 +479,7 @@ namespace Tools
             for (size_t i = 0; !parsed && i < s_shortFormats.size(); i++)
                 parsed = TryParse(cleaned, s_shortFormats[i], tp, true);
             if (!parsed)
-                throw std::runtime_error("Timestamp parse error: '" + input + "' does not match format '" + format + "'");
+                throw std::runtime_error("Timestamp '" + input + "' does not match format '" + format + "'");
 
             int64_t ns = tp.time_since_epoch().count();
             if (ns < 0)
@@ -473,7 +488,13 @@ namespace Tools
             return Timestamp(ns);
         }
 
-        void Set(const std::string& input) { *this = FromString(input); }
+        // C#'s TimestampJsonConverter.Read: white space or nothing is refused before the parse.
+        void Set(const std::string& input)
+        {
+            if (Tools::Text::IsWhiteSpace(input))
+                throw std::runtime_error("Timestamp string is null or empty.");
+            *this = FromString(input);
+        }
 
         struct glaze
         {

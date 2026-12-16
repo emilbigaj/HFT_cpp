@@ -210,9 +210,12 @@ namespace Tools
 
 	inline bool IsProcessAlive(int32_t pid)
 	{
-		// kill(0|-n, 0) targets a process GROUP and succeeds, so a pid <= 0 would read as alive and the dead-client sweep would never close it.
+		// 0 and below are not process ids: kill(0|-1, 0) targets a process group and would read as alive, so a client that never set its pid would never be closed (see Spec.md).
 		if (pid <= 0)
 			return false;
+		// Why: a process is alive to itself: a phone's Mirror and GUI share one process, and Android is neither Windows nor Linux below
+		if (pid == getpid())
+			return true;
 		if (kill(pid, 0) == 0)
 			return true;
 		return errno != ESRCH;

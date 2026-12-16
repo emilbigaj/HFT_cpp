@@ -24,6 +24,7 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#include <unistd.h>
 
 #include <glaze/glaze.hpp>
 
@@ -179,9 +180,10 @@ namespace Tools
 
 			if (!_logQueue.Add(std::move(entry)))
 			{
-				// Queue closed (CompleteAdding called): C#'s BlockingCollection.Add throws, and Log reports it.
+				// Queue closed (CompleteAdding called): C#'s BlockingCollection.Add throws, and Log prints the entry and the
+				// exception (its type and message; C++ has no stack trace).
 				std::cout << "Logger::Log() Exception, failed to log:" << std::endl << entry.ToString() << std::endl
-						  << "The collection has been marked as complete with regards to additions." << std::endl;
+						  << "System.InvalidOperationException: The collection has been marked as complete with regards to additions." << std::endl;
 			}
 		}
 
@@ -237,15 +239,17 @@ namespace Tools
 			}
 		}
 
+		// C#'s Thread.CurrentThread.Name ?? $"Thread-{ManagedThreadId}": the full name StartBackgroundThread gave the thread, else
+		// a small process-wide number, 1 for the main thread as .NET's; the others are numbered as they first log.
 		static std::string GetCurrentThreadLabel()
 		{
 			std::string name = Tools::LowLatency::GetCurrentThreadName();
 			if (!name.empty())
 				return name;
 
-			std::ostringstream oss;
-			oss << "Thread-" << std::this_thread::get_id();
-			return oss.str();
+			static std::atomic<int32_t> s_lastThreadId{ 1 };
+			thread_local const int32_t threadId = gettid() == getpid() ? 1 : s_lastThreadId.fetch_add(1, std::memory_order_relaxed) + 1;
+			return "Thread-" + std::to_string(threadId);
 		}
 
 		void Connect()
@@ -314,6 +318,12 @@ namespace Tools
 
 						if (Exception)
 							Exception(ex);
+					}
+					catch (...)
+					{
+						// C#'s catch (Exception) takes every throw and goes on with the next entry.
+						std::cout << "LOGGER ERROR: Unknown exception" << std::endl;
+						std::cout << "LOGGER ERROR: Unknown exception" << std::endl;
 					}
 				}
 			}

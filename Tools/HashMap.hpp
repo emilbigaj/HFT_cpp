@@ -22,7 +22,7 @@ namespace Tools
 			: _allowResize(allowResize)
 		{
 			if (initialCapacity <= 0)
-				throw std::out_of_range("HashMap: initialCapacity must be positive");
+				throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'initialCapacity')");
 			Allocate(static_cast<int32_t>(std::bit_ceil(static_cast<uint32_t>(initialCapacity < 4 ? 4 : initialCapacity))));
 		}
 
@@ -64,7 +64,7 @@ namespace Tools
 		{
 			int32_t index = FindIndex(key, ComputeMixedHash(key));
 			if (index < 0)
-				throw std::out_of_range("HashMap: key not found");
+				throw std::out_of_range("The given key was not present in the dictionary.");   // C#'s KeyNotFoundException
 			return _values[static_cast<size_t>(index)];
 		}
 
@@ -120,6 +120,7 @@ namespace Tools
 					keys.push_back(_keys[static_cast<size_t>(i)]);
 		}
 
+	private:
 		static int32_t MixHash(int32_t h)
 		{
 			// Why uint32_t: C#'s unchecked int arithmetic wraps, which is undefined for a signed int in C++
@@ -145,7 +146,6 @@ namespace Tools
 				return MixHash(static_cast<int32_t>(key));
 		}
 
-	private:
 		static constexpr float MaxLoad = 0.80f;
 
 		std::vector<TKey> _keys;

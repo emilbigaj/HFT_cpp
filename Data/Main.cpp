@@ -425,8 +425,6 @@ static void MarketByOrderTests()
         for (const auto& [key, value] : reference) expected.push_back(key);
         std::sort(expected.begin(), expected.end());
         CHECK(mismatches == 0 && keys == expected);
-        using IntMap = Tools::HashMap<int32_t, int32_t>;
-        CHECK(IntMap::MixHash(0) == 0 && IntMap::MixHash(1) >= 0);
     }
 
     MarketByOrderFuzz fuzz;

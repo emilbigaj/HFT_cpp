@@ -4,6 +4,14 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## C#'s audit, Tools and Socket sections (report 2026-10-12 §46)
+
+- Tools and Socket: texts, member order, comments and small behaviours as C#. SIGQUIT and SIGTERM print C#'s lines; seqlock
+  writes are seq_cst; Timestamp's `Add*` take doubles; `Types.hpp` and `ArrayList.hpp` are deleted.
+- **Breaks:** nothing in CME (it builds).
+
+---
+
 ## Telegram prints a value as C#'s ToString() does (report 2026-10-12 §45)
 
 - `Tools/Telegram.hpp`: an enum prints its name; a type without `ToString()` prints its full type name instead of JSON.

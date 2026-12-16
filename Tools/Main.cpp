@@ -13,6 +13,9 @@
 #include "LowLatency.hpp"
 #include "Session.hpp"
 #include "Telegram.hpp"
+#include "HashMap.hpp"
+#include "Latency.hpp"
+#include "SeqLock.hpp"
 
 #include <bit>
 #include <cmath>
@@ -28,6 +31,11 @@
 #include <string>
 #include <vector>
 #include <sched.h>
+#include <csignal>
+#include <spawn.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 // Clock is process-global and Stop() is permanent (C# never clears IsStopping), so the cases run as one
 // sequence with the handlers registered once and the Stop() case last.
@@ -676,6 +684,107 @@ static bool TestToolsAlignment()
         check(Tools::Duration::FromString(duration.ToString()) == duration, "Duration round trip");
     }
 
+    // A20 (C# audit 2026-12-16, Tools items): the members and texts C++ lacked
+    {
+        Tools::AtomicEnum<SignedState> defaulted;
+        check(defaulted.Load().Word == 0 && defaulted.State() == SignedState::Zero, "a default AtomicEnum holds word 0, as C#'s default struct");
+
+        check(Tools::IsProcessAlive(static_cast<int32_t>(::getpid())) && !Tools::IsProcessAlive(0), "a process is alive to itself; 0 is no process");
+
+        std::atomic<uint64_t> sequence{ 5 };
+        check(Tools::SeqLockReader::CurrentEven(sequence) == 4 && Tools::SeqLockReader::CurrentEven(&sequence) == 4, "SeqLockReader.CurrentEven masks the low bit");
+        check(Tools::SeqLockReader::Validate(uint64_t(4), uint64_t(4)) && !Tools::SeqLockReader::Validate(uint64_t(4), uint64_t(6)) && !Tools::SeqLockReader::Validate(uint64_t(5), uint64_t(5)), "SeqLockReader.Validate(s0, s1)");
+        Tools::MultiSeqLockWriter writer;
+        writer.BeginWrite();
+        check(writer.SeqRef().load() == 1, "MultiSeqLockWriter.BeginWrite claims even -> odd");
+        writer.EndWrite();
+        check(writer.SeqRef().load() == 2 && sizeof(Tools::MultiSeqLockWriter) == 8, "MultiSeqLockWriter.EndWrite publishes; a plain 8-byte field, as C#");
+
+        check(ThrownMessage([] { Tools::HashMap<int32_t, int32_t> map(0); }) == "Specified argument was out of the range of valid values. (Parameter 'initialCapacity')", "HashMap initialCapacity 0 text");
+        check(ThrownMessage([] { Tools::HashMap<int32_t, int32_t> map(4); (void)map[7]; }) == "The given key was not present in the dictionary.", "HashMap missing key text");
+
+        check(Tools::String8("ABC").GetHashCode() == 1552166763 && Tools::String8("ABC").GetHashCode() == Tools::String16("ABC").GetHashCode(), "StringN.GetHashCode is C#'s FNV-1a up to the first zero");
+
+        Tools::Timestamp origin(2026, 12, 16);
+        check(origin.AddSeconds(0.5) - origin == Tools::Duration::FromMilliseconds(int64_t(500)) && origin.AddSeconds(2) - origin == Tools::Duration::FromSeconds(int64_t(2)), "Timestamp.AddSeconds(double) adds the fraction; an int still adds whole seconds");
+        check(origin.AddDays(-0.25) - origin == -Tools::Duration::FromHours(int64_t(6)) && origin.AddMilliseconds(1.5) - origin == Tools::Duration::FromMicroseconds(int64_t(1500)), "Timestamp.AddDays/AddMilliseconds(double)");
+        check(ThrownMessage([] { Tools::Timestamp::FromString("garbage"); }) == "Timestamp 'garbage' does not match format '%Y-%m-%d %H:%M:%S'", "Timestamp mismatch text as C#'s");
+        check(ThrownMessage([] { Tools::Json::Deserialize<Tools::Timestamp>("\" \""); }).find("Timestamp string is null or empty.") != std::string::npos, "Timestamp JSON white space text");
+        check(ThrownMessage([] { Tools::Json::Deserialize<Tools::Duration>("\"\""); }).find("Duration string is null or empty.") != std::string::npos, "Duration JSON empty text");
+
+        check(Tools::Telegram::ToText(SignedState::Negative) == "Negative", "Telegram.ToText of an enum is its name, as C#");
+
+        check(Tools::LowLatency::GetCurrentThreadName().empty(), "the main thread has no name (C#'s null)");
+        std::string backgroundName;
+        std::thread background = Tools::LowLatency::StartBackgroundThread("A20 thread name longer than fifteen", [&backgroundName] { backgroundName = Tools::LowLatency::GetCurrentThreadName(); });
+        background.join();
+        check(backgroundName == "A20 thread name longer than fifteen", "StartBackgroundThread keeps the full name, as C#'s Thread.Name");
+
+        Tools::Latency::OnFlush = nullptr;
+        { Tools::Latency probe(Tools::CallId::ClientReadExecution); }
+        check(static_cast<int32_t>(Tools::CallId::SeqLockEndWrite) == 607 && static_cast<int32_t>(Tools::CallId::MaxCallId) == 1024, "CallId values as C#");
+    }
+
+    // A20, Application: SIGQUIT is C#'s Ctrl+Break (CancelKeyPress), SIGTERM prints C#'s line, and a SIGINT inherited ignored stays
+    // ignored, as .NET leaves it. Each case runs this binary again in its signal mode.
+    {
+        char exePath[4096] = {};
+        const ssize_t exeLength = readlink("/proc/self/exe", exePath, sizeof(exePath) - 1);
+        auto run = [&](std::vector<std::string> arguments, int signal, int32_t settleMilliseconds, std::string& output) -> int
+        {
+            int fds[2];
+            if (exeLength <= 0 || pipe(fds) != 0)
+                return -1;
+            posix_spawn_file_actions_t actions;
+            posix_spawn_file_actions_init(&actions);
+            posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+            posix_spawn_file_actions_addclose(&actions, fds[0]);
+            std::vector<char*> argv;
+            for (std::string& argument : arguments)
+                argv.push_back(argument.data());
+            argv.push_back(nullptr);
+            pid_t child = -1;
+            const int spawned = posix_spawn(&child, argv[0], &actions, nullptr, argv.data(), environ);
+            posix_spawn_file_actions_destroy(&actions);
+            close(fds[1]);
+            if (spawned != 0)
+            {
+                close(fds[0]);
+                return -1;
+            }
+            auto readSome = [&]() { char buffer[4096]; ssize_t n = read(fds[0], buffer, sizeof(buffer)); if (n > 0) output.append(buffer, static_cast<size_t>(n)); return n > 0; };
+            while (output.find("ready") == std::string::npos && readSome())
+                continue;
+            kill(child, signal);
+            if (settleMilliseconds > 0)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(settleMilliseconds));
+                kill(child, SIGTERM);   // still alive: end it
+            }
+            while (readSome())
+                continue;
+            close(fds[0]);
+            int status = 0;
+            waitpid(child, &status, 0);
+            return status;
+        };
+        const std::string self(exePath, exeLength > 0 ? static_cast<size_t>(exeLength) : 0);
+
+        std::string output;
+        int status = run({ self, "--signal-mode" }, SIGQUIT, 0, output);
+        check(WIFSIGNALED(status) && WTERMSIG(status) == SIGQUIT, "SIGQUIT ends the process by SIGQUIT after the chain, as .NET (131)");
+        check(output.find("Terminal Signal (Ctrl+C) Captured. Shutting down...") != std::string::npos && output.find("signal-mode exit action ran") != std::string::npos, "SIGQUIT prints C#'s Ctrl+C line and runs the exit chain: " + output);
+
+        output.clear();
+        status = run({ self, "--signal-mode" }, SIGTERM, 0, output);
+        check(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM, "SIGTERM ends the process by SIGTERM (143)");
+        check(output.find("Terminate Signal (SIGTERM) Captured. Shutting down...") != std::string::npos && output.find("signal-mode exit action ran") != std::string::npos, "SIGTERM prints C#'s line and runs the exit chain: " + output);
+
+        output.clear();
+        status = run({ "/usr/bin/env", "--ignore-signal=INT", self, "--signal-mode" }, SIGINT, 300, output);
+        check(WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM && output.find("Terminal Signal") == std::string::npos, "a SIGINT inherited ignored stays ignored, as .NET: " + output);
+    }
+
     // 1: the name check; equal priorities run in registration order; a cancelled action is released and skipped
     {
         check(ThrownMessage([] { Tools::Application::AddExitAction(" \t", [] {}); }) == "Name cannot be null or whitespace. (Parameter 'name')", "white space name refused");
@@ -700,8 +809,19 @@ static bool TestToolsAlignment()
     return ok;
 }
 
-int main()
+int main(int argc, char** argv)
 {
+    // The A20 signal tests run this binary again in this mode: one exit action, then wait for the signal.
+    if (argc > 1 && std::string(argv[1]) == "--signal-mode")
+    {
+        rlimit noCore{ 0, 0 };
+        setrlimit(RLIMIT_CORE, &noCore);
+        Tools::Application::AddExitAction("signal-mode", [] { std::cout << "signal-mode exit action ran" << std::endl; });
+        std::cout << "ready" << std::endl;
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+        return 0;
+    }
+
     auto now = Tools::Timestamp::UtcNow();
     std::cout << "Time is: " << now.ToString() << std::endl;
 

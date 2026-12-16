@@ -39,7 +39,6 @@ add_library(ToolsLib STATIC
     "Timestamp.hpp"
     "SeqLock.hpp"
     "String.hpp"
-    "Types.hpp"
     "Application.hpp"
     "ByteQueue.hpp"
     "ObjectQueue.hpp"

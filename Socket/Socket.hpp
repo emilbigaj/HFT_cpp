@@ -57,7 +57,7 @@ namespace Socket
 		}
 	};
 
-	enum class ChannelDirection : uint8_t
+	enum class ChannelDirection : int32_t
 	{
 		ClientToServer,
 		ServerToClient
@@ -171,6 +171,22 @@ namespace Socket
 	static_assert(offsetof(SocketHeader, ServerToClientLengths) == 568);
 	static_assert(Tools::PlainOldData<SocketHeader>);
 
+	// Renumbered to insert Closing (Closed 3->4). This lives only in ServerSocket's per-client
+	// bookkeeping - it is never written to shared memory, so the renumber is not a wire change; keep
+	// both sides (C++/C#) identical anyway.
+	// Detached means: the socket exists and is writable, but no client process is attached.
+	// Closing means: a reader saw the client's close and REQUESTED it; only the listen thread performs
+	// transitions - see Spec.md "Socket close protocol".
+	//
+	//   Persistance = true                       Persistance = false
+	//   Disposed --connect--> Open               Disposed --connect--> Open
+	//   Open --close msg--> Closing              Open --close msg--> Closing
+	//   Open|Closing --listen--> Detached        Open|Closing --listen--> Closed
+	//   Detached --reconnect--> Open             Closed --1s--> Disposed
+	//
+	// Under Persistance, Closed and DisposeClient are never reached - so ClientDeallocated never fires
+	// and the logging server's audit tap is never torn down (which is the point: the tap must survive
+	// a client restart to catch the fills an iLink3 retransmit delivers while the client is away).
 	enum class ClientStatus : uint8_t
 	{
 		Disposed = 0,
@@ -256,6 +272,11 @@ namespace Socket
 		}
 
 		// Attaches to a ring already in use: park at the head rather than replay the backlog.
+		// The backlog is deliberately discarded - the client's authoritative state was never in the
+		// ring. Server.OnFill/OnOrderState write PositionHeader and OrderState straight into the
+		// SharedArray, ungated by client status, so those stay current the whole time a client is
+		// Detached; only the notification is gated. Replaying would double-count anything a strategy
+		// accumulates from Fill callbacks.
 		inline void Recover()
 		{
 			if (_isDisposed)
@@ -346,14 +367,16 @@ namespace Socket
 			return static_cast<int32_t>(_endPtr - _startPtr);
 		}
 
-		// Attaches to a ring already in use: resume the existing sequence space. Restarting at 0
+		// Attaches to a ring already in use: resume the existing sequence space. Restarting at 0 makes
+		// everything this writer publishes read as stale to any reader parked higher - permanently.
+		// Also clears the _isClosed latch: a latched writer emits close messages instead of payloads.
 		inline void Recover()
 		{
 			if (_isDisposed)
 				throw std::runtime_error("ObjectDisposedException");
 
 			Protocol::SkipRing(_writePtr, _startPtr, _endPtr, _writeSeq);
-			_isClosed = false;   // else Write() emits close messages instead of payloads
+			_isClosed = false;
 		}
 
 		inline void Close();
@@ -406,6 +429,11 @@ namespace Socket
 			_writeOnlySockets.resize(writeViews.size());
 			_readOnlySockets.resize(readViews.size());
 
+			// Recover() each sub-socket rather than assuming a virgin region. Nothing clears shared
+			// memory any more, so a socket may be attaching to a ring that is already in use - by a
+			// previous incarnation of this process, or by the peer that never went away. Reset() cannot
+			// serve as the synchronisation mechanism: it clears the region and *one* side's cursors,
+			// but the other side's cursors live in another process and are unreachable.
 			for (size_t i = 0; i < writeViews.size(); i++)
 			{
 				if (!writeViews[i].IsDisposed())
@@ -805,13 +833,13 @@ namespace Socket
 			for (size_t i = 0; i < clientToServerLengths.size(); i++)
 			{
 				if (clientToServerLengths[i] > 0 && (clientToServerLengths[i] & 63) != 0)
-					throw std::invalid_argument("ClientSocket ClientToServer length must be multiple of 64");
+					throw std::invalid_argument("ClientSocket ClientToServer length " + std::to_string(clientToServerLengths[i]) + " must be multiple of 64");
 			}
 
 			for (size_t i = 0; i < serverToClientLengths.size(); i++)
 			{
 				if (serverToClientLengths[i] > 0 && (serverToClientLengths[i] & 63) != 0)
-					throw std::invalid_argument("ClientSocket ServerToClient length must be multiple of 64");
+					throw std::invalid_argument("ClientSocket ServerToClient length " + std::to_string(serverToClientLengths[i]) + " must be multiple of 64");
 			}
 
 			_socketHeader = SocketHeader(serverName, clientName, clientToServerLengths, serverToClientLengths, getpid());
@@ -868,7 +896,7 @@ namespace Socket
 		{
 			// Step 1: a closed socket cannot connect
 			if (!_socket)
-				throw std::runtime_error("No socket");
+				throw std::logic_error("No socket");
 			if (IsClosed())
 				throw std::logic_error("ClientSocket.Connect: " + ClientName + " is closed.");
 
@@ -891,26 +919,6 @@ namespace Socket
 			}
 			std::cout << ClientName << ": Connected." << std::endl;
 			return clientId;
-		}
-
-		inline void Close()
-		{
-			if (_socket)
-				_socket->Close();
-		}
-
-		// Park every cursor at the head of the ring: whatever is queued is skipped.
-		inline void Recover()
-		{
-			_socket->Recover();
-		}
-
-		inline void Dispose()
-		{
-			// Once released there is nothing to close at exit; the exit action would also throw on a disposed socket
-			_closeOnExit->Cancel();
-			if (_socket)
-				_socket->Dispose();
 		}
 
 	private:
@@ -945,6 +953,25 @@ namespace Socket
 		}
 
 	public:
+		inline void Close()
+		{
+			if (_socket)
+				_socket->Close();
+		}
+
+		inline void Dispose()
+		{
+			// Once released there is nothing to close at exit; the exit action would also throw on a disposed socket
+			_closeOnExit->Cancel();
+			if (_socket)
+				_socket->Dispose();
+		}
+
+		// Park every cursor at the head of the ring: whatever is queued is skipped.
+		inline void Recover()
+		{
+			_socket->Recover();
+		}
 
 		inline void Write(std::span<const uint8_t> src)
 		{
@@ -1022,10 +1049,15 @@ namespace Socket
 		};
 
 	public:
+		// Client sockets outlive their client process. Set from ServerHeader.Persistance before Listen().
 		bool Persistance = false;
+
 		const int32_t Capacity;
 		const std::string ServerName;
-		// ClientAllocated fires once per socket: at ClientAllocated time the socket exists but no process is attached to it yet.
+
+		// ClientAllocated means "a socket was created for this client" and fires once per socket.
+		// ClientOpened/ClientClosed fire on every attach/detach. Anything that needs a live socket must
+		// hang off ClientOpened: at ClientAllocated time the socket exists but no process is attached to it yet.
 		std::function<void(const SocketHeader&)> ClientAllocated;
 		std::function<void(const SocketHeader&)> ClientDeallocated;
 
@@ -1099,20 +1131,6 @@ namespace Socket
 			});
 		}
 
-		void CreateDetatchedClient(const SocketHeader& socketHeader)
-		{
-			if (!Persistance)
-				throw std::logic_error("ServerSocket.CreateDetatchedClient: Persistance is disabled.");
-
-			if (socketHeader.ClientId < 0 || socketHeader.ClientId >= Capacity)
-				throw std::out_of_range("ServerSocket.CreateDetatchedClient: invalid clientId " + std::to_string(socketHeader.ClientId) + ". (Parameter 'socketHeader')");
-
-			CreateClient(socketHeader);
-
-			ClientHeader& clientHeader = _clientHeaders[static_cast<size_t>(socketHeader.ClientId)];
-			clientHeader.Status.Store(ClientStatus::Detached);
-		}
-
 	private:
 		int32_t DefaultClientIdAllocator(const SocketHeader& socketHeader)
 		{
@@ -1161,6 +1179,24 @@ namespace Socket
 			}
 		}
 
+	public:
+		// Rebuilds a persisted client's socket at startup without a connecting process: it comes up
+		// Detached, so the server can already write into its ring and the audit tap can already read.
+		void CreateDetatchedClient(const SocketHeader& socketHeader)
+		{
+			if (!Persistance)
+				throw std::logic_error("ServerSocket.CreateDetatchedClient: Persistance is disabled.");
+
+			if (socketHeader.ClientId < 0 || socketHeader.ClientId >= Capacity)
+				throw std::out_of_range("ServerSocket.CreateDetatchedClient: invalid clientId " + std::to_string(socketHeader.ClientId) + ". (Parameter 'socketHeader')");
+
+			CreateClient(socketHeader);
+
+			ClientHeader& clientHeader = _clientHeaders[static_cast<size_t>(socketHeader.ClientId)];
+			clientHeader.Status.Store(ClientStatus::Detached);
+		}
+
+	private:
 		void CreateClient(const SocketHeader& socketHeader)
 		{
 			std::string socketName = socketHeader.Name();
@@ -1231,6 +1267,9 @@ namespace Socket
 				clientHeader.ClientSocket->CloseForDeadPeer();
 			if (Persistance)
 			{
+				// Socket outlives the client process: the server keeps writing into its ring, so fills
+				// the exchange retransmits while the client is away still land somewhere, and the audit
+				// tap on the same region still sees them.
 				clientHeader.Status.Store(ClientStatus::Detached);
 			}
 			else
@@ -1341,6 +1380,7 @@ namespace Socket
 				ClientHeader& clientHeader = _clientHeaders[static_cast<size_t>(clientId)];
 				ClientStatus status = clientHeader.Status.State();
 
+				// The listen thread owns every transition; readers only request Closing.
 				if (status == ClientStatus::Closing)
 				{
 					CloseClient(clientId);
@@ -1469,6 +1509,25 @@ namespace Socket
 			return TryRead(clientId, 0, rdst);
 		}
 
+		// TryRead without the status check, for a reader that records everything written (Logging); a close message read while the client is
+		// Open still requests the close. The caller stops reading before the ring is unmapped (see Spec.md "Socket close protocol").
+		ReadStatus TryReadToEnd(int32_t clientId, int32_t channelId, std::span<const uint8_t>& rdst)
+		{
+			rdst = {};
+			if (clientId < 0 || clientId >= Capacity)
+				throw std::out_of_range("Index was outside the bounds of the array.");   // C# indexes the array unchecked
+			ClientHeader& clientHeader = _clientHeaders[static_cast<size_t>(clientId)];
+			Tools::AtomicEnum<ClientStatus>::Snapshot snapshot = clientHeader.Status.Load();
+			Socket* clientSocket = clientHeader.ClientSocket.get();
+			if (clientSocket == nullptr)
+				return ReadStatus::Closed;
+
+			ReadStatus result = clientSocket->TryRead(channelId, rdst);
+			if (result == ReadStatus::Closed && snapshot.State() == ClientStatus::Open)
+				clientHeader.Status.TryTransition(snapshot, ClientStatus::Closing);
+			return result;
+		}
+
 		template <typename T> requires Tools::PlainOldData<T>
 		inline void Write(int32_t clientId, int32_t channelId, const T& value)
 		{
@@ -1476,6 +1535,13 @@ namespace Socket
 				return;
 
 			ClientHeader& client = _clientHeaders[static_cast<size_t>(clientId)];
+
+			// Detached is writable: this is the change that lets the server buffer fills for a client
+			// whose process is gone. Reads stay Open-only - nothing writes to a detached client's
+			// inbound ring, and refusing to act on a dead client's last unread order target is
+			// deliberate (TryCloseOutOrders is about to cancel it anyway).
+			// Persistance keeps the <=1ms Closing window writable too - a fill landing there must not
+			// vanish from the very ring persistence exists to preserve (Spec.md "Socket close protocol").
 			ClientStatus status = client.Status.State();
 			bool canWrite = status == ClientStatus::Open || status == ClientStatus::Detached || (Persistance && (status == ClientStatus::Closing));
 

@@ -67,6 +67,8 @@ namespace Tools
 		static inline int s_signalWriteFd = -1;
 		static inline int s_signalReadFd = -1;
 		static inline bool s_isHangUpHandled = false;
+		static inline bool s_isInterruptHandled = false;
+		static inline bool s_isQuitHandled = false;
 
 		static State& GetState()
 		{
@@ -77,8 +79,15 @@ namespace Tools
 		// A process started under nohup inherits SIGHUP ignored and must keep running when the session drops.
 		static bool IsHangUpIgnored()
 		{
-			struct sigaction hangUp{};
-			return sigaction(SIGHUP, nullptr, &hangUp) == 0 && hangUp.sa_handler == SIG_IGN;
+			return IsIgnored(SIGHUP);
+		}
+
+		// .NET leaves SIGINT and SIGQUIT alone when the process inherits them ignored (a background job of a script, measured
+		// on .NET 10): Console.CancelKeyPress then never fires and the signal stays ignored.
+		static bool IsIgnored(int signal)
+		{
+			struct sigaction action{};
+			return sigaction(signal, nullptr, &action) == 0 && action.sa_handler == SIG_IGN;
 		}
 
 		// Async-signal-safe: only a write of the signal's number to the pipe, errno kept for the code it interrupted.
@@ -90,8 +99,8 @@ namespace Tools
 			errno = savedErrno;
 		}
 
-		// C#'s CancelKeyPress and SIGHUP handlers, and the ProcessExit SIGTERM ran through before .NET 10. On its own thread,
-		// never in signal context: the handler only wakes this thread through the pipe.
+		// C#'s SIGTERM and SIGHUP handlers and CancelKeyPress (SIGINT and SIGQUIT, as .NET raises it). On its own thread, never
+		// in signal context: the handler only wakes this thread through the pipe.
 		static void WaitForSignal(cpu_set_t startupCores)
 		{
 			// The exit chain runs here (CmeServer.Stop among it): never on a pinned core or at SCHED_FIFO. Started during
@@ -106,10 +115,12 @@ namespace Tools
 				continue;   // EINTR
 			const int signal = number;
 
-			if (signal == SIGHUP)
+			if (signal == SIGTERM)
+				std::cout << "Terminate Signal (SIGTERM) Captured. Shutting down..." << std::endl;
+			else if (signal == SIGHUP)
 				std::cout << "Hang-up Signal (SIGHUP) Captured. Shutting down..." << std::endl;
-			else if (signal == SIGINT)
-				std::cout << "Terminal Signal (Ctrl+C) Captured. Shutting down..." << std::endl;
+			else
+				std::cout << "Terminal Signal (Ctrl+C) Captured. Shutting down..." << std::endl;   // SIGINT, or SIGQUIT (C#'s CancelKeyPress takes both)
 			OnExit();
 
 			// As C#'s handlers leaving Cancel false: the signal's default action ends the process (status 128 + signal).
@@ -148,7 +159,12 @@ namespace Tools
 			sched_getaffinity(0, sizeof(startupCores), &startupCores);   // every CPU the process may use at startup
 			std::thread(&WaitForSignal, startupCores).detach();
 
-			Handle(SIGINT);
+			s_isInterruptHandled = !IsIgnored(SIGINT);
+			if (s_isInterruptHandled)
+				Handle(SIGINT);
+			s_isQuitHandled = !IsIgnored(SIGQUIT);
+			if (s_isQuitHandled)
+				Handle(SIGQUIT);
 			Handle(SIGTERM);
 			s_isHangUpHandled = !IsHangUpIgnored();
 			if (s_isHangUpHandled)
@@ -158,7 +174,10 @@ namespace Tools
 			// parent's pipe and shut the parent down. It gets the default actions back (exec would reset them anyway).
 			pthread_atfork(nullptr, nullptr, []()
 			{
-				std::signal(SIGINT, SIG_DFL);
+				if (s_isInterruptHandled)
+					std::signal(SIGINT, SIG_DFL);
+				if (s_isQuitHandled)
+					std::signal(SIGQUIT, SIG_DFL);
 				std::signal(SIGTERM, SIG_DFL);
 				if (s_isHangUpHandled)
 					std::signal(SIGHUP, SIG_DFL);

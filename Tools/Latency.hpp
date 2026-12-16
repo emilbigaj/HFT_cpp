@@ -11,6 +11,75 @@
 
 namespace Tools
 {
+	enum class CallId : int32_t
+	{
+		// --- Client Layer (0 - 99) ---
+		ClientReadExecution = 0,
+		ClientReadData = 1,
+		ClientOnSocketMessage = 2,
+		ClientOnMarketByPriceDelta = 3,
+		ClientOnTrade = 4,
+		ClientOnFill = 5,
+		ClientOnOrderState = 6,
+		ClientOnOrderRejected = 7,
+		ClientOnOrderTarget = 8,
+		ClientCreate = 9,
+		ClientAmend = 10,
+		ClientValidate = 11,
+		ClientSend = 12,
+		ClientWrite = 13,
+
+		// --- Risk Layer (100 - 199) ---
+		RiskLayerValidateOrder = 100,
+
+		// --- Instrument Layer (200 - 299) ---
+		InstrumentOnMarketByPrice = 200,
+		InstrumentOnTrade = 201,
+		InstrumentTryGetQuote = 202,
+		InstrumentMarketByPriceCopy = 203,
+		InstrumentGetProfit = 204,
+		InstrumentGetSeq = 205,
+		InstrumentIfMarketByPriceChanged = 206,
+
+		// --- Position Layer (300 - 399) ---
+		PositionTryGetQuote = 300,
+		PositionGetActiveTargets = 301,
+		PositionOnFill = 302,
+		PositionOnOrderActive = 303,
+		PositionOnOrderDone = 304,
+		PositionCalculateProfit = 305,
+
+		// --- Algo / Strategy Layer (400 - 499) ---
+		AlgoExecute = 400,
+		AlgoTarget = 401,
+		AlgoAggregateTargets = 402,
+		AlgoZipperMerge = 403,
+		AlgoNewOrder = 404,
+		AlgoNewAmend = 405,
+		AlgoSend = 406,
+
+		// --- Market Data / OrderBook (500 - 599) ---
+		MarketByPriceTrySetBid = 500,
+		MarketByPriceTrySetAsk = 501,
+		MarketByPriceGetBid = 502,
+		MarketByPriceGetAsk = 503,
+		MarketByPriceCopyToSnapshot = 504,
+		SideByPriceTrySetQuantity = 505,
+		SideByPriceGetQuantity = 506,
+
+		// --- Socket / IPC Memory (600 - 699) ---
+		SocketTryRead = 600,
+		SocketWrite = 601,
+		MemoryTryRead = 602,
+		MemoryWriteToRing = 603,
+		SharedArrayRead = 604,
+		SharedArrayWrite = 605,
+		SeqLockBeginRead = 606,
+		SeqLockEndWrite = 607,
+
+		MaxCallId = 1024
+	};
+
 	struct LatencyRecord
 	{
 		int32_t CallId;
@@ -34,12 +103,15 @@ namespace Tools
 		}
 	};
 
+	// A zero-allocation, stack-only timer. Auto-flushes to subscribers when the root call finishes. Tracks both inclusive and
+	// exclusive execution times.
 	class Latency
 	{
+	private:
+		static constexpr int32_t MaxRecords = 1024;
+
 	public:
 		static inline std::function<void(std::span<const LatencyRecord>)> OnFlush = nullptr;
-		static constexpr int32_t MaxRecords = 1024;
-		
 		static constexpr double NanosPerTick = 1.0;
 
 	private:
@@ -70,6 +142,10 @@ namespace Tools
 		Latency(Latency&&) = delete;
 		Latency& operator=(Latency&&) = delete;
 
+		explicit Latency(CallId callId) : Latency(static_cast<int32_t>(callId))
+		{
+		}
+
 		explicit Latency(int32_t callId) : _recordIndex(-1), _parentIndex(s_currentParentIndex), _startTicks(0), _isCanceled(false)
 		{
 			if (!OnFlush)   // Why: a probe nobody listens to measures nothing; 47 million a day cost a C# backtest 0.9 s (C# patch_log.md 2026-11-04)
@@ -93,6 +169,7 @@ namespace Tools
 			}
 		}
 
+		// The probe clock, in Stopwatch ticks (NanosPerTick converts them).
         static inline int64_t GetTimestamp() noexcept
 		{
 			return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -100,12 +177,7 @@ namespace Tools
 			).count();
 		}
 
-		// Record a pre-measured duration as an independent latency point, for timings computed from
-		// timestamps (e.g. nic-to-nic, exchange-to-exchange) rather than a steady_clock scope. It
-		// bypasses the thread-local buffer entirely: builds one record and flushes it straight to
-		// OnFlush, ignoring every other record and any surrounding RAII scope (neither touches the
-		// other). ChildrenTicks stays 0 so ExclusiveDuration() == the full duration; cross-clock skew
-		// that goes negative clamps to 0 there.
+		// Hands OnFlush a duration measured elsewhere (e.g. from message timestamps) as one record of its own, apart from any open probe.
 		static void Record(int32_t callId, Tools::Duration duration) noexcept
 		{
 			if (!OnFlush)

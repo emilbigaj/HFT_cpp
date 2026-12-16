@@ -21,14 +21,19 @@ namespace Socket
         Closed = 3 // Channel is closed.
     };
 
+    // Wire-format codec for the seqlock-protected slot and ring channels. Owns the Header64
+    // layout, the magic / wrap-marker constants, and the publish/observe sequence protocol
+    // shared with the C# client (Socket/Protocol.cs). Pure framing - no mapping, no I/O.
     class Protocol
     {
     public:
         static constexpr uint64_t s_ringWrapMarker = UINT64_MAX;
         static constexpr uint64_t s_magic = 0x4846542148465421ULL;
-        static constexpr int32_t HeaderLength = Tools::Memory::CacheLine;
 
-        struct alignas(Tools::Memory::CacheLine) Header64
+        static constexpr int32_t CacheLine = 64;
+        static constexpr int32_t HeaderLength = CacheLine;
+
+        struct alignas(CacheLine) Header64
         {
             std::atomic<uint64_t> Sequence; 
             std::atomic<uint64_t> Magic; 
@@ -44,7 +49,7 @@ namespace Socket
 
         static inline int32_t GetAlignedEntryLength(int32_t valueLength)
         {
-            return (HeaderLength + valueLength + (Tools::Memory::CacheLine - 1)) & ~(Tools::Memory::CacheLine - 1);   // in int, as C#'s
+            return (HeaderLength + valueLength + (CacheLine - 1)) & ~(CacheLine - 1);   // in int, as C#'s
         }
 
         template <typename T> requires Tools::PlainOldData<T>
@@ -65,6 +70,8 @@ namespace Socket
 
         // Resolves a cursor to the header the next entry lives at: bad magic or the wrap marker means
         // the writer moved on to start. One redirect rule, shared by the read, skip and probe paths.
+        // The reference matters - the redirect has to reach the caller, because the length read and the
+        // pointer advanced from must come from the same resolved header.
         static inline uint64_t ReadRingSeq(Header64*& srcHdr, uint8_t* start)
         {
             uint64_t seq = srcHdr->Sequence.load(std::memory_order_acquire);
@@ -78,16 +85,6 @@ namespace Socket
         }
 
         // -------- Lock primitives (slot path) --------
-
-        // Writes the frame (Magic, Length) of a slot that lacks it; the Sequence is never touched, so an unwritten slot still reads
-        // Empty and a live slot's lock counter does not move. Constant values: concurrent stampers and writers cannot disagree.
-        static inline void Stamp(Header64* hdr, int32_t length)
-        {
-            if (hdr->Magic.load(std::memory_order_acquire) == s_magic && hdr->Length == length)
-                return;
-            hdr->Length = length;
-            hdr->Magic.store(s_magic, std::memory_order_release);
-        }
 
         static inline void AcquireLock(Header64* hdr)
         {
@@ -106,6 +103,18 @@ namespace Socket
             return hdr->Sequence.load(std::memory_order_acquire);
         }
 
+        // -------- Frame stamp (slot path) --------
+
+        // Writes the frame (Magic, Length) of a slot that lacks it; the Sequence is never touched, so an unwritten slot still reads
+        // Empty and a live slot's lock counter does not move. Constant values: concurrent stampers and writers cannot disagree.
+        static inline void Stamp(Header64* hdr, int32_t length)
+        {
+            if (hdr->Magic.load(std::memory_order_acquire) == s_magic && hdr->Length == length)
+                return;
+            hdr->Length = length;
+            hdr->Magic.store(s_magic, std::memory_order_release);
+        }
+
         // -------- Slot Write --------
 
         template <typename T> requires Tools::PlainOldData<T>
@@ -119,7 +128,7 @@ namespace Socket
         {
             // 1. Validate Available Space
             if (dstLen < HeaderLength)
-                throw std::out_of_range("dstLen");
+                throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'dstLen')");
 
             uint8_t* dstObj = reinterpret_cast<uint8_t*>(dstHdr) + HeaderLength;
             int32_t dstObjLen = dstLen - HeaderLength;
@@ -138,6 +147,8 @@ namespace Socket
             dstHdr->Sequence.store(seq + 2ULL, std::memory_order_release);
         }
 
+        // -------- Recovery Write (dead-client slot) --------
+
         template <typename T> requires Tools::PlainOldData<T>
         static void RecoveryWrite(const T& obj, Header64* dstHdr, int32_t dstLen)
         {
@@ -145,24 +156,27 @@ namespace Socket
         }
 
         // Like Write() but re-bases the seqlock instead of assuming an even start: a writer that died
-        // mid-write can leave it odd. For recovering a slot whose original writer is confirmed dead.
+        // mid-write can leave the sequence ODD. For recovering a slot whose original writer (a client
+        // process) is confirmed dead - see Server.TryCloseOutOrders. evenBase = next even >= seq+1, so the
+        // copy window is always odd (a concurrent reader sees odd -> retries, never tears) and the
+        // published value is even and strictly greater than any prior publish (readers observe it New).
         static void RecoveryWrite(const uint8_t* srcObj, int32_t srcObjLen, Header64* dstHdr, int32_t dstLen)
         {
             if (dstLen < HeaderLength)
-                throw std::out_of_range("dstLen");
+                throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'dstLen')");
 
             uint8_t* dstObj = reinterpret_cast<uint8_t*>(dstHdr) + HeaderLength;
             int32_t dstObjLen = dstLen - HeaderLength;
 
-            // base = next even >= seq+1: seq+1 when seq is odd (crash mid-write), seq when even.
+            // evenBase = next even >= seq+1: seq+1 when seq is odd (crash mid-write), seq when even.
             uint64_t seq = dstHdr->Sequence.load(std::memory_order_acquire);
-            uint64_t base = (seq + 1ULL) & ~1ULL;
+            uint64_t evenBase = (seq + 1ULL) & ~1ULL;
 
-            dstHdr->Sequence.store(base + 1ULL, std::memory_order_release); // odd: write in progress
+            dstHdr->Sequence.store(evenBase + 1ULL, std::memory_order_release); // odd: write in progress
             dstHdr->Magic.store(s_magic, std::memory_order_release);
             dstHdr->Length = srcObjLen;
             Copy(srcObj, srcObjLen, dstObj, dstObjLen);
-            dstHdr->Sequence.store(base + 2ULL, std::memory_order_release); // even: published, > old
+            dstHdr->Sequence.store(evenBase + 2ULL, std::memory_order_release); // even: published, > old
         }
 
         // -------- Slot Read --------
@@ -278,7 +292,7 @@ namespace Socket
             int32_t alignedEntryLength = GetAlignedEntryLength(srcObjLen);
 
             if (alignedEntryLength >= ringSize)
-                throw std::out_of_range("ringSize");
+                throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'ringSize')");
 
             int32_t remaining = static_cast<int32_t>(end - dst);
             int32_t require = alignedEntryLength + HeaderLength;
@@ -322,7 +336,7 @@ namespace Socket
         {
             // 1. Validate Available Space
             if (dstLen < HeaderLength)
-                throw std::out_of_range("dstLen");
+                throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'dstLen')");
 
             uint8_t* dstObj = reinterpret_cast<uint8_t*>(dstHdr) + HeaderLength;
             int32_t dstObjLen = dstLen - HeaderLength;
@@ -406,6 +420,14 @@ namespace Socket
                 return ReadStatus::New;
             }
         }
+
+        // -------- Ring Skip --------
+
+        // Walks the cursor to the writer's head without copying, so it needs no buffer and never writes
+        // to the ring (a listener mapped to the same region is undisturbed). Used by Recover() when a
+        // socket attaches to a ring already in use: the writer resumes the existing sequence space
+        // instead of restarting at 0 (a restart makes everything it publishes read as stale to a reader
+        // parked higher - permanently), and the reader parks at the head instead of replaying a backlog.
         static void SkipRing(uint8_t*& src, uint8_t* start, uint8_t* end, uint64_t& lastReadEvenSeq)
         {
             if (((uintptr_t)start & 63) != 0 || ((uintptr_t)end & 63) != 0)
@@ -419,17 +441,20 @@ namespace Socket
                 Header64* srcHdr = reinterpret_cast<Header64*>(src);
                 uint64_t seq = ReadRingSeq(srcHdr, start);
 
-                // 2. Stop at the Head. No spin: a torn entry never completes.
+                // 2. Stop at the Head. Deliberately no spin, unlike TryReadFromRing: a writer that died
+                //    mid-write leaves an odd sequence nobody will ever complete, and crash recovery is
+                //    precisely when that exists. Spinning there would hang forever.
                 if (IsWriteInProgress(seq) || !IsThisNewerThan(seq, lastReadEvenSeq))
                     return;
 
                 int32_t len = srcHdr->Length;
 
-                // 3. Validation: a writer touching this slot means we reached the head
+                // 3. Validation: a writer touching this settled entry means we reached the head
                 if (seq != srcHdr->Sequence.load(std::memory_order_acquire))
                     return;
 
-                // 4. Range-check the Length (no Copy() to bound it here)
+                // 4. Range-check the Length. TryReadFromRing gets this bound for free from Copy(); with
+                //    no copy here a torn header would walk us out of the ring.
                 if (len < 0 || len > ringSize)
                     return;
 
@@ -437,7 +462,8 @@ namespace Socket
                 if (alignedEntryLength > static_cast<int32_t>(end - reinterpret_cast<uint8_t*>(srcHdr)))
                     return;
 
-                // 5. Commit Skip and Advance Pointers
+                // 5. Commit Skip and Advance Pointers. Sequences rise strictly by 2, so a full lap
+                //    always meets an entry that is no longer newer - this terminates.
                 lastReadEvenSeq = seq;
 
                 src = reinterpret_cast<uint8_t*>(srcHdr) + alignedEntryLength;
@@ -448,8 +474,9 @@ namespace Socket
 
         // -------- Status probes --------
 
-        // Bad magic is not an entry (uninitialised, or never written), so it probes Empty like a
-        // zero sequence does. Matches TryRead's readSeq.
+        // Bad magic is not an entry (uninitialised, or never written), so it probes Empty like a zero
+        // sequence does. Must match TryRead's readSeq: the probe is the logging server's scheduling
+        // signal, and either direction of disagreement is permanent because neither side ever advances.
         static ReadStatus GetReadStatus(Header64* srcHdr, uint64_t lastEvenSeq)
         {
             uint64_t seq = srcHdr->Sequence.load(std::memory_order_acquire);
@@ -473,11 +500,13 @@ namespace Socket
             return GetReadStatus(srcHdr, lastEvenSeq) == ReadStatus::New ? ReadStatus::New : ReadStatus::Empty;
         }
 
+        // -------- Internal --------
+
     private:
         static inline void Copy(const uint8_t* srcObj, int32_t srcObjLen, uint8_t* dstObj, int32_t dstObjLen)
         {
             if (srcObjLen > dstObjLen || srcObjLen < 0) [[unlikely]]
-                throw std::out_of_range("Protocol.Copy Failed");
+                throw std::out_of_range("Protocol.Copy Failed (Parameter 'dstObjLen')");
             std::memcpy(dstObj, srcObj, static_cast<size_t>(srcObjLen));
         }
     };
