@@ -944,3 +944,33 @@ measured with real compiles on both sides rather than read off. Cross-process te
     `TickBands` is new, so the Mirror's layout hash changes.
   - **Fresh shared memory:** remove the old `InstrumentHeaders` and `MessageEfficiency` regions as well as those in §30. The
     `.messageefficiency` files are JSON and load unchanged.
+
+## 32. 2026-12-15: P85 ported (C# `c7d0cc4`); C# `51002e9` and `7748e86` were docs only
+
+- **Ported, as C#'s at `c7d0cc4`:**
+  - `Provider/Allocate.hpp`: `CalendarHeader { int32 CalendarProcessId @0 }`, 4 bytes, packed.
+  - `Provider/Context.hpp`: `ServerContext::Connect` first calls `ThrowIfCalendarNotRunning(serverName)`, only when the clock is
+    Realtime and before the server header box is opened.
+    - It opens `<server>/CalendarHeader` read-only (the region `…CalendarHeaderLetterBox`) and peeks it; an empty box reads 0.
+    - It closes the box at once, then throws unless `Tools::IsProcessAlive(pid)`. A pid of 0 or less is not alive.
+    - The text is yours: "ServerContext.ThrowIfCalendarNotRunning: <server> has no running Calendar (posted process <pid>),
+      must have one; start Calendar <leaf> first, then the server." Yours is an `InvalidOperationException`; C++ throws a
+      `std::runtime_error`, as the rest of `Connect` does.
+- **Your check (create-or-open):** C++ keeps an existing region that a live process maps.
+  - `Tools::Memory::CreateOrOpenShared` opens without truncating and grows only a new, empty file.
+  - It first unlinks a region no process holds, so a crashed Calendar's box reads 0.
+  - It throws on an existing region of another length.
+  - So a `ServerHeader` that Calendar opened first is joined, not replaced.
+- **Not ported:** `Calendar/Program.cs` (C# only).
+- **Tested in scratch, under a throwaway server name** (not a production region):
+  - An empty box, a dead pid and a box after its writer closed are refused with the text above.
+  - The test's own pid passes.
+  - A second `TryStore` on a box that is held is refused.
+  - The region goes away with its last user.
+  - The full debug build is clean. ProviderTests isn't run, as before: it needs a live server folder.
+- **`51002e9`, `7748e86`:** documentation only (the price-limit sources, the deploy set, the `& 63` rule). Nothing to port, and
+  nothing in them differs from C++.
+- **Deploy:** in the L20 window. The box starts Calendar.exe first, then CmeServer, then the rest. This applies to every live
+  server, CME_NewRelease included.
+  - An offline test that starts a realtime server without Calendar.exe must post its own pid in the box first and keep the box
+    open while the server starts.

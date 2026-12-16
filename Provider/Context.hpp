@@ -921,9 +921,24 @@ public:
 	// socket to take a name from, so its position files hang off this instead. See Spec.md.
 	const std::filesystem::path ServerStrategyName;
 
+	// A live server starts only beside its running Calendar, which posted its process in <server>/CalendarHeader (P85). The box is
+	// closed at once, so it goes with its last user and a Calendar started after a crash finds it empty.
+	static void ThrowIfCalendarNotRunning(const std::string& serverName)
+	{
+		Socket::LetterBox<Provider::CalendarHeader> calendarHeaderBox(std::filesystem::path(serverName) / "CalendarHeader", Tools::Access::Read);
+		Provider::CalendarHeader calendarHeader;
+		int32_t calendarProcessId = calendarHeaderBox.TryPeek(calendarHeader) ? calendarHeader.CalendarProcessId : 0;
+		calendarHeaderBox.Dispose();
+		if (!Tools::IsProcessAlive(calendarProcessId))
+			throw std::runtime_error("ServerContext.ThrowIfCalendarNotRunning: " + serverName + " has no running Calendar (posted process " + std::to_string(calendarProcessId)
+				+ "), must have one; start Calendar " + std::filesystem::path(serverName).filename().string() + " first, then the server.");
+	}
+
 	static inline Socket::LetterBox<Provider::ServerHeader> Connect(const Provider::ServerHeader& serverHeader)
 	{
         std::string serverNameStr = serverHeader.ServerName.ToString();
+		if (Tools::Clock::Mode() == Tools::ClockMode::Realtime)
+			ThrowIfCalendarNotRunning(serverNameStr);
 		// Path-joined, matching Context's _serverHeaderBox. Concatenating here names a different
 		// region, and Context::EnsureConnected() then spins forever on a box nobody writes.
 		Socket::LetterBox<Provider::ServerHeader> serverHeaderBox(std::filesystem::path(serverNameStr) / "ServerHeader", Tools::Access::Write);

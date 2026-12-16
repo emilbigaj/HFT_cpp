@@ -361,6 +361,22 @@ namespace Provider
 	static_assert(Tools::PlainOldData<ServerHeader>);
 	// ServerProcessId is the newest wire field; C# asserts the same size at type-init.
 	static_assert(sizeof(ServerHeader) == 305 && offsetof(ServerHeader, Persistance) == 300 && offsetof(ServerHeader, ServerProcessId) == 301);
+
+	// Calendar's process, posted in the letterbox <server>/CalendarHeader when Calendar starts, before the server: a live server
+	// refuses to start without a running Calendar (P85; C#'s CalendarHeader). 4 bytes.
+	struct CalendarHeader final
+	{
+		int32_t CalendarProcessId = 0;   // @0
+
+		struct glaze
+		{
+			using T = CalendarHeader;
+			static constexpr auto value = glz::object(
+				"CalendarProcessId", &T::CalendarProcessId
+			);
+		};
+	};
+	static_assert(Tools::PlainOldData<CalendarHeader> && sizeof(CalendarHeader) == 4);
 	static_assert(offsetof(AllocateInstrument, ClientId) == 4
 		&& offsetof(AllocateInstrument, InstrumentHeaderId) == 8
 		&& offsetof(AllocateInstrument, InstrumentId) == 12

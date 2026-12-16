@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## A live server refuses to start unless its Calendar is running (C# `c7d0cc4`, P85; report 2026-10-12 §32)
+
+- `Provider/Allocate.hpp`: `CalendarHeader` (4 bytes), which Calendar.exe posts in `<server>/CalendarHeader`.
+- `Provider/Context.hpp`: `ServerContext::Connect` calls `ThrowIfCalendarNotRunning` first, in realtime only. It reads the box,
+  releases it, and refuses unless that process is alive.
+- **Breaks:** every realtime server start, CME_NewRelease included, until Calendar.exe (C# `c7d0cc4` or later) runs first.
+  Offline tests that start a realtime server must post their own pid in the box.
+
+---
+
 ## The instrument row in two halves, tick bands per rule, 8-character product groups, the rest of the G20 (C# `94a8148`, P81-P84; report 2026-10-12 §31)
 
 - **P83** `Data/Instrument.hpp`, `Provider/Context.hpp`, `Provider/Server.hpp`, `Provider/Client.hpp`, `Provider/RiskLayer.hpp`,
