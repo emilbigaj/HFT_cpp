@@ -1378,3 +1378,23 @@ C# is the reference unless it is wrong; then C# changes first and C++ follows.
   - The debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME builds in a scratch copy.
   - A scratch program ran SIGTERM, SIGINT and SIGHUP; nohup; a normal return; two concurrent `OnExit` calls; and SIGTERM with a
     pinned SCHED_FIFO main. Every exit code and order was as above.
+
+## 42. 2026-12-16: P90 and P91 ported (C# `fd51fdb`, `e799857`, `3797903`): ASCII names; the pins report a refusal (A13, A2, A27)
+
+- **P90, `Tools/Tools.hpp`:** `Sanitize` throws on any byte above 127.
+  - The text is C#'s: `Tools.Sanitize: '<name>' holds non-ASCII '<char>', must be ASCII; rename the server, client or strategy
+    (Parameter 'input')`.
+  - `<char>` is the whole UTF-8 character, as C# prints the char.
+  - C# replaced per UTF-16 character and C++ per UTF-8 byte, so a non-ASCII name keyed different regions on each side; now
+    neither accepts one.
+- **P90's SIGTERM half (A27)** is already in C++ (§41): SIGTERM runs the exit chain and exits 143.
+- **P91 (as amended in `3797903`), `Tools/LowLatency.hpp`:**
+  - `ApplyAffinityMask`, `SetThreadPriorityCritical`, `PinCurrentThreadToCore` (affinity && priority) and
+    `PinCurrentThreadToCoreRange` return bool.
+  - None throws on a refusal; each prints C#'s text and the thread runs on.
+  - Out-of-range cores still throw, with .NET's text for `PinCurrentThreadToCore`.
+  - CME alerts on false (ILink3).
+- **Checked:** the debug build is clean; ToolsTests (new P90 and P91 cases), DataTests and ExecutionTests pass; CME builds in a
+  scratch copy.
+  - The refusal path can't be forced on this box: its CPU limit is an inherited affinity, not a cgroup cpuset, so any thread may
+    widen it again.

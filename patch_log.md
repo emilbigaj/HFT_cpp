@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## Names must be ASCII; the pins report a refusal (C# `fd51fdb`, `e799857`, `3797903`, P90 and P91; report 2026-10-12 §42)
+
+- `Tools/Tools.hpp`: `Sanitize` throws on a non-ASCII name, as C#; before, C# and C++ keyed such a name to different regions.
+- `Tools/LowLatency.hpp`: `PinCurrentThreadToCore`, `PinCurrentThreadToCoreRange`, `SetThreadPriorityCritical` and
+  `ApplyAffinityMask` return false, after printing why, when the OS refuses; the thread runs on.
+- **Breaks:** a server, client or strategy with a non-ASCII name no longer starts (none exists).
+
+---
+
 ## The full audit's Tools items; signals run the exit chain on an unpinned thread (report 2026-10-12 §41)
 
 - `Tools/Application.hpp`: a signal writes to a pipe. A thread started before main reads it, runs the exit chain unpinned at

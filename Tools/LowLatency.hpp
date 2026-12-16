@@ -30,20 +30,23 @@ private:
 	inline static const int32_t s_schedFifo = 1;
 	inline static const int32_t s_fifoMaxPriority = 99;
 
-	// A failure is reported and the thread keeps its affinity: the process goes on.
-	static void ApplyAffinityMask(uint64_t mask)
+	// Sets the calling thread's affinity to the cores in mask. Returns false, and prints why, when the OS refuses. Startup.
+	static bool ApplyAffinityMask(uint64_t mask)
 	{
-		try
+		// Step 1: ask the OS
+		bool isSet = true;
+		int errorNumber = 0;
 		{
 			std::lock_guard<std::mutex> lock(s_lock);
 			// Passing 0 as the first argument targets the calling thread; 8 bytes of mask, as C#'s ulong
-			if (sched_setaffinity(0, sizeof(mask), reinterpret_cast<const cpu_set_t*>(&mask)) != 0)
-				throw std::runtime_error("Failed to set affinity on Linux. Error: " + std::to_string(errno));
+			isSet = sched_setaffinity(0, sizeof(mask), reinterpret_cast<const cpu_set_t*>(&mask)) == 0;
+			errorNumber = errno;
 		}
-		catch (const std::exception& ex)
-		{
-			std::cout << "LowLatency::ApplyAffinityMask(" << mask << ") Failed to set thread affinity" << std::endl << ex.what() << std::endl;
-		}
+
+		// Step 2: a refusal is printed for the operator; the caller decides whether to alert
+		if (!isSet)
+			std::cout << "LowLatency.ApplyAffinityMask: the OS refused affinity mask " << mask << ", error " << errorNumber << std::endl;
+		return isSet;
 	}
 
 	static int32_t GetCoreCount()
@@ -100,7 +103,8 @@ public:
         return thread;
     }
 
-    static void PinCurrentThreadToCoreRange(const std::vector<int32_t>& cores)
+    // Pins the calling thread to the given cores. Returns false, after printing why, if the OS refused. Startup.
+    static bool PinCurrentThreadToCoreRange(const std::vector<int32_t>& cores)
     {
         if (cores.empty())
             throw std::invalid_argument("Cores array cannot be null or empty. (Parameter 'cores')");
@@ -116,7 +120,7 @@ public:
             mask |= 1ULL << (core & 63);   // C#'s 1UL << core: the shift count is taken mod 64
         }
 
-        ApplyAffinityMask(mask);
+        return ApplyAffinityMask(mask);
     }
 
 	static void BlockInterruptSignalsCurrentThread()
@@ -137,16 +141,17 @@ public:
 		}
 	}
 
-	static void PinCurrentThreadToCore(int32_t core)
+	// Pins the calling thread to one core, blocks the interrupt signals on it and raises it to real-time priority. Returns false,
+	// after printing why, if the OS refused the affinity or the priority; the thread runs on either way. Startup.
+	static bool PinCurrentThreadToCore(int32_t core)
 	{
 		if (core < 0 || core >= CoreCount)
-		{
-			throw std::out_of_range("core");
-		}
+			throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'core')");
 
-		ApplyAffinityMask(1ULL << (core & 63));
+		bool isPinned = ApplyAffinityMask(1ULL << (core & 63));
 		BlockInterruptSignalsCurrentThread();
-		SetThreadPriorityCritical();
+		bool isCritical = SetThreadPriorityCritical();
+		return isPinned && isCritical;
 	}
 
 	// The cores that share a last-level cache with this one — on an AMD part its core complex, four
@@ -198,21 +203,19 @@ public:
 	}
 
 
-	// A failure is reported and the thread keeps its priority: the process goes on.
-	static void SetThreadPriorityCritical()
+	// Raises the calling thread to the top real-time priority: SCHED_FIFO. Returns false, and prints why, when the OS refuses
+	// (not root and no CAP_SYS_NICE). Startup.
+	static bool SetThreadPriorityCritical()
 	{
-		try
-		{
-			sched_param parameter{};
-			parameter.sched_priority = s_fifoMaxPriority;
+		// Step 1: ask the OS
+		sched_param parameter{};
+		parameter.sched_priority = s_fifoMaxPriority;
+		bool isSet = sched_setscheduler(0, s_schedFifo, &parameter) == 0;
 
-			if (sched_setscheduler(0, s_schedFifo, &parameter) != 0)
-				throw std::runtime_error("Failed to set SCHED_FIFO priority on Linux. Error: " + std::to_string(errno) + ". Ensure you are running as root or have CAP_SYS_NICE.");
-		}
-		catch (const std::exception& ex)
-		{
-			std::cout << "LowLatency::SetThreadPriorityCritical() Failed to set thread priority to critical" << std::endl << ex.what() << std::endl;
-		}
+		// Step 2: a refusal is printed for the operator; the caller decides whether to alert
+		if (!isSet)
+			std::cout << "LowLatency.SetThreadPriorityCritical: the OS refused real-time priority, error " << errno << "; on Linux run as root or with CAP_SYS_NICE" << std::endl;
+		return isSet;
 	}
 
 	// Errors are ignored, as C#'s.

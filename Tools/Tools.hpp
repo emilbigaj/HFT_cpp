@@ -50,11 +50,23 @@ namespace Tools
         return future.wait_for(timeout) == std::future_status::ready;
     }
 
+    // The UTF-8 character whose lead byte is at index, for a message (C# prints the char); a stray byte alone.
+    inline std::string NonAsciiCharacterAt(const std::string& text, size_t index)
+    {
+        unsigned char lead = static_cast<unsigned char>(text[index]);
+        size_t length = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+        return text.substr(index, std::min(length, text.size() - index));
+    }
+
+    // The name with every character but [A-Za-z0-9_-.] replaced by '_', as C#'s. Throws on a non-ASCII byte: C# replaces per
+    // UTF-16 character and C++ per UTF-8 byte, so such a name would key different shared regions (C# P90, Spec.md "Names are ASCII").
     inline static std::string Sanitize(const std::string& input)
 	{
 		std::string result = input;
 		for (char& c : result)
 		{
+			if (static_cast<unsigned char>(c) > 127)
+				throw std::invalid_argument("Tools.Sanitize: '" + input + "' holds non-ASCII '" + NonAsciiCharacterAt(input, static_cast<size_t>(&c - result.data())) + "', must be ASCII; rename the server, client or strategy (Parameter 'input')");
 			if (std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')
 				continue;
 			c = '_';

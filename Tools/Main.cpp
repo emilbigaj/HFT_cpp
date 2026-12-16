@@ -506,6 +506,27 @@ static bool TestToolsAlignment()
         check(ThrownMessage([] { Tools::LowLatency::PinCurrentThreadToCoreRange({}); }) == "Cores array cannot be null or empty. (Parameter 'cores')", "empty core list refused");
     }
 
+    // P91: the pins return false on a refusal and the thread runs on; out-of-range cores still throw
+    {
+        check(ThrownMessage([] { Tools::LowLatency::PinCurrentThreadToCore(-1); }) == "Specified argument was out of the range of valid values. (Parameter 'core')", "PinCurrentThreadToCore(-1) refused");
+        cpu_set_t allowed;
+        sched_getaffinity(0, sizeof(allowed), &allowed);
+        // Why no refusal case: an inherited affinity can be widened by any thread, so only a cgroup cpuset makes the OS refuse,
+        // and this box sets none
+        bool isAllowedPinned = false;
+        int32_t allowedCore = -1;
+        for (int32_t core = 0; core < Tools::LowLatency::CoreCount && core < 64; core++)
+            if (CPU_ISSET(core, &allowed)) { allowedCore = core; break; }
+        std::thread([&isAllowedPinned, allowedCore] { isAllowedPinned = Tools::LowLatency::PinCurrentThreadToCoreRange({ allowedCore }); }).join();
+        check(isAllowedPinned, "an allowed core is pinned: PinCurrentThreadToCoreRange returns true");
+    }
+
+    // P90: a non-ASCII name is refused, an ASCII one sanitised as before
+    {
+        check(Tools::Sanitize("CME Production/1") == "CME_Production_1", "ASCII name sanitised");
+        check(ThrownMessage([] { Tools::Sanitize("Caf\xC3\xA9"); }) == "Tools.Sanitize: 'Caf\xC3\xA9' holds non-ASCII '\xC3\xA9', must be ASCII; rename the server, client or strategy (Parameter 'input')", "non-ASCII name refused with C#'s text");
+    }
+
     // 3: AtomicSet / AtomicClear from several threads
     {
         Tools::Bitset64 bits;

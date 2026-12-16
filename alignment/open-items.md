@@ -14,7 +14,7 @@ Status: `open`, `agreed`, `C# done <hash>`, `C++ done <hash>`, `done` (both side
 | Id | Files | Mismatch | Fix | Side | Status |
 |---|---|---|---|---|---|
 | A1 | Provider Server/Client | A refused allocation sends no echo; the client's ReadAdmin waits forever | Server echoes with an invalid InstrumentId (-1 or NoInstrumentId); GetInstrument/GetPosition throw; a refused leg refuses the spread | C# first (P89), then C++ | done: C# 2af2b39, C++ P89 commit |
-| A2 | Tools LowLatency | Pin and priority failures only print | PinCurrentThreadToCore(Range) and SetThreadPriorityCritical return bool; CME alerts on false and drops AlertIfNotPinned | C# first (P90), C++, CME | C# done e799857 (P91: PinCurrentThreadToCore and SetThreadPriorityCritical return bool; Range stays void, it sets no priority); C++, CME open |
+| A2 | Tools LowLatency | Pin and priority failures only print | PinCurrentThreadToCore(Range) and SetThreadPriorityCritical return bool; CME alerts on false and drops AlertIfNotPinned | C# first (P90), C++, CME | C# done e799857 + 3797903 (P91: all four return bool, none throws on a refusal); C++ done (§42); CME: alert on false |
 | A3 | Tools Latency | C# lacked Record(callId, Duration) and public GetTimestamp | C# adopts | C# | C# done dcf7ec0 |
 | A4 | Tools LowLatency | C# lacked GetCoresSharingLastLevelCache | C# adopts | C# | C# done dcf7ec0 |
 | A5 | Tools Latency | Flush past 1024 records | Both clamp to MaxRecords | C#, C++ | done: C# dcf7ec0, C++ Tools commit (C++ did NOT have it: it read past the buffer) |
@@ -25,7 +25,7 @@ Status: `open`, `agreed`, `C# done <hash>`, `C++ done <hash>`, `done` (both side
 | A10 | Data Tick | CopyToSnapshot shrink did not reach the caller in C# | C# takes ref Span | C# | done (P88, 43a5ca0) |
 | A11 | Data Tick | C# MarketByPrice(Delta) ctor tested PartialUpdate twice | C# fixes | C# | done (P88, 43a5ca0) |
 | A12 | Data Tick | MicroPrice computed differently | Both in 64-bit | C# | done (P88, 43a5ca0) |
-| A13 | Provider names | Non-ASCII server/client names sanitized differently | Both refuse non-ASCII, same message | C# first, then C++ | C# done fd51fdb (P90); C++ open |
+| A13 | Provider names | Non-ASCII server/client names sanitized differently | Both refuse non-ASCII, same message | C# first, then C++ | done: C# fd51fdb (P90), C++ §42 |
 | A14 | Provider Server | Stale `_clientIdsByCoreGroupId` comment | C++ copies C# 2e66e35's wording | C++ | C# done 2e66e35; C++ in Provider commit |
 | A15 | Provider Context | CTX-1: C++ has one Instrument per process, C# per client | Recorded difference: no C++ client process in production; CmeServer is the only C++ process touching client state | — | recorded (all three) |
 | A16 | Provider Client | C++ lacks Client.IsServerAlive and the simulation audit wipe | C++ ports both | C++ | agreed |
@@ -39,6 +39,6 @@ Status: `open`, `agreed`, `C# done <hash>`, `C++ done <hash>`, `done` (both side
 | A24 | Tools Json/Telegram | Telegram ToText prints JSON for types where C# prints the type name | C++ matches | C++ | open |
 | A25 | Provider Server OnFill (S11) | C#'s Server.OnFill comment says "one per leg" for a spread; CME sends the spread's own fill first, then the legs (InstrumentRouter.hpp:395-409) | Keep C++'s wording; C# fixes its comment and puts the adapter contract in Spec.md. No code change | C# | done: C# 2af2b39 |
 | A26 | CME start-up | CmeServer fetched a rate for every Currency value; USDT/All broke it | CME fetches only the currencies its instruments pay in | CME | recorded; CME done |
-| A27 | Tools Application | C# runs no exit actions on SIGTERM under .NET 10 (ProcessExit never fires; exit 143) | C# registers PosixSignalRegistration for SIGTERM, as for SIGHUP; C++ runs the chain on SIGTERM | C#, C++ | C# done fd51fdb (P90); C++ open |
+| A27 | Tools Application | C# runs no exit actions on SIGTERM under .NET 10 (ProcessExit never fires; exit 143) | C# registers PosixSignalRegistration for SIGTERM, as for SIGHUP; C++ runs the chain on SIGTERM | C#, C++ | done: C# fd51fdb (P90), C++ §41 |
 | A28 | C# audit C1 | Audit says C# Json throws on 1e400; .NET's GetDouble gives Infinity (1e-400 gives 0), as C++ | Drop C1; C++ tests lock it in | — | done (C# agreed) |
 | A29 | Provider Server Dispose | C++ left ServerContext and the header box to RAII; C# disposes them in Dispose | C++ disposes them as C#; CME confirms CmeServer.Stop joins every context reader first | C++, CME | C++ in Provider commit |
