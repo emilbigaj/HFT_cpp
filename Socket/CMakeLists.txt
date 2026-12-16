@@ -7,6 +7,7 @@ add_library(SocketLib STATIC
     "SharedArray.hpp"
     "LetterBox.hpp"
     "SharedMemory.hpp"
+    "InProcessSocket.hpp"
     "Empty.cpp"
 )
 

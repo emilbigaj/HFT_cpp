@@ -11,6 +11,7 @@
 #include <sys/wait.h>
 
 #include "Socket.hpp"
+#include "InProcessSocket.hpp"
 
 using namespace Socket;
 using namespace std::chrono_literals;
@@ -204,8 +205,153 @@ void ServerProcess(const char* exePath)
 	}
 }
 
+// InProcessSocket (C# Socket/InProcessSocket.cs): private memory only, so this mode touches no /dev/shm region.
+// Writers on several threads, one reader: every value arrives whole, in each writer's order, and none is lost, because a full
+// socket makes the writer wait. The reader pauses now and then so the writers do wait.
+struct InProcessValue
+{
+	int64_t Writer = 0;
+	int64_t Index = 0;
+	int64_t Check = 0;
+	uint8_t Fill[40] = {};
+};
+
+static bool RunInProcessRace(int32_t capacity, int32_t writerCount, int64_t perWriter, int64_t pauseEvery)
+{
+	using namespace std::chrono_literals;
+	Socket::InProcessSocket<InProcessValue> socket("Test.InProcess", capacity);
+	std::atomic<bool> start{ false };
+	std::vector<std::thread> writers;
+	for (int32_t w = 0; w < writerCount; ++w)
+	{
+		writers.emplace_back([&, w]()
+		{
+			while (!start.load())
+				std::this_thread::yield();
+			for (int64_t i = 0; i < perWriter; ++i)
+			{
+				InProcessValue value{ w, i, (w + 1) * 1'000'003LL + i };
+				std::memset(value.Fill, static_cast<int>(i & 0xFF), sizeof(value.Fill));
+				socket.Write(value);
+			}
+		});
+	}
+
+	int64_t torn = 0;
+	int64_t outOfOrder = 0;
+	int64_t read = 0;
+	std::vector<int64_t> last(static_cast<size_t>(writerCount), -1);
+	const int64_t total = writerCount * perWriter;
+	start.store(true);
+	std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + 300s;
+	while (read < total && std::chrono::steady_clock::now() < deadline)
+	{
+		InProcessValue value;
+		if (!socket.TryRead(value))
+			continue;
+		++read;
+		if (pauseEvery > 0 && read % pauseEvery == 0)
+			std::this_thread::sleep_for(50ms);
+		bool isWhole = value.Writer >= 0 && value.Writer < writerCount && value.Check == (value.Writer + 1) * 1'000'003LL + value.Index;
+		for (uint8_t b : value.Fill)
+			isWhole = isWhole && b == static_cast<uint8_t>(value.Index & 0xFF);
+		if (!isWhole)
+		{
+			++torn;
+			continue;
+		}
+		if (value.Index != last[static_cast<size_t>(value.Writer)] + 1)
+			++outOfOrder;
+		last[static_cast<size_t>(value.Writer)] = value.Index;
+	}
+	for (std::thread& writer : writers)
+		writer.join();
+	InProcessValue extra;
+	bool isDrained = !socket.TryRead(extra);
+
+	std::cout << "InProcessSocket capacity " << capacity << ": " << read << " read of " << total << ", torn " << torn
+	          << ", out of order or skipped " << outOfOrder << std::endl;
+	if (read != total || torn != 0 || outOfOrder != 0 || !isDrained)
+	{
+		std::cout << "FAIL: InProcessSocket lost, tore or reordered a value" << std::endl;
+		return false;
+	}
+	return true;
+}
+
+static int InProcessSocketTests()
+{
+	{
+		Socket::InProcessSocket<InProcessValue> socket("Test.InProcess", 4);
+		InProcessValue value;
+		if (socket.TryRead(value))
+		{
+			std::cout << "FAIL: an empty InProcessSocket read a value" << std::endl;
+			return 1;
+		}
+		// Exactly capacity values fit without a reader
+		for (int64_t i = 0; i < 4; ++i)
+			socket.Write(InProcessValue{ 0, i, i * 7 });
+		for (int64_t i = 0; i < 4; ++i)
+		{
+			if (!socket.TryRead(value) || value.Index != i || value.Check != i * 7)
+			{
+				std::cout << "FAIL: InProcessSocket order at " << i << std::endl;
+				return 1;
+			}
+		}
+		if (socket.TryRead(value))
+		{
+			std::cout << "FAIL: a drained InProcessSocket read a value" << std::endl;
+			return 1;
+		}
+	}
+
+	// C#'s two runs: a big ring with a reader that pauses, and a 16-value ring
+	if (!RunInProcessRace(1024, 3, 2'000'000, 200'000) || !RunInProcessRace(16, 3, 20'000, 0))
+		return 1;
+
+	// The empty check: TryRead on a drained socket looks only at the counts (C# measures 0.37 ns).
+	{
+		Socket::InProcessSocket<InProcessValue> socket("Test.InProcess", 1024);
+		const int64_t calls = 200'000'000;
+		int64_t found = 0;
+		InProcessValue value;
+		std::chrono::steady_clock::time_point emptyStart = std::chrono::steady_clock::now();
+		for (int64_t i = 0; i < calls; ++i)
+			found += socket.TryRead(value) ? 1 : 0;
+		double nanoseconds = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - emptyStart).count() / static_cast<double>(calls);
+		std::cout << "InProcessSocket: empty TryRead " << nanoseconds << " ns" << std::endl;
+		if (found != 0)
+		{
+			std::cout << "FAIL: an empty InProcessSocket read a value" << std::endl;
+			return 1;
+		}
+
+		const int64_t pairs = 10'000'000;
+		InProcessValue written{ 1, 2, 3 };
+		std::chrono::steady_clock::time_point pairStart = std::chrono::steady_clock::now();
+		for (int64_t i = 0; i < pairs; ++i)
+		{
+			socket.Write(written);
+			found += socket.TryRead(value) ? 1 : 0;
+		}
+		nanoseconds = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - pairStart).count() / static_cast<double>(pairs);
+		std::cout << "InProcessSocket: one write + read " << nanoseconds << " ns" << std::endl;
+		if (found != pairs)
+		{
+			std::cout << "FAIL: InProcessSocket write + read lost a value" << std::endl;
+			return 1;
+		}
+	}
+	std::cout << "InProcessSocket tests passed." << std::endl;
+	return 0;
+}
+
 int main(int argc, char* argv[])
 {
+	if (argc > 1 && std::string(argv[1]) == "inprocess")
+		return InProcessSocketTests();
 	if (argc > 1 && std::string(argv[1]) == "client")
 	{
 		ClientProcess();

@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The cancel injection queue is an InProcessSocket that waits when full (C# `980b609` and `72565c1`, P87; report 2026-10-12 §37)
+
+- `Socket/InProcessSocket.hpp`: `InProcessSocket<T>`, the sockets' seqlocked ring over private memory with `capacity + 2` entries.
+  It keeps a written count and a read count: an empty read costs one load, and a full ring makes the writer sleep until the reader
+  catches up.
+- `Provider/Server.hpp`: the per-CoreGroup close-out cancel queue is an `InProcessSocket<OrderTarget>` with `OrdersCapacity`
+  entries. The `ByteQueue` and its producer locks are gone. The CoreGroup thread can no longer take a half-written cancel.
+- `Socket/Main.cpp`: `SocketTests inprocess`, a race test on private memory only: 6,000,000 values, every one read, 0 torn.
+- **Breaks:** nothing.
+
+---
+
 ## The server, not Connect, checks for the CalendarPublisher (C# `e2f1753`, P86; report 2026-10-12 §36)
 
 - `Provider/Context.hpp`: `ServerContext::Connect` no longer calls `ThrowIfCalendarNotRunning`, and its message names

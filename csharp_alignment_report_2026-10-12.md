@@ -1192,3 +1192,36 @@ code that is in C++ matches C#.
   overwrite after a lap. It lands once C#'s amended spec is in, so both sides ship the same design.
 - **Checks:** the full debug build is clean. ToolsTests, DataTests and ExecutionTests pass. CME builds against this tree in a
   scratch folder.
+
+## 37. 2026-12-16: P87 ported (C# `980b609`, amended in `72565c1`): the cancel injection queue is an `InProcessSocket` that waits when full
+
+- **`Socket/InProcessSocket.hpp`, new, as C#'s `Socket/InProcessSocket.cs` at `72565c1`:**
+  - `InProcessSocket<T>` is the sockets' seqlocked ring over private, zeroed, 64-byte-aligned memory, through one
+    `WriteOnlySocket` and one `ReadOnlySocket`.
+  - The ring has `capacity + 2` entries. The last entry only ever holds the wrap marker, and each write clears the next entry's
+    header.
+  - `InProcessSocketCounts` is 192 bytes: `WriteLock` @64, `WrittenCount` @72, `ReadCount` @128 (values read).
+  - `Write`: take the lock, sleep 1 ms while `WrittenCount - acquire(ReadCount) == capacity`, write, then release
+    `WrittenCount + 1`.
+  - `TryRead`: if `acquire(WrittenCount) == ReadCount`, return false without touching the ring. An entry that is not `New`
+    returns false without advancing. Otherwise copy the value out and release `ReadCount + 1`.
+  - No value is ever overwritten unread.
+- **`Provider/Server.hpp`, as C# `Server.cs`:**
+  - `_orderTargetSockets` has one socket per execution CoreGroup, `OrdersCapacity` entries, named
+    `<ServerName>.OrderTargets<cg>`.
+  - `EnqueueOrderTarget` writes to it; the listen thread's close-out cancels are the only writer.
+  - `ReadExecution` drains it first on every pass.
+  - `Dispose` frees the sockets after the server socket.
+  - Removed: the `ByteQueue`, its `_sendToExchangeLocks` and the spin when full.
+  - B20 is closed: a full queue waits, on both sides.
+- **Checked:**
+  - `SocketTests inprocess`, private memory only, release build.
+  - Capacity 1024, 3 writers, 6,000,000 values, with the reader pausing 50 ms every 200,000: all read, 0 torn, 0 out of order.
+  - Capacity 16, 60,000 values: all read.
+  - An empty `TryRead` takes 0.50 ns (C# 0.37); one write plus read takes 13.4 ns (C# 13.7).
+  - The full debug build is clean, and ToolsTests, DataTests and ExecutionTests pass. CME builds against this tree in a scratch
+    folder.
+- **C49 checked, no C++ change:**
+  - C++ `StringN`'s only default constructor zeroes all its bytes, so every struct member holding one starts at zero.
+  - No union holds a `StringN`.
+  - C++ never had D1.

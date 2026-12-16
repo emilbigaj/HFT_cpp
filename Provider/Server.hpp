@@ -17,7 +17,7 @@
 #include "Timestamp.hpp"
 #include "Tools.hpp"
 #include "SeqLock.hpp"
-#include "ByteQueue.hpp"
+#include "InProcessSocket.hpp"
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -57,13 +57,10 @@ private:
     // off-thread writer on the same CCD, so the lock line stays CCD-resident.
     std::array<ExecutionLock, 8> _recvFromExchangeLocks;
 
-    // Guards the PRODUCER end of the injection queue below. Producers are the hub and the listen
-    // thread's client-close cancels; the ReadExecution(cg) thread is the sole reader (SPSC read side).
-    std::array<ExecutionLock, 8> _sendToExchangeLocks;
-
-    // Per-CoreGroup OrderTarget injection queue: hub + listen-thread cancels EnqueueOrderTarget() here, the
-    // ReadExecution(cg) thread drains and sends, so it stays the sole order sender. unique_ptr: non-movable.
-    std::array<std::unique_ptr<Tools::ByteQueue>, 8> _orderTargetQueues;
+    // Per-CoreGroup OrderTarget injection socket: the listen thread's close-out cancels EnqueueOrderTarget()
+    // here, the ReadExecution(cg) thread reads and sends them, so it stays the sole order sender (see Spec.md "Socket close protocol").
+    // unique_ptr: non-movable.
+    std::array<std::unique_ptr<Socket::InProcessSocket<Execution::OrderTarget>>, 8> _orderTargetSockets;
 
     // Per CoreGroup: which clients trade it (= the clients ReadExecution(coreGroupId) polls). Set on the
     // admin thread at instrument allocation, read on the exec threads => atomic ops. Indexed by
@@ -153,10 +150,11 @@ public:
         _drainAcknowledgedByCoreGroupId = std::make_unique<PaddedCounter[]>(static_cast<size_t>(Socket::SocketChannel::ChannelCount));
         _drainRequestAtCloseByClientId.resize(static_cast<size_t>(serverHeader.ClientIds.Length()));
 
-        // One OrderTarget injection queue per EXECUTION CoreGroup (admin carries no order targets).
+        // One OrderTarget injection socket per EXECUTION CoreGroup (admin carries none). Why every order slot: every client's close-out fits
         for (int32_t coreGroupId : serverHeader.CoreGroupIds)
             if (coreGroupId != Socket::SocketChannel::Admin)
-                _orderTargetQueues[static_cast<size_t>(coreGroupId)] = std::make_unique<Tools::ByteQueue>(Tools::Memory::SmallPageLength);
+                _orderTargetSockets[static_cast<size_t>(coreGroupId)] = std::make_unique<Socket::InProcessSocket<Execution::OrderTarget>>(
+                    ServerName.string() + ".OrderTargets" + std::to_string(coreGroupId), serverHeader.OrdersCapacity());
 
         // Rate-limit rows are no longer seeded here: ServerContext (write mode) loads each
         // CoreGroup's .coregroup file and its .ratelimit by name - New Release, Certification and
@@ -236,43 +234,31 @@ public:
     }
 
 
-    // Producer API for the injection queue (derives cg from the instrument). Hub + listen-thread cancels call this
-    // instead of sending; writers serialise on _sendToExchangeLocks, full queue spins (never drops).
+    // Writer API for the injection socket (derives cg from the instrument). The listen thread's close-out cancels call this
+    // instead of sending; a full socket makes it wait for the CoreGroup thread to read (see Spec.md "The injection queue is the sockets' ring").
     void EnqueueOrderTarget(const Execution::OrderTarget& orderTarget)
     {
         Data::Instrument& instrument = _serverContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId());
-        int32_t coreGroupId = instrument.Header().State.CoreGroupId;
-        Tools::ByteQueue& queue = *_orderTargetQueues[static_cast<size_t>(coreGroupId)];
-        Tools::RAIISpinLock lock(_sendToExchangeLocks[static_cast<size_t>(coreGroupId)].Flag);
-        std::span<uint8_t> dst;
-        while (!queue.TryEnqueue(static_cast<int32_t>(sizeof(Execution::OrderTarget)), dst))
-            _mm_pause();
-        std::memcpy(dst.data(), &orderTarget, sizeof(Execution::OrderTarget));
-        queue.Commit();
+        _orderTargetSockets[static_cast<size_t>(instrument.Header().State.CoreGroupId)]->Write(orderTarget);
     }
 
     // Per-CoreGroup hot poll: ONE thread per CoreGroup busy-polls this with its own coreGroupId,
     // reading every connected client's channel for THIS segment and dispatching its OrderTargets.
     // One reader thread per (client, channel) => SPSC-safe; different segments touch different
-    // ReadOnlySockets. It also drains the injection queue first (hub cancels + RX replays).
+    // ReadOnlySockets. It also drains the injection socket first (off-thread cancels).
     // Realtime: the caller wraps each call in try/catch -> AlertManager::OnException and keeps polling; an exception must never end the process.
     // Drains the injected targets and every client's channel for this CoreGroup. Returns true if it read anything.
     bool ReadExecution(int32_t coreGroupId)
     {
         bool isRead = false;
 
-        // Drain injected OrderTargets first (hub cancels + RX replays): sole reader, no lock. Copy out
-        // and Dequeue before sending so the slot frees ahead of a slow SendOrder.
-        if (Tools::ByteQueue* injected = _orderTargetQueues[static_cast<size_t>(coreGroupId)].get())
+        // Drain injected OrderTargets first (off-thread cancels): sole reader, no lock
+        Socket::InProcessSocket<Execution::OrderTarget>* orderTargetSocket = _orderTargetSockets[static_cast<size_t>(coreGroupId)].get();
+        Execution::OrderTarget injectedOrderTarget;
+        while (orderTargetSocket != nullptr && orderTargetSocket->TryRead(injectedOrderTarget))
         {
-            std::span<const uint8_t> qsrc;
-            while (injected->TryPeek(qsrc))
-            {
-                Execution::OrderTarget orderTarget = *reinterpret_cast<const Execution::OrderTarget*>(qsrc.data());
-                injected->Dequeue();
-                SendServerOrderTarget(orderTarget);
-                isRead = true;
-            }
+            SendServerOrderTarget(injectedOrderTarget);
+            isRead = true;
         }
 
         Tools::Bitset64 clientIds = _clientIdsByCoreGroupId[static_cast<size_t>(coreGroupId)].AtomicLoad();
@@ -1214,6 +1200,13 @@ public:
         {
             if (instrumentData)
                 instrumentData->Dispose();
+        }
+
+        // Why after the server socket: its listen thread, the injection sockets' writer, has stopped
+        for (std::unique_ptr<Socket::InProcessSocket<Execution::OrderTarget>>& orderTargetSocket : _orderTargetSockets)
+        {
+            if (orderTargetSocket)
+                orderTargetSocket->Dispose();
         }
 
         // Why after the server socket: its admin thread, the admin channel's only other writer, has stopped
