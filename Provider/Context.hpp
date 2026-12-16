@@ -1099,8 +1099,8 @@ public:
 		int32_t calendarProcessId = calendarHeaderBox.TryPeek(calendarHeader) ? calendarHeader.CalendarProcessId : 0;
 		calendarHeaderBox.Dispose();
 		if (!Tools::IsProcessAlive(calendarProcessId))
-			throw std::runtime_error("ServerContext.ThrowIfCalendarNotRunning: " + serverName + " has no running CalendarPublisher (posted process " + std::to_string(calendarProcessId)
-				+ "), must have one; start CalendarPublisher " + std::filesystem::path(serverName).filename().string() + " first, then the server.");
+			throw std::logic_error("ServerContext.ThrowIfCalendarNotRunning: " + serverName + " has no running CalendarPublisher (posted process " + std::to_string(calendarProcessId)
+				+ "), must have one; start its environment's CalendarPublisher first (CalendarPublisher Production for CME_Production, NewRelease for CME_NewRelease), then the server.");   // C#'s InvalidOperationException
 	}
 
 	static inline Socket::LetterBox<Provider::ServerHeader> Connect(const Provider::ServerHeader& serverHeader)

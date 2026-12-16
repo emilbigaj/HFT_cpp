@@ -1577,3 +1577,15 @@ cases); CME's default and test targets build in a scratch copy.
   beat the re-raise. The exit status 1 seen early on 2026-12-16 came from a stalled process that had to be killed.
 - **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME's default and test targets build in a
   scratch copy.
+
+## 50. 2026-12-16: the calendar check names its environment's CalendarPublisher (C# `a1a2365`, P92)
+
+- **Ported:** `ServerContext::ThrowIfCalendarNotRunning` now gives C#'s text: "... start its environment's CalendarPublisher first
+  (CalendarPublisher Production for CME_Production, NewRelease for CME_NewRelease), then the server." It throws `std::logic_error`,
+  C#'s `InvalidOperationException`. CME doesn't catch this by type.
+- **Nothing to port (C53):** the `CmeEnvironment` enum, session events filed per environment, `CalendarPublisher Production|NewRelease`
+  and CalendarDownloader running hourly are C#-only (Calendar), and CME's reader is CME's own change (68ade25).
+- **P-number note:** this is C#'s P92. The earlier "second signal forces exit" proposal, also called P92, was dropped as a band-aid
+  (A30 was fixed at its root in C# `2c2e258`).
+- **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass. ProviderTests isn't run, as before (§ line 970):
+  it needs a live server folder.

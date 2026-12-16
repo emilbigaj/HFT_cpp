@@ -4,6 +4,14 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The calendar check names its environment's CalendarPublisher (report 2026-10-12 §50, C# a1a2365 P92)
+
+- `Provider/Context.hpp`: `ThrowIfCalendarNotRunning` gives C#'s new text (Production for CME_Production, NewRelease for
+  CME_NewRelease) and throws `std::logic_error`, as C#'s InvalidOperationException.
+- **Breaks:** nothing; CME doesn't catch it by type or text.
+
+---
+
 ## The audit's last C++ items; Clock::UtcNow is Clock::Now (report 2026-10-12 §49)
 
 - `Tools/Memory.hpp`: the orphan sweep skips directories; names and constant order as C#.
