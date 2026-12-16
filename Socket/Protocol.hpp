@@ -7,6 +7,7 @@
 #include <emmintrin.h>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include "Memory.hpp"
 #include "Tools.hpp"
 
@@ -182,7 +183,7 @@ namespace Socket
             ReadStatus status = TryRead(srcHdr, reinterpret_cast<uint8_t*>(&obj), sizeOfT, srcObjLen, lastEvenSeq);
 
             if ((status == ReadStatus::New || status == ReadStatus::Old) && srcObjLen < sizeOfT)
-                throw std::runtime_error("Size mismatch.");
+                throw std::runtime_error("Size mismatch: " + Tools::GetTypeName<T>() + " (" + std::to_string(sizeOfT) + "b) > data (" + std::to_string(srcObjLen) + "b).");
 
             return status;
         }

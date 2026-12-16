@@ -43,7 +43,7 @@ namespace Socket
 			int32_t storedSize = static_cast<int32_t>(sizeof(T));
 
 			if (castSize > storedSize)
-				throw std::invalid_argument("Invalid cast.");
+				throw std::invalid_argument("Invalid cast: " + Tools::GetTypeName<TCast>() + " > " + Tools::GetTypeName<T>() + ".");
 
 			return Protocol::GetValuePointer<TCast>(GetEntryPtr());
 		}
@@ -169,16 +169,17 @@ namespace Socket
 		{
 			// 1. Capacity Check
 			if (capacity <= 0)
-				throw std::invalid_argument("Capacity > 0");
+				throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'capacity')");
 				
 			// 2. Calculate Aligned Entry Size
 			_entryLength = Protocol::GetAlignedEntryLength(sizeof(T));
 			
+			int64_t fileLength = static_cast<int64_t>(_entryLength) * capacity;
+			if (fileLength > INT32_MAX)
+				throw std::overflow_error("SharedArray(" + name + "): total length " + std::to_string(fileLength) + " exceeds int.MaxValue, the limit shared with C++.");
+
 			// 3. Create or Open Backing Shared Memory and View
-			size_t total = static_cast<size_t>(_entryLength) * static_cast<size_t>(capacity);
-			if (total > static_cast<size_t>(INT32_MAX))
-				throw std::overflow_error("SharedArray: total length overflows int32");
-			int32_t totalLength = static_cast<int32_t>(total);
+			int32_t totalLength = static_cast<int32_t>(fileLength);
 			_mmf = Socket::SharedMemory::CreateOrOpen(name, totalLength);
 			_view = _mmf.GetView(0, totalLength, access);
 			_basePtr = _view.Ptr();
@@ -219,12 +220,14 @@ namespace Socket
 
 		SharedArrayEntry<T>& operator[](int32_t index)
 		{
-			return _entries.at(static_cast<size_t>(index));
+			return GetEntry(index);
 		}
 
 		SharedArrayEntry<T>& GetEntry(int32_t index)
 		{
-			return _entries.at(static_cast<size_t>(index));
+			if (static_cast<uint32_t>(index) >= static_cast<uint32_t>(Capacity))
+				throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'index')");
+			return _entries[static_cast<size_t>(index)];
 		}
 
 		void Dispose()

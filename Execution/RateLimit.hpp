@@ -46,8 +46,10 @@ namespace Execution
 	};
 	static_assert(sizeof(MessageEfficiencyTier) == 8);
 
-	// CME's message weights (C# CMEGetWeightedMessage). C#'s SessionManager flips IsRegularTradingHours at each open and close
-	// by clock reminders; C++ has none, so it asks the session at the clock's now, which gives the same answer at every call.
+	// CME's message weights (C# CMEGetWeightedMessage). C#'s IsRegularTradingHours is its SessionManager's IsInSession: false
+	// until Clock.Started runs Init (at construction, if the clock already runs), then set by Init and flipped only when the
+	// open or close reminder Init scheduled fires. C++ has no SessionManager: it asks the session at the clock's now at each
+	// call. The two differ before the clock starts (C# false) and between a session edge and the firing of its reminder.
 	class CMEGetWeightedMessage final
 	{
 	public:

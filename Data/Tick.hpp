@@ -10,6 +10,7 @@
 #include <sstream>
 #include <cstring>
 #include <iostream>
+#include <vector>
 
 #include "Json.hpp"
 #include "Timestamp.hpp"
@@ -119,9 +120,7 @@ namespace Data
 
 		std::string ToString() const
 		{
-			std::stringstream ss;
-			ss << "(" << Ticks << ", " << Quantity << ")";
-			return ss.str();
+			return Tools::Json::Serialize(*this);
 		}
 		
         struct glaze
@@ -190,6 +189,14 @@ namespace Data
 			return (Bid.Ticks + Ask.Ticks) * 0.5 * TickSize;
 		}
 
+		double ClampedMicroPrice() const
+		{
+			double mid = (Bid.Ticks + Ask.Ticks) * 0.5 * TickSize;
+			double spread = (Ask.Ticks - Bid.Ticks) * TickSize;
+			double imbalance = (Bid.Quantity - Ask.Quantity) / static_cast<double>(Bid.Quantity + Ask.Quantity);
+			return mid + imbalance * std::min(spread, TickSize) * 0.5;
+		}
+
 		double BidPrice() const
 		{
 			return Bid.Ticks * TickSize;
@@ -200,17 +207,13 @@ namespace Data
 			return Ask.Ticks * TickSize;
 		}
 
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
-		}
-		
         struct glaze
         {
             using T = Quote;
             static constexpr auto value = glz::object(
                 "MicroPrice", glz::custom<glz::skip{}, &T::MicroPrice>,
                 "MidPrice", glz::custom<glz::skip{}, &T::MidPrice>,
+                "ClampedMicroPrice", glz::custom<glz::skip{}, &T::ClampedMicroPrice>,
                 "BidPrice", glz::custom<glz::skip{}, &T::BidPrice>,
                 "AskPrice", glz::custom<glz::skip{}, &T::AskPrice>,
                 "TickSize", &T::TickSize,
@@ -219,6 +222,32 @@ namespace Data
             );
 		};
 	};
+
+#pragma pack(pop)
+
+	// What MarketByPrice::ToString serializes: the message with its levels (C# Data/Tick.cs MarketByPriceDump)
+	struct MarketByPriceDump
+	{
+		Data::TickHeader Header;
+		int32_t BidsCount = 0;
+		int32_t AsksCount = 0;
+		std::vector<Level> Bids;
+		std::vector<Level> Asks;
+
+		struct glaze
+		{
+			using T = MarketByPriceDump;
+			static constexpr auto value = glz::object(
+				"Header", &T::Header,
+				"BidsCount", &T::BidsCount,
+				"AsksCount", &T::AsksCount,
+				"Bids", &T::Bids,
+				"Asks", &T::Asks
+			);
+		};
+	};
+
+#pragma pack(push, 1)
 
 	/// <summary>
 	/// Market-by-Price wire message: header + counts + trailing Level arrays (bids then asks).
@@ -230,9 +259,21 @@ namespace Data
 		Data::TickHeader TickHeader;
 		int32_t BidsCount;
 		int32_t AsksCount;
+
+		// The message with its levels, which live behind the struct, as JSON (C#'s ToString)
 		std::string ToString() const
 		{
-            return Tools::Json::Serialize(*this);
+			const Level* bidsPtr = GetBidsPtr(this);
+			const Level* asksPtr = GetAsksPtr(this);
+			MarketByPriceDump dump
+			{
+				.Header = TickHeader,
+				.BidsCount = BidsCount,
+				.AsksCount = AsksCount,
+				.Bids = std::vector<Level>(bidsPtr, bidsPtr + BidsCount),
+				.Asks = std::vector<Level>(asksPtr, asksPtr + AsksCount)
+			};
+			return Tools::Json::Serialize(dump);
 		}
 		
         
@@ -306,7 +347,7 @@ namespace Data
 				if (i > 0) 
 					sb << ", ";
 					
-				sb << levels[static_cast<uint32_t>(i)].ToString();
+				sb << "(" << levels[static_cast<uint32_t>(i)].Ticks << ", " << levels[static_cast<uint32_t>(i)].Quantity << ")";
 			}
 			
 			sb << "]";
@@ -374,7 +415,7 @@ namespace Data
 			int32_t maxSize = SizeOf(maxBidChanges, maxAskChanges);
 			
 			if (static_cast<int32_t>(dst.size()) < maxSize)
-				throw std::invalid_argument("Destination span too small");
+				throw std::invalid_argument("Destination span too small: " + std::to_string(dst.size()) + " < " + std::to_string(maxSize));
 
 			MarketByPrice& updateMbp = *reinterpret_cast<MarketByPrice*>(dst.data());
 			updateMbp = MarketByPrice
@@ -615,11 +656,6 @@ namespace Data
 		// This print as one ownFillQuantity of whose lots filled our own resting live orders.
 		Order NewOwnMakerTrade(int32_t ownFillQuantity) const { return Order(static_cast<uint64_t>(ownFillQuantity), MarketByOrderAction::OwnMakerTrade, Side(), Level.Ticks, Level.Quantity); }
 
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
-		}
-
 		struct glaze
 		{
 			static uint64_t GetPriorityId(const Order& order) { return order.PriorityId(); }
@@ -686,11 +722,6 @@ namespace Data
 		std::span<const Order> AsksAsSpan(std::span<const uint8_t> src) const
 		{
 			return std::span<const Order>(reinterpret_cast<const Order*>(src.data() + sizeof(MarketByOrder) + static_cast<size_t>(BidsCount) * sizeof(Order)), static_cast<size_t>(AsksCount));
-		}
-
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
 		}
 
 		struct glaze

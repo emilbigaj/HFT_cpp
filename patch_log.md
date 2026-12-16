@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The full audit's Socket, Execution and Data items (report 2026-10-12 §38)
+
+- `Socket`: `ServerSocket` takes each client socket once per call, null-checks it in `OpenClient`, cancels its exit action and
+  stops its thread in its destructor; `GetView` and `SocketHeader` sum lengths in int64; exception texts as C#.
+- `Data`: `SnapshotAsUpdate` throws instead of stopping when the levels overrun; `MarketByPrice64::IsCrossed`;
+  `Quote::ClampedMicroPrice`; `ToString` texts as C#; `Instrument::InstrumentId` reads the header row; `Point` and `Pair` zeroed.
+- `Execution`: `(Parameter 'x')` on the allocator messages; the rate-limit comment.
+- **Breaks:** nothing in CME (it builds). Code that called `ToString` on `Quote`, `Order`, `MarketByOrder` or `InstrumentState`,
+  or `Instrument::MarketByPriceCopy`/`MarketByPriceSeq`, no longer compiles; CME calls none of them.
+
+---
+
 ## The cancel injection queue is an InProcessSocket that waits when full (C# `980b609` and `72565c1`, P87; report 2026-10-12 §37)
 
 - `Socket/InProcessSocket.hpp`: `InProcessSocket<T>`, the sockets' seqlocked ring over private memory with `capacity + 2` entries.

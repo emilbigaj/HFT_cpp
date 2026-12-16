@@ -190,6 +190,20 @@ int main()
         CHECK(acceptedHighest);
     }
 
+    // The range errors carry C#'s ArgumentOutOfRangeException message, its " (Parameter '...')" suffix included
+    {
+        std::string instrumentMessage, clientMessage, strategyMessage;
+        try { OrderIdAllocator::ThrowIfInstrumentIdOutOfRange(16383); }
+        catch (const std::out_of_range& exception) { instrumentMessage = exception.what(); }
+        try { OrderIdAllocator::ThrowIfClientIdOutOfRange(-1); }
+        catch (const std::out_of_range& exception) { clientMessage = exception.what(); }
+        try { OrderIdAllocator::ThrowIfStrategyIdOutOfRange(64); }
+        catch (const std::out_of_range& exception) { strategyMessage = exception.what(); }
+        CHECK(instrumentMessage == "OrderIdAllocator::ThrowIfInstrumentIdOutOfRange(16383), instrumentId should not be greater than: 16382 (Parameter 'instrumentId')");
+        CHECK(clientMessage == "OrderIdAllocator::ThrowIfClientIdOutOfRange(-1), clientId should not be greater than: 63 (Parameter 'clientId')");
+        CHECK(strategyMessage == "OrderIdAllocator::ThrowIfStrategyIdOutOfRange(64), strategyId should not be greater than: 63 (Parameter 'strategyId')");
+    }
+
     // ---------------------------------------------------------------------
     // Per-field set/get round-trips at corner values (0 and max per field, mixed)
     // ---------------------------------------------------------------------

@@ -93,7 +93,7 @@ namespace Data
 		{
 			std::optional<Data::Currency> parsedCurrency = magic_enum::enum_cast<Data::Currency>(currency);
 			if (!parsedCurrency)
-				throw std::out_of_range("Currencies.FromString: '" + currency + "' is not a known currency; add it to the Currency enum and give it an .exchangerate file");
+				throw std::out_of_range("Currencies.FromString: '" + currency + "' is not a known currency; add it to the Currency enum and give it an .exchangerate file (Parameter 'currency')");
 			return *parsedCurrency;
 		}
 	};

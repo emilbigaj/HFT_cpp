@@ -72,7 +72,7 @@ namespace Data
         {
             if (index < 0 || index >= Count())
             {
-                throw std::out_of_range("Index out of bounds");
+                throw std::out_of_range("Index was outside the bounds of the array.");   // C#'s IndexOutOfRangeException, text as .NET's
             }
 
             Tools::Bitset64 rotated = _bitset.RotateRight(_bestIndex);
@@ -395,6 +395,8 @@ namespace Data
 		Tools::Timestamp NicTimestamp;
 		int32_t RefusedTickCount = 0;   // @664: ticks refused as older than the last applied; 0 unless the builder feeding this book has a bug. Written by the book's one writer; Clear keeps it (see Spec.md "Refused ticks")
 
+		bool IsCrossed() const { return Bids.Count() > 0 && Asks.Count() > 0 && Bids.BestTicks() >= Asks.BestTicks(); }
+
 		MarketByPrice64() : Bids(Side::Buy), Asks(Side::Sell), ExchangeTimestamp(0), SendingTimestamp(0), NicTimestamp(0)
 		{
 		}
@@ -419,7 +421,7 @@ namespace Data
 		std::string ToString() const
 		{
 			std::stringstream sb;
-			sb << "MarketByPrice64 " << ExchangeTimestamp.ToString() << " " << SendingTimestamp.ToString() << " " << NicTimestamp.ToString()
+			sb << "MarketByPrice64 " << ExchangeTimestamp.ToString() << " " << NicTimestamp.ToString()
 			   << " BidsCount: " << Bids.Count() << " AsksCount: " << Asks.Count() << "\n";
 
 			std::vector<Level> askLevels;
@@ -436,12 +438,18 @@ namespace Data
 
 			sb << "-\n";
 
+			// no newline after the last bid, as C#'s
+			int32_t b = 0;
+			int32_t exit = Bids.Count() - 1;
 			SideByPrice64::Enumerator bidsEnum = Bids.GetEnumerator();
 			
 			while (bidsEnum.MoveNext())
 			{   
 				Level bid = bidsEnum.Current();
-				sb << bid.Ticks << " " << bid.Quantity << "\n";
+				sb << bid.Ticks << " " << bid.Quantity;
+				if (b++ == exit)
+					break;
+				sb << "\n";
 			}
 
 			return sb.str();
@@ -565,15 +573,17 @@ namespace Data
 
 			// Step 2: each level it traded at, less its lots; a price the book does not hold is left out
 			Level* levels = reinterpret_cast<Level*>(deltaSpan.data() + sizeof(MarketByPrice));
-			int32_t levelsCapacity = static_cast<int32_t>((deltaSpan.size() - sizeof(MarketByPrice)) / sizeof(Level));   // Why: a trade naming one price twice must not write past the buffer
+			int32_t levelsCapacity = static_cast<int32_t>((deltaSpan.size() - sizeof(MarketByPrice)) / sizeof(Level));
 			int32_t levelsCount = 0;
 			for (const Level& tradedLevel : trade.LevelsAsSpan(src))
 			{
 				int32_t restingQuantity = sideByPrice.GetQuantity(tradedLevel.Ticks);
 				if (restingQuantity == 0)
 					continue;
+				// Why the check before the write: a C# span write past its end throws (text as .NET's); here it would write past the buffer.
+				// Reached only with a deltaSpan smaller than trade.SizeOfDelta(), or a trade of more than 64 levels that names a held price twice
 				if (levelsCount == levelsCapacity)
-					break;
+					throw std::out_of_range("Index was outside the bounds of the array.");
 				levels[levelsCount++] = Level{ tradedLevel.Ticks, std::max(restingQuantity - tradedLevel.Quantity, 0) };
 			}
 			if (levelsCount == 0)

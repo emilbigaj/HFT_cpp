@@ -50,7 +50,7 @@ namespace Data
 	// published in the CoreGroups shared array (see Provider::CoreGroup). InstrumentState.CoreGroupId
 	// stays the numeric key.
 
-	// TradingStatus lives in Tick.hpp now (it rides the instrument data ring as a tick).
+	// TradingStatus lives in GenericTick.hpp now (it rides the instrument data ring as a generic tick).
 
 	// What a contract trades in: CME's product complex (MDP3 tag 462 UnderlyingProduct), whose numbers these are, so a CME
 	// definition's value is cast. CME files its crypto futures under Equity; write Unknown for CME's 255 or a missing tag. A wire
@@ -363,11 +363,6 @@ namespace Data
 
 		// The grid tick nearest this price.
 		int32_t RoundToTicks(double price) const { return static_cast<int32_t>(Tools::RoundToInt(price * InverseTickSize)); }
-
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
-		}
 
 		struct glaze
 		{
@@ -810,7 +805,7 @@ namespace Data
 			return { &Leg0, static_cast<size_t>(std::clamp(LegCount, 0, 6)) };
 		}
 
-		// Legs reference sibling headers by id; the context hooks this, like InstrumentDetails.GetLeg.
+		// Legs reference sibling headers by id; the context hooks this.
 		static inline std::function<InstrumentHeader(int32_t)> GetLegHeader;
 
 		std::unique_ptr<Data::SpreadSymbology> Symbology() const;
@@ -978,14 +973,15 @@ namespace Data
 		// This instrument's currency's row in the server's ExchangeRates, handed over at construction: one load, no lookup, per fill.
 		Socket::SharedArrayEntry<double> _exchangeRateEntry;
 
-		Instrument(int32_t id, Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry)
+		// Why id is unused: InstrumentId reads the header's, as C#'s, whose constructor takes no id; every caller passes the header's own
+		Instrument([[maybe_unused]] int32_t id, Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry)
 		: _headerEntry(headerEntry),
 		  _mbpEntry(mbpEntry),
 		  _exchangeRateEntry(exchangeRateEntry),
-		  InstrumentId(id),
+		  InstrumentId(headerEntry.GetReadonlyRef().State.InstrumentId),
 		  TickDecimals(Tools::GetNumberOfDecimalPlaces(TickSize()))
 		{
-			_legs = { InstrumentLeg{ id, 1 } };
+			_legs = { InstrumentLeg{ InstrumentId, 1 } };
 			_quote.TickSize = TickSize();
 			_symbology = headerEntry.GetReadonlyRef().Symbology();
 			_multiplier = Header().Definition.Multiplier;
@@ -1002,9 +998,6 @@ namespace Data
 		// > 1: every instrument is its own single leg (base ctor); legged means legs BEYOND itself.
 		bool IsLegged() const { return _legs.size() > 1; }
 
-		// Raised on TRANSITIONS only. The duplicate filter compares against this private mirror,
-		// NOT the header row: the server writes the row before the tick reaches the ring, so a
-		// row-based guard never fires. Header().State.TradingStatus stays the any-time read.
 		// A trade from the feed, with its message's bytes (which hold its levels), before it moves this process's book (C# TradeChanged).
 		std::function<void(const Data::Trade&, std::span<const uint8_t>)> TradeChanged;
 
@@ -1014,7 +1007,10 @@ namespace Data
 				TradeChanged(trade, bytes);
 		}
 
-				std::function<void(const Data::TradingStatusUpdate&)> TradingStatusUpdateEvent;
+		// Raised on TRANSITIONS only. The duplicate filter compares against this private mirror,
+		// NOT the header row: the server writes the row before the tick reaches the ring, so a
+		// row-based guard never fires. Header().State.TradingStatus stays the any-time read.
+		std::function<void(const Data::TradingStatusUpdate&)> TradingStatusUpdateEvent;
 
 		// --- One strategy run per ReadSocket pass (see Spec.md / 2026-09-14 report) ---
 		// Phase 2 events: QuoteChanged fires on a NET change against the START of the pass (a
@@ -1085,7 +1081,8 @@ namespace Data
 
 	public:
 
-		const int32_t InstrumentId;
+		// Live from the header row, as C#'s Header.State.InstrumentId: a reference into the shared row, so every read sees the row
+		const int32_t& InstrumentId;
 		const int32_t TickDecimals;
 
 		double Multiplier() const { return _multiplier; }
@@ -1113,16 +1110,6 @@ namespace Data
 		int32_t ProductGroupId() const
 		{
 			return Header().State.ProductGroupId;
-		}
-
-		MarketByPrice64 MarketByPriceCopy()
-		{
-			return _mbpEntry.Read();
-		}
-
-		uint64_t MarketByPriceSeq()
-		{
-			return _mbpEntry.GetSeq();
 		}
 
 		const MarketByPrice64& MarketByPriceRef()

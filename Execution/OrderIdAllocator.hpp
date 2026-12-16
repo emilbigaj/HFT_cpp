@@ -90,21 +90,21 @@ namespace Execution
         {
             throw std::out_of_range(
                 "OrderIdAllocator::ThrowIfInstrumentIdOutOfRange(" + std::to_string(instrumentId) +
-                "), instrumentId should not be greater than: " + std::to_string(MaxInstrumentId));
+                "), instrumentId should not be greater than: " + std::to_string(MaxInstrumentId) + " (Parameter 'instrumentId')");
         }
 
         [[noreturn]] NEVER_INLINE COLD static void ThrowClientIdOutOfRange(int32_t clientId)
         {
             throw std::out_of_range(
                 "OrderIdAllocator::ThrowIfClientIdOutOfRange(" + std::to_string(clientId) +
-                "), clientId should not be greater than: " + std::to_string(MaxClientId));
+                "), clientId should not be greater than: " + std::to_string(MaxClientId) + " (Parameter 'clientId')");
         }
 
         [[noreturn]] NEVER_INLINE COLD static void ThrowStrategyIdOutOfRange(int32_t strategyId)
         {
             throw std::out_of_range(
                 "OrderIdAllocator::ThrowIfStrategyIdOutOfRange(" + std::to_string(strategyId) +
-                "), strategyId should not be greater than: " + std::to_string(MaxStrategyId));
+                "), strategyId should not be greater than: " + std::to_string(MaxStrategyId) + " (Parameter 'strategyId')");
         }
 
     public:

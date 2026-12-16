@@ -1225,3 +1225,53 @@ code that is in C++ matches C#.
   - C++ `StringN`'s only default constructor zeroes all its bytes, so every struct member holding one starts at zero.
   - No union holds a `StringN`.
   - C++ never had D1.
+
+## 38. 2026-12-16: the full audit's Socket, Execution and Data items ported; the three sessions' decisions
+
+The three sessions (HFT_csharp, HFT_cpp, ILink3) now settle misalignments among themselves, as the user ruled on 2026-12-16.
+C# is the reference unless it is wrong; then C# changes first and C++ follows.
+
+- **Socket:**
+  - `ServerSocket::RequestClientId` empties the reply box into a scratch header, so the reply it returns is the one it matched.
+  - `GetReadStatus`, `TryRead` and both `Write`s take `ClientSocket` once into a local, as C#'s local reference, so a close on
+    the listen thread between two reads of the field can't turn the second into a null dereference.
+  - `OpenClient` recovers the socket only when there is one.
+  - `~ServerSocket` cancels its exit action and stops the listen thread: neither may run after the object is gone. (C# relies on
+    the GC; this is the C++ equivalent.)
+  - `SharedMemory::GetView` refuses a negative offset or length and sums in int64, as C#'s long.
+  - `SocketHeader::CreateOrOpenSharedMemory` sums the channel lengths in int64. Until `Tools::Memory` lengths are int64 (agreed
+    item 6 below), a sum past int32 is refused, not wrapped.
+  - `SetChannelLengths` folded back into the constructor; `SocketListener::Header` renamed `SocketHeader`, as C#.
+  - `LetterBox` move-assignment is deleted (it silently disposed and kept the old name).
+  - Exception texts as C#: `Size mismatch: T (Nb) > data (Mb).`, `Invalid cast: TCast > T.`, `LetterBox 'x' is ReadOnly.`, the
+    `(Parameter 'x')` suffixes, `.NET`'s out-of-range text for `SharedArray` capacity and index, `ServerSocket.CreateDetatchedClient`
+    texts, the listen-loop print with the exception's type name.
+- **Execution:**
+  - `OrderIdAllocator`'s three range messages end with `(Parameter 'x')`.
+  - `CMEGetWeightedMessage`'s comment says exactly where C++ asks the session per call and C#'s SessionManager flips on reminders.
+  - New tests in `Execution/Main.cpp` for the allocator messages.
+- **Data:**
+  - `MarketByPrice::SnapshotAsUpdate` (the trade path) throws C#'s `Index was outside the bounds of the array.` when the
+    levels would overrun the buffer, where C# throws on the span write; it no longer stops silently.
+  - `MarketByPrice64::IsCrossed()`, as C#. CME's own copy in `OrderBuiltBooks.hpp` can switch to it.
+  - `MarketByPrice64::ToString` and `MarketByPrice::ToString` print what C# prints (`MarketByPriceDump`, levels included).
+    `Level::ToString` is JSON. Removed, as C# has none: `ToString` on `Quote`, `Order`, `MarketByOrder`, `InstrumentState`.
+  - `Quote::ClampedMicroPrice`, as C#.
+  - `Instrument::InstrumentId` reads the header row's id, as C#'s `Header.State.InstrumentId`.
+    `MarketByPriceCopy` and `MarketByPriceSeq` are removed (C# has neither; nothing uses them).
+  - `Series` `Point` and `Pair` default to zeros, as C#'s `new Point()`.
+  - `(Parameter 'x')` on `Currencies::FromString` and the `Symbology` checks.
+  - `CSharpDataFixTests` in `Data/Main.cpp` check each text against the output of a .NET probe.
+- **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME builds against this tree in a scratch
+  folder.
+- **Agreed by the three sessions (HFT_csharp's numbering), for the record:**
+  - P88 (C# `43a5ca0`): MicroPrice in long, the `MarketByPrice(Delta)` constructor fix, `CopyToSnapshot(int, ref Span<byte>)`.
+    C++ already did all three.
+  - C# `dcf7ec0` adopts C++'s `Latency::Record(callId, Duration)`, public `GetTimestamp`,
+    `LowLatency::GetCoresSharingLastLevelCache`, the flush clamp to `MaxRecords`, and `Telegram.Dispose` clearing the Logger.
+  - C# `2e66e35`: the `_clientIdsByCoreGroupId` comment and other stale comments; C++ copies the wording.
+  - Coming from C#: P89 (a refused allocation is echoed with an invalid InstrumentId and the client throws), P90 (pin and
+    priority calls return bool; CME alerts on false), non-ASCII server and client names refused on both sides.
+  - C++ next: `Tools::Memory` lengths to int64; delete the Strategy/Scenario toy harness; port `Client::IsServerAlive` and
+    the simulation audit wipe.
+  - Recorded difference: CTX-1 (per-client `Instrument`); no C++ client process is in production.

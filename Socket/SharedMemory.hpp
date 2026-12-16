@@ -74,9 +74,9 @@ namespace Socket
 		{
 			if (_memory.Ptr == nullptr || _memory.Ptr == MAP_FAILED)
 				throw std::runtime_error("SharedMemory ObjectDisposed");
-			// Bounds-check in size_t so offset+length cannot overflow int32.
-			if (static_cast<size_t>(offset) + static_cast<size_t>(length) > static_cast<size_t>(_memory.Length))
-				throw std::out_of_range("SharedMemoryView out of bounds");
+			// The sum in int64, as C#'s long, so offset+length cannot overflow
+			if (offset < 0 || length < 0 || static_cast<int64_t>(offset) + length > _memory.Length)
+				throw std::out_of_range("SharedMemoryView out of bounds (offset=" + std::to_string(offset) + ", length=" + std::to_string(length) + ", region=" + std::to_string(_memory.Length) + ") (Parameter 'length')");
 			return SharedMemoryView(_memory.Ptr + offset, length, access);
 		}
 

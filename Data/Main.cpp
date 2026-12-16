@@ -13,6 +13,7 @@
 #include <cstring>
 #include <iostream>
 #include <map>
+#include <new>
 #include <random>
 #include <unordered_map>
 #include <vector>
@@ -973,6 +974,192 @@ static void CSharpAlignmentTests()
     }
 }
 
+template <typename T>
+concept HasToString = requires(const T& value) { value.ToString(); };
+
+// The Data fixes of 2026-12-16: texts, throws and defaults as C# e2f1753's (strings from a C# probe of the same calls)
+static void CSharpDataFixTests()
+{
+    // 1. MarketByPrice64::OnTrade: a level past the delta buffer throws as C#'s span write does
+    {
+        Data::MarketByPrice64 book;
+        int32_t delta;
+        book.TrySetBidQuantity(100, 5, delta);
+        book.TrySetBidQuantity(99, 5, delta);
+        std::vector<uint8_t> bytes(static_cast<size_t>(Data::Trade::SizeOf(2)));
+        Data::Trade& trade = *reinterpret_cast<Data::Trade*>(bytes.data());
+        trade = Data::Trade(1, Tools::Timestamp(10), Tools::Timestamp(10), Tools::Timestamp(10), Data::AggressorSide::Sell, 2);
+        trade.LevelsAsSpan(std::span<uint8_t>(bytes))[0] = Data::Level(100, 1);
+        trade.LevelsAsSpan(std::span<uint8_t>(bytes))[1] = Data::Level(99, 1);
+        std::vector<uint8_t> deltaBytes(static_cast<size_t>(Data::MarketByPrice::SizeOf(1, 0)));
+        CHECK(ThrownMessage([&] { book.OnTrade(trade, bytes, deltaBytes); }) == "Index was outside the bounds of the array.");
+        CHECK(book.Bids.GetQuantity(100) == 5 && book.Bids.GetQuantity(99) == 5);   // unchanged: the throw comes before the book moves
+    }
+
+    // 2. MarketByPrice::SnapshotAsUpdate: C#'s text; the span still shrinks to the update
+    {
+        std::vector<uint8_t> past(static_cast<size_t>(Data::MarketByPrice::SizeOf(1, 1)));
+        std::vector<uint8_t> future(static_cast<size_t>(Data::MarketByPrice::SizeOf(2, 1)));
+        *reinterpret_cast<Data::MarketByPrice*>(past.data()) = Data::MarketByPrice{ .TickHeader = { .TickType = Data::TickType::MarketByPriceSnapshot, .InstrumentId = 1, .ExchangeTimestamp = {}, .SendingTimestamp = {}, .NicTimestamp = {} }, .BidsCount = 1, .AsksCount = 1 };
+        *reinterpret_cast<Data::MarketByPrice*>(future.data()) = Data::MarketByPrice{ .TickHeader = { .TickType = Data::TickType::MarketByPriceSnapshot, .InstrumentId = 1, .ExchangeTimestamp = {}, .SendingTimestamp = {}, .NicTimestamp = {} }, .BidsCount = 2, .AsksCount = 1 };
+        std::vector<uint8_t> dstBytes(static_cast<size_t>(Data::MarketByPrice::SizeOf(2, 1)));
+        std::span<uint8_t> dst(dstBytes);
+        CHECK(ThrownMessage([&] { Data::MarketByPrice::SnapshotAsUpdate(past, future, dst); }) == "Destination span too small: 64 < 80");
+        std::vector<uint8_t> bigBytes(static_cast<size_t>(Data::MarketByPrice::SizeOf(3, 2)));
+        std::span<uint8_t> big(bigBytes);
+        Data::MarketByPrice::SnapshotAsUpdate(past, future, big);
+        CHECK(big.size() == static_cast<size_t>(reinterpret_cast<Data::MarketByPrice*>(bigBytes.data())->SizeOf()));
+    }
+
+    // 3. ToString texts
+    {
+        Data::MarketByPrice64 book;
+        book.ExchangeTimestamp = Tools::Timestamp(2026, 12, 16, 9, 30, 0, 1, 2, 3);
+        book.SendingTimestamp = Tools::Timestamp(2026, 12, 16, 9, 30, 1);
+        book.NicTimestamp = Tools::Timestamp(2026, 12, 16, 9, 30, 2);
+        CHECK(book.ToString() == "MarketByPrice64 2026-12-16 09:30:00.001_002_003 2026-12-16 09:30:02.000_000_000 BidsCount: 0 AsksCount: 0\n-\n");
+        int32_t delta;
+        book.TrySetBidQuantity(100, 5, delta);
+        book.TrySetBidQuantity(99, 6, delta);
+        book.TrySetAskQuantity(101, 7, delta);
+        book.TrySetAskQuantity(103, 8, delta);
+        CHECK(book.ToString() == "MarketByPrice64 2026-12-16 09:30:00.001_002_003 2026-12-16 09:30:02.000_000_000 BidsCount: 2 AsksCount: 2\n103 8 \n101 7 \n-\n100 5\n99 6");
+        Data::MarketByPrice64 onlyAsks;
+        onlyAsks.TrySetAskQuantity(101, 7, delta);
+        CHECK(onlyAsks.ToString() == "MarketByPrice64 1970-01-01 00:00:00.000_000_000 1970-01-01 00:00:00.000_000_000 BidsCount: 0 AsksCount: 1\n101 7 \n-\n");
+        Data::MarketByPrice64 onlyBids;
+        onlyBids.TrySetBidQuantity(100, 5, delta);
+        CHECK(onlyBids.ToString() == "MarketByPrice64 1970-01-01 00:00:00.000_000_000 1970-01-01 00:00:00.000_000_000 BidsCount: 1 AsksCount: 0\n-\n100 5");
+
+        CHECK(Data::Level(100, -3).ToString() == "{\n  \"Ticks\": 100,\n  \"Quantity\": -3\n}");
+        std::vector<Data::Level> levels{ Data::Level(1, 2), Data::Level(-3, 4) };
+        CHECK(Data::MarketByPrice::ToString(levels) == "[(1, 2), (-3, 4)]");
+        CHECK(Data::MarketByPrice::ToString(std::span<const Data::Level>()) == "[]");
+
+        std::vector<uint8_t> mbpBytes(static_cast<size_t>(Data::MarketByPrice::SizeOf(2, 1)));
+        Data::MarketByPrice& mbp = *reinterpret_cast<Data::MarketByPrice*>(mbpBytes.data());
+        mbp = Data::MarketByPrice{ .TickHeader = { .TickType = Data::TickType::MarketByPriceUpdate, .InstrumentId = 7, .ExchangeTimestamp = Tools::Timestamp(2026, 12, 16, 9, 30, 0, 1, 2, 3), .SendingTimestamp = Tools::Timestamp(2026, 12, 16, 9, 30, 1), .NicTimestamp = Tools::Timestamp(2026, 12, 16, 9, 30, 2) }, .BidsCount = 2, .AsksCount = 1 };
+        mbp.BidsAsSpan(std::span<uint8_t>(mbpBytes))[0] = Data::Level(100, 5);
+        mbp.BidsAsSpan(std::span<uint8_t>(mbpBytes))[1] = Data::Level(99, 6);
+        mbp.AsksAsSpan(std::span<uint8_t>(mbpBytes))[0] = Data::Level(101, 7);
+        CHECK(mbp.ToString() == R"({
+  "Header": {
+    "TickType": "MarketByPriceUpdate",
+    "Venue": "Own",
+    "GenericTickType": "TradingStatus",
+    "InstrumentId": 7,
+    "ExchangeTimestamp": "2026-12-16 09:30:00.001_002_003",
+    "SendingTimestamp": "2026-12-16 09:30:01.000_000_000",
+    "NicTimestamp": "2026-12-16 09:30:02.000_000_000"
+  },
+  "BidsCount": 2,
+  "AsksCount": 1,
+  "Bids": [
+    {
+      "Ticks": 100,
+      "Quantity": 5
+    },
+    {
+      "Ticks": 99,
+      "Quantity": 6
+    }
+  ],
+  "Asks": [
+    {
+      "Ticks": 101,
+      "Quantity": 7
+    }
+  ]
+})");
+        CHECK(mbp.BidsAsString() == "[(100, 5), (99, 6)]");
+        std::vector<uint8_t> emptyBytes(static_cast<size_t>(Data::MarketByPrice::SizeOf(0, 0)));
+        Data::MarketByPrice& empty = *reinterpret_cast<Data::MarketByPrice*>(emptyBytes.data());
+        empty = Data::MarketByPrice{ .TickHeader = { .TickType = Data::TickType::MarketByPriceSnapshot, .InstrumentId = 0, .ExchangeTimestamp = {}, .SendingTimestamp = {}, .NicTimestamp = {} }, .BidsCount = 0, .AsksCount = 0 };
+        CHECK(empty.ToString() == R"({
+  "Header": {
+    "TickType": "MarketByPriceSnapshot",
+    "Venue": "Own",
+    "GenericTickType": "TradingStatus",
+    "InstrumentId": 0,
+    "ExchangeTimestamp": "1970-01-01 00:00:00.000_000_000",
+    "SendingTimestamp": "1970-01-01 00:00:00.000_000_000",
+    "NicTimestamp": "1970-01-01 00:00:00.000_000_000"
+  },
+  "BidsCount": 0,
+  "AsksCount": 0,
+  "Bids": [],
+  "Asks": []
+})");
+
+        Data::Quote quote{ .TickSize = 0.5, .Bid = Data::Level(100, 1), .Ask = Data::Level(102, 3) };
+        CHECK(Tools::Json::Serialize(quote) == R"({
+  "MicroPrice": 50.25,
+  "MidPrice": 50.5,
+  "ClampedMicroPrice": 50.375,
+  "BidPrice": 50,
+  "AskPrice": 51,
+  "TickSize": 0.5,
+  "Bid": {
+    "Ticks": 100,
+    "Quantity": 1
+  },
+  "Ask": {
+    "Ticks": 102,
+    "Quantity": 3
+  }
+})");
+        Data::Quote quote2{ .TickSize = 0.25, .Bid = Data::Level(100, 3), .Ask = Data::Level(101, 1) };
+        CHECK(quote2.ClampedMicroPrice() == 25.1875 && quote2.MidPrice() == 25.125);
+
+        // C# prints these types' names: no ToString of their own here
+        static_assert(!HasToString<Data::Quote>);
+        static_assert(!HasToString<Data::Order>);
+        static_assert(!HasToString<Data::MarketByOrder>);
+        static_assert(!HasToString<Data::InstrumentState>);
+    }
+
+    // 4. Exception texts as .NET's
+    {
+        Data::SideByPrice64 side(Data::Side::Buy);
+        CHECK(ThrownMessage([&] { side[0]; }) == "Index was outside the bounds of the array.");
+        CHECK(ThrownMessage([] { Data::FutureSymbology(" ", "ES", Data::ContractPeriod::FromString("2026-12")); }) == "exchange is required (Parameter 'exchange')");
+        CHECK(ThrownMessage([] { Data::FutureSymbology("XCME", "", Data::ContractPeriod::FromString("2026-12")); }) == "root is required (Parameter 'root')");
+        CHECK(ThrownMessage([] { Data::Symbology::FromString(" "); }) == "symbol is required (Parameter 'symbol')");
+        CHECK(ThrownMessage([] { Data::Currencies::FromString("XYZ"); }) == "Currencies.FromString: 'XYZ' is not a known currency; add it to the Currency enum and give it an .exchangerate file (Parameter 'currency')");
+    }
+
+    // 5. MarketByPrice64::IsCrossed
+    {
+        Data::MarketByPrice64 book;
+        int32_t delta;
+        CHECK(!book.IsCrossed());
+        book.TrySetBidQuantity(100, 5, delta);
+        CHECK(!book.IsCrossed());
+        book.TrySetAskQuantity(101, 5, delta);
+        CHECK(!book.IsCrossed());
+        book.TrySetBidQuantity(101, 1, delta);
+        CHECK(book.IsCrossed());
+        book.TrySetAskQuantity(101, 0, delta);
+        CHECK(!book.IsCrossed());
+        book.TrySetAskQuantity(99, 2, delta);
+        CHECK(book.IsCrossed());
+    }
+
+    // 7. Point() and Pair() are zeros, as C#'s new Point() and new Pair()
+    {
+        alignas(Data::Point) unsigned char pointBytes[sizeof(Data::Point)];
+        std::memset(pointBytes, 0xFF, sizeof(pointBytes));
+        Data::Point* point = new (pointBytes) Data::Point;
+        CHECK(point->Timestamp.NanosSinceEpoch == 0 && point->Value == 0);
+        CHECK(point->ToString() == "{\n  \"Timestamp\": \"1970-01-01 00:00:00.000_000_000\",\n  \"Value\": 0\n}");
+        alignas(Data::Pair) unsigned char pairBytes[sizeof(Data::Pair)];
+        std::memset(pairBytes, 0xFF, sizeof(pairBytes));
+        Data::Pair* pair = new (pairBytes) Data::Pair;
+        CHECK(pair->Timestamp.NanosSinceEpoch == 0 && pair->First == 0 && pair->Second == 0);
+        CHECK(pair->ToString() == "{\n  \"Timestamp\": \"1970-01-01 00:00:00.000_000_000\",\n  \"First\": 0,\n  \"Second\": 0\n}");
+    }
+}
+
 int main()
 {
     std::cout << "Data Tests" << std::endl;
@@ -1044,6 +1231,7 @@ int main()
     InstrumentTests();
     GenericTickTests();
     CSharpAlignmentTests();
+    CSharpDataFixTests();
 
     if (s_failures != 0)
     {

@@ -407,7 +407,7 @@ namespace Data
 	static_assert(Tools::PlainOldData<TradingStatusUpdate> && Tools::PlainOldData<PriceLimitUpdate> && Tools::PlainOldData<SettlementUpdate>);
 }
 
-// TradingStatusReason (up to 130) sits outside magic_enum's default [-128, 128) reflection range (GenericTickType's is in Tick.hpp)
+// TradingStatusReason (up to 130) sits outside magic_enum's default [-128, 128) reflection range; GenericTickType (up to 103) fits it
 template <>
 struct magic_enum::customize::enum_range<Data::TradingStatusReason>
 {

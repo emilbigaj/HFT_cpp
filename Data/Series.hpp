@@ -55,7 +55,9 @@ namespace Data
 		{
 		}
 
-		Point() = default;
+		Point() : Timestamp(), Value(0)   // zeros, as C#'s new Point()
+		{
+		}
 
 		std::string ToString() const
 		{
@@ -82,7 +84,9 @@ namespace Data
 		{
 		}
 
-		Pair() = default;
+		Pair() : Timestamp(), First(0), Second(0)   // zeros, as C#'s new Pair()
+		{
+		}
 
 		std::string ToString() const
 		{

@@ -71,15 +71,7 @@ namespace Socket
 			MoveFrom(std::move(other));
 		}
 
-		LetterBox& operator=(LetterBox&& other) noexcept
-		{
-			if (this != &other)
-			{
-				Dispose();
-				// Note: const fields Name and Access cannot be assigned. Re-creation is required for strict semantics.
-			}
-			return *this;
-		}
+		LetterBox& operator=(LetterBox&&) = delete;   // Name and Access are const: a LetterBox cannot be reassigned
 
 		LetterBox(const LetterBox&) = delete;
 		LetterBox& operator=(const LetterBox&) = delete;
@@ -102,7 +94,7 @@ namespace Socket
 		T& GetRef()
 		{
 			if (_disposed) throw std::runtime_error("ObjectDisposed");
-			if (_view.Access() == Tools::Access::Read) throw std::invalid_argument("Readonly");
+			if (_view.Access() == Tools::Access::Read) throw std::logic_error("LetterBox '" + Name + "' is ReadOnly.");
 			return *_valuePtr;
 		}
 
@@ -156,7 +148,7 @@ namespace Socket
 		{
 			// 1. Verify Access Rights and Lifecycle State
 			if (_view.Access() == Tools::Access::Read)
-				throw std::runtime_error("LetterBox " + Name + " is in readonly mode");
+				throw std::logic_error("LetterBox '" + Name + "' is ReadOnly.");
 			if (_disposed)
 				throw std::runtime_error("ObjectDisposed");
 				

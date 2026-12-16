@@ -8,12 +8,14 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <typeinfo>
 #include <vector>
 #include <unistd.h>
 #include <magic_enum.hpp>
@@ -101,12 +103,7 @@ namespace Socket
 			ClientName = clientName;
 			Timestamp = Tools::Timestamp::UtcNow();
 			ClientProcessId = clientProcessId;
-			SetChannelLengths(clientToServerLengths, serverToClientLengths);
-		}
 
-		// Both directions' channel counts and lengths, at most 8 each.
-		void SetChannelLengths(const std::vector<int32_t>& clientToServerLengths, const std::vector<int32_t>& serverToClientLengths)
-		{
 			ClientToServerChannelCount = std::min(8, static_cast<int32_t>(clientToServerLengths.size()));
 			for (int32_t i = 0; i < ClientToServerChannelCount; i++)
 			{
@@ -127,7 +124,7 @@ namespace Socket
 
 		SharedMemory CreateOrOpenSharedMemory() const
 		{
-			int32_t length = 0;
+			int64_t length = 0;
 			for (int32_t i = 0; i < ClientToServerChannelCount; i++)
 			{
 				length += ClientToServerLengths[static_cast<size_t>(i)];
@@ -136,7 +133,10 @@ namespace Socket
 			{
 				length += ServerToClientLengths[static_cast<size_t>(i)];
 			}
-			return SharedMemory::CreateOrOpen(Name(), length);
+			// C# passes the long on; Tools::Memory's length is int32 here, so a sum past it is refused rather than wrapped
+			if (length > std::numeric_limits<int32_t>::max())
+				throw std::out_of_range("SocketHeader.CreateOrOpenSharedMemory: " + Name() + " channel lengths sum to " + std::to_string(length) + " bytes, more than an int32 region.");
+			return SharedMemory::CreateOrOpen(Name(), static_cast<int32_t>(length));
 		}
 
         struct glaze
@@ -663,7 +663,7 @@ namespace Socket
 	class SocketListener
 	{
 	public:
-		const SocketHeader Header;
+		const ::Socket::SocketHeader SocketHeader;
 		const std::string ClientName;
 		const std::string ServerName;
 		const std::string Name;
@@ -677,16 +677,16 @@ namespace Socket
 		bool _isDisposed = false;
 
 	public:
-		SocketListener(const SocketHeader& header) : Header(header), ClientName(header.ClientName.ToString()), ServerName(header.ServerName.ToString()), Name(header.Name()), ClientToServerChannelCount(header.ClientToServerChannelCount), ServerToClientChannelCount(header.ServerToClientChannelCount)
+		SocketListener(const ::Socket::SocketHeader& header) : SocketHeader(header), ClientName(header.ClientName.ToString()), ServerName(header.ServerName.ToString()), Name(header.Name()), ClientToServerChannelCount(header.ClientToServerChannelCount), ServerToClientChannelCount(header.ServerToClientChannelCount)
 		{
-			_sharedMemory = Header.CreateOrOpenSharedMemory();
+			_sharedMemory = SocketHeader.CreateOrOpenSharedMemory();
 			_clientToServer.resize(static_cast<size_t>(ClientToServerChannelCount));
 			_serverToClient.resize(static_cast<size_t>(ServerToClientChannelCount));
 
 			int32_t offset = 0;
 			for (int32_t i = 0; i < ClientToServerChannelCount; i++)
 			{
-				int32_t len = Header.ClientToServerLengths[static_cast<size_t>(i)];
+				int32_t len = SocketHeader.ClientToServerLengths[static_cast<size_t>(i)];
 				if (len > 0)
 				{
 					_clientToServer[static_cast<size_t>(i)] = std::make_unique<ReadOnlySocket>(SocketUtils::GetChannelName(Name, i, ChannelDirection::ClientToServer), _sharedMemory.GetView(offset, len, Tools::Access::Read));
@@ -696,7 +696,7 @@ namespace Socket
 
 			for (int32_t i = 0; i < ServerToClientChannelCount; i++)
 			{
-				int32_t len = Header.ServerToClientLengths[static_cast<size_t>(i)];
+				int32_t len = SocketHeader.ServerToClientLengths[static_cast<size_t>(i)];
 				if (len > 0)
 				{
 					_serverToClient[static_cast<size_t>(i)] = std::make_unique<ReadOnlySocket>(SocketUtils::GetChannelName(Name, i, ChannelDirection::ServerToClient), _sharedMemory.GetView(offset, len, Tools::Access::Read));
@@ -933,7 +933,8 @@ namespace Socket
 				if (clientBox.TryPeek(reply) && reply.ClientName == _socketHeader.ClientName
 					&& reply.Timestamp == _socketHeader.Timestamp && reply.ClientProcessId == _socketHeader.ClientProcessId)
 				{
-					clientBox.TryEmpty(reply);
+					SocketHeader emptied;
+					clientBox.TryEmpty(emptied);
 					return reply.ClientId;
 				}
 				Tools::Timestamp now = Tools::Timestamp::UtcNow();
@@ -1047,6 +1048,7 @@ namespace Socket
 		Tools::Bitset64 _clientIds; // replace with IBitset so it can handle any capacity
 		std::thread _listenThread;
 		std::atomic<bool> _isRunning;
+		std::shared_ptr<Tools::Application::ExitAction> _disposeOnExit;
 
 	public:
 		ServerSocket(std::string name, int32_t capacity) : Capacity(capacity), ServerName(std::move(name)), _letterBox(ServerName, Tools::Access::Write), _isRunning(false)
@@ -1057,7 +1059,14 @@ namespace Socket
 			AllocateClientId = [this](const SocketHeader& header) { return DefaultClientIdAllocator(header); };
 			DeallocateClient = [this](int32_t id) { return DefaultClientDeallocator(id); };
 
-			Tools::Application::AddExitAction("Close ServerSocket " + ServerName, [this]() { Dispose(); });
+			_disposeOnExit = Tools::Application::AddExitAction("Close ServerSocket " + ServerName, [this]() { Dispose(); });
+		}
+
+		// The exit action and the listen thread capture this: neither may run once the object is gone.
+		~ServerSocket()
+		{
+			_disposeOnExit->Cancel();
+			Stop();
 		}
 
 		// Only availalbe if the capacity is 64 or less, otherwise returns garbage.
@@ -1084,7 +1093,7 @@ namespace Socket
 					}
 					catch (std::exception& exception)
 					{
-						std::cout << ServerName << ".Listen: " << exception.what() << std::endl;
+						std::cout << ServerName << ".Listen: " << Tools::GetTypeName(typeid(exception)) << ": " << exception.what() << std::endl;
 						if (Exception)
 							Exception(exception);
 					}
@@ -1096,10 +1105,10 @@ namespace Socket
 		void CreateDetatchedClient(const SocketHeader& socketHeader)
 		{
 			if (!Persistance)
-				throw std::runtime_error("PersistClients is disabled");
+				throw std::logic_error("ServerSocket.CreateDetatchedClient: Persistance is disabled.");
 
 			if (socketHeader.ClientId < 0 || socketHeader.ClientId >= Capacity)
-				throw std::invalid_argument("Invalid client id");			
+				throw std::out_of_range("ServerSocket.CreateDetatchedClient: invalid clientId " + std::to_string(socketHeader.ClientId) + ". (Parameter 'socketHeader')");
 
 			CreateClient(socketHeader);
 
@@ -1199,7 +1208,8 @@ namespace Socket
 			// down, or - if it already consumed it - short-circuits every read on the latch and can
 			// never accept this client again. The client side gets this for free by building a fresh
 			// Socket, whose constructor recovers; the server reuses the object, so it must ask.
-			clientHeader.ClientSocket->Recover();
+			if (clientHeader.ClientSocket)
+				clientHeader.ClientSocket->Recover();
 
 			clientHeader.SetClosedTimestamp(Tools::Timestamp::MaxValue);
 			clientHeader.ClientProcessId = socketHeader.ClientProcessId;
@@ -1234,7 +1244,7 @@ namespace Socket
 			if (ClientClosed)
 				ClientClosed(clientId);
 			
-			std::cout << ServerName << ": " << " Closed id " << clientId << std::endl;
+			std::cout << ServerName << ": Closed id " << clientId << std::endl;
 		}
 
 		// Takes one connect request and answers it exactly once: the client's id, or a negative ConnectRefusal.
@@ -1393,9 +1403,11 @@ namespace Socket
 
 			try
 			{
-				if (clientHeader.ClientSocket && clientHeader.ClientSocket->HasReader(channelId))
+				// Taken once: the listen thread may reset ClientSocket between two reads of the field
+				Socket* clientSocket = clientHeader.ClientSocket.get();
+				if (clientSocket != nullptr && clientSocket->HasReader(channelId))
 				{
-					ReadStatus result = clientHeader.ClientSocket->GetReadStatus(channelId);
+					ReadStatus result = clientSocket->GetReadStatus(channelId);
 
 					if (result == ReadStatus::Closed)
 					{
@@ -1422,20 +1434,22 @@ namespace Socket
 				return ReadStatus::Empty;
 
 			ClientHeader& clientHeader = _clientHeaders[static_cast<size_t>(clientId)];
+			// Taken once, before the snapshot: the listen thread may reset ClientSocket between two reads of the field
+			Socket* clientSocket = clientHeader.ClientSocket.get();
 
 			// Same snapshot discipline as GetReadStatus; TryTransition replaces the old
 			// recheck-then-store, which two threads could interleave into a double close.
 			Tools::AtomicEnum<ClientStatus>::Snapshot snapshot = clientHeader.Status.Load();
 
-			if (snapshot.State() != ClientStatus::Open || !clientHeader.ClientSocket)
+			if (snapshot.State() != ClientStatus::Open || clientSocket == nullptr)
 				return ReadStatus::Closed;
 
 			try
 			{
-				if (!clientHeader.ClientSocket->HasReader(channelId))
+				if (!clientSocket->HasReader(channelId))
 					return ReadStatus::Empty;
 
-				ReadStatus result = clientHeader.ClientSocket->TryRead(channelId, rdst);
+				ReadStatus result = clientSocket->TryRead(channelId, rdst);
 
 				if (result == ReadStatus::Closed)
 				{
@@ -1470,12 +1484,14 @@ namespace Socket
 
 			if (!canWrite)
 				return;
+			// Taken once: the listen thread may reset ClientSocket between two reads of the field
+			Socket* clientSocket = client.ClientSocket.get();
 
 			try
 			{
-				if (client.ClientSocket && client.ClientSocket->HasWriter(channelId))
+				if (clientSocket != nullptr && clientSocket->HasWriter(channelId))
 				{
-					client.ClientSocket->Write(channelId, value);
+					clientSocket->Write(channelId, value);
 				}
 			}
 			catch (std::exception& ex)
@@ -1497,12 +1513,14 @@ namespace Socket
 
 			if (!canWrite)
 				return;
+			// Taken once: the listen thread may reset ClientSocket between two reads of the field
+			Socket* clientSocket = client.ClientSocket.get();
 
 			try
 			{
-				if (client.ClientSocket && client.ClientSocket->HasWriter(channelId))
+				if (clientSocket != nullptr && clientSocket->HasWriter(channelId))
 				{
-					client.ClientSocket->Write(channelId, src);
+					clientSocket->Write(channelId, src);
 				}
 			}
 			catch (std::exception& ex)

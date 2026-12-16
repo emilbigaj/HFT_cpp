@@ -220,13 +220,13 @@ protected:
 	Symbology(Data::InstrumentType instrumentType, const std::string& exchange, const std::string& root, const std::string& ticker) : _instrumentType(instrumentType), _exchange(exchange), _root(root), _ticker(ticker), _symbol(InstrumentTypeToString(instrumentType) + " " + exchange + " " + ticker), _product(InstrumentTypeToString(instrumentType) + " " + exchange + " " + root), _shortSymbol(ticker)
 	{
 		if (IsStringNullOrWhiteSpace(exchange))
-			throw std::invalid_argument("exchange is required");
+			throw std::invalid_argument("exchange is required (Parameter 'exchange')");
 
 		if (IsStringNullOrWhiteSpace(root))
-			throw std::invalid_argument("root is required");
+			throw std::invalid_argument("root is required (Parameter 'root')");
 
 		if (IsStringNullOrWhiteSpace(ticker))
-			throw std::invalid_argument("ticker is required");
+			throw std::invalid_argument("ticker is required (Parameter 'ticker')");
 	}
 
 public:
@@ -603,7 +603,7 @@ inline std::unique_ptr<Symbology> Symbology::FromString(const std::string& symbo
 {
 	// Step 1: "<InstrumentType> <Exchange> <Ticker...>"
 	if (IsStringNullOrWhiteSpace(symbol))
-		throw std::invalid_argument("symbol is required");
+		throw std::invalid_argument("symbol is required (Parameter 'symbol')");
 	std::size_t firstSpace = symbol.find(' ');
 	std::size_t secondSpace = (firstSpace == std::string::npos) ? std::string::npos : symbol.find(' ', firstSpace + 1);
 	if (firstSpace == std::string::npos || secondSpace == std::string::npos)
