@@ -79,6 +79,14 @@ public:
     Provider::ClientContext ClientContext;
 
 private:
+    const int32_t _serverProcessId;   // the server this client connected to; a restarted server posts another
+
+public:
+    /// True while the server this client connected to is running and still owns the header; false once it has stopped or been
+    /// replaced (see C# Spec.md "A strategy ends when its server goes").
+    bool IsServerAlive() { return Tools::IsProcessAlive(_serverProcessId) && ClientContext.ServerHeader().GetReadonlyRef().ServerProcessId == _serverProcessId; }
+
+private:
     // Bound to ClientContext: a client's WorkingRisks are its own rows; its OrderRisk rows live in the RiskLayer itself.
     Provider::RiskLayer _riskLayer;
     // Per-instrument broadcast ring readers (live deltas + trades), indexed by instrumentId.
@@ -90,15 +98,35 @@ public:
     std::function<void(const Execution::Fill&)> Fill;
     std::function<void(const Execution::PositionHeader&)> PositionHeader;
 
+private:
+    // Why: an algo starts each simulation run with an empty audit; a GUI never touches audit files (it can restart within a run) and
+    // creates no folder before the server accepts its name: a desk's first try is refused RemoteDesk, its ClientContext makes the folder.
+    // C++ models only C#'s AlgoClient. Runs before the socket is built, as C#'s. Returns the client's path for the socket.
+    static const std::filesystem::path& WipeSimulationAudit(const std::filesystem::path& clientName)
+    {
+        std::filesystem::path auditDirectoryPath = Provider::Context::GetAuditDirectoryPath(clientName);
+        if (Tools::Clock::Mode() == Tools::ClockMode::Simulation && std::filesystem::is_directory(auditDirectoryPath))
+        {
+            for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(auditDirectoryPath))
+            {
+                if (entry.is_regular_file())
+                    std::filesystem::remove(entry.path());
+            }
+        }
+        return clientName;
+    }
+
+public:
     Client(const std::string& clientName, const std::string& serverName)
         : ClientName(Provider::ClientContext::GetDirectoryPath(clientName)),
           ServerName(Provider::ServerContext::GetDirectoryPath(serverName)),
           // Channel 0 is admin; channels 1..7 are per-CoreGroupId execution channels, the same eight on every ring (see SocketChannel).
-          _socket(ClientName, ServerName, Socket::SocketChannel::ChannelLengths, Socket::SocketChannel::ChannelLengths),
+          _socket(WipeSimulationAudit(ClientName), ServerName, Socket::SocketChannel::ChannelLengths, Socket::SocketChannel::ChannelLengths),
           _isOrderActive(0ULL),
           ClientId(_socket.Connect()),
           _closeOnThrow{ _socket },
           ClientContext(ClientName, ServerName, Tools::Access::Write),
+          _serverProcessId(ClientContext.ServerHeader().GetReadonlyRef().ServerProcessId),
           _riskLayer(ClientContext, Execution::OrderRejectedSource::Client)
     {
         _instrumentData.resize(static_cast<size_t>(ClientContext.ServerHeader().GetReadonlyRef().InstrumentIds.Length()));

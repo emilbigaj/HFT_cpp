@@ -20,7 +20,7 @@ Status: `open`, `agreed`, `C# done <hash>`, `C++ done <hash>`, `done` (both side
 | A5 | Tools Latency | Flush past 1024 records | Both clamp to MaxRecords | C#, C++ | done: C# dcf7ec0, C++ Tools commit (C++ did NOT have it: it read past the buffer) |
 | A6 | Tools Memory, Socket | C++ lengths are int32, C# long | C++ widens Tools::Memory, SharedMemory, SocketHeader to int64 (CME: CmeLogger.hpp:81 follows) | C++ | agreed |
 | A7 | Tools Telegram | Dispose left the Logger set | Both clear it after the join | C# | C# done dcf7ec0 |
-| A8 | Strategy/Scenario (C++) | C++-only toy harness, unused | C++ deletes it | C++ | agreed |
+| A8 | Strategy/Scenario (C++) | C++-only toy harness, unused | C++ deletes it | C++ | C++ done (§43); CME CMakeLists.txt:54 drops the Strategy target |
 | A9 | many | `(Parameter 'x')` suffix on ArgumentException texts | C++ appends it wherever C# throws ArgumentException/ArgumentOutOfRangeException | C++ | in progress (Socket, Execution, Data done 2026-12-16) |
 | A10 | Data Tick | CopyToSnapshot shrink did not reach the caller in C# | C# takes ref Span | C# | done (P88, 43a5ca0) |
 | A11 | Data Tick | C# MarketByPrice(Delta) ctor tested PartialUpdate twice | C# fixes | C# | done (P88, 43a5ca0) |
@@ -28,7 +28,7 @@ Status: `open`, `agreed`, `C# done <hash>`, `C++ done <hash>`, `done` (both side
 | A13 | Provider names | Non-ASCII server/client names sanitized differently | Both refuse non-ASCII, same message | C# first, then C++ | done: C# fd51fdb (P90), C++ §42 |
 | A14 | Provider Server | Stale `_clientIdsByCoreGroupId` comment | C++ copies C# 2e66e35's wording | C++ | C# done 2e66e35; C++ in Provider commit |
 | A15 | Provider Context | CTX-1: C++ has one Instrument per process, C# per client | Recorded difference: no C++ client process in production; CmeServer is the only C++ process touching client state | — | recorded (all three) |
-| A16 | Provider Client | C++ lacks Client.IsServerAlive and the simulation audit wipe | C++ ports both | C++ | agreed |
+| A16 | Provider Client | C++ lacks Client.IsServerAlive and the simulation audit wipe | C++ ports both | C++ | C++ done (§43) |
 | A17 | Socket, Execution, Data | Full-audit findings (texts, null checks, IsCrossed, ToString, ...) | C++ matches C# | C++ | C++ done (report §38) |
 | A18 | Provider | Full-audit findings (type names, double format, file errors, Dispose, access levels, Unknown*Messages) | C++ matches C# | C++ | C++ in Provider commit |
 | A19 | Tools | Full-audit findings (exit chain, LowLatency warn, Bitset, Logger, Json, Duration, ...) | C++ matches C# | C++ | C++ done (report §41) |

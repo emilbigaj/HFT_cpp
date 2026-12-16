@@ -4,6 +4,14 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The Strategy/Scenario harness is deleted; Client.IsServerAlive and the simulation audit wipe (report 2026-10-12 §43)
+
+- `Strategy/`: deleted; it was a C++-only toy nothing used.
+- `Provider/Client.hpp`: `IsServerAlive()`, and an algo's audit folder emptied at the start of a simulation run, as C#.
+- **Breaks:** CME's `CMakeLists.txt:54` must drop `Strategy` from its EXCLUDE_FROM_ALL list.
+
+---
+
 ## Names must be ASCII; the pins report a refusal (C# `fd51fdb`, `e799857`, `3797903`, P90 and P91; report 2026-10-12 §42)
 
 - `Tools/Tools.hpp`: `Sanitize` throws on a non-ASCII name, as C#; before, C# and C++ keyed such a name to different regions.

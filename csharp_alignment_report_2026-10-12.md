@@ -1398,3 +1398,16 @@ C# is the reference unless it is wrong; then C# changes first and C++ follows.
   scratch copy.
   - The refusal path can't be forced on this box: its CPU limit is an inherited affinity, not a cgroup cpuset, so any thread may
     widen it again.
+
+## 43. 2026-12-16: the C++ Strategy/Scenario harness deleted (A8); Client.IsServerAlive and the simulation audit wipe ported (A16)
+
+- **A8:** `Strategy/` (`Strategy.hpp`, `Scenario.hpp`, its `Main.cpp`, `Empty.cpp` and the `Strategy` target) is deleted.
+  - It was a C++-only toy, not used in production and not linked by CME.
+  - CME's `CMakeLists.txt:54` names the `Strategy` target in its EXCLUDE_FROM_ALL list and must drop it; ILink3 does that.
+- **A16, `Provider/Client.hpp`, as C# `Provider/Client.cs` at `7d5624f`:**
+  - `_serverProcessId` is read from the server header right after the ClientContext is built.
+  - `IsServerAlive()` is true while that process lives and still owns the header.
+  - In simulation, the client's `Audit` folder is emptied before the socket is built, with C#'s "Why" comment. C++ models
+    only C#'s AlgoClient, so there is no type test.
+- **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass. In a scratch copy of CME, with line 54
+  fixed, every default target builds, and so do CmeServerTests, OfflineTests and NewReleaseTests.
