@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## A refused allocation is answered, and the client throws (C# `2af2b39`, P89; report 2026-10-12 §40)
+
+- `Provider/Server.hpp`: a failed AllocateInstrument or AllocatePosition gets the request back with InstrumentId -1, then the
+  exception goes on to the alert. The success reply is the last step, so a request is never answered twice.
+- `Provider/Client.hpp`: GetInstrument and GetPosition throw "refused by server" on InstrumentId -1 instead of waiting forever.
+- **Breaks:** nothing; the layout is unchanged.
+
+---
+
 ## The full audit's Provider items; RootDirectoryPath is DirectoriesRoot (report 2026-10-12 §39)
 
 - `Provider/Context.hpp`: type names and doubles in messages as .NET prints them; `Dispose` unmaps every region once, as C#;

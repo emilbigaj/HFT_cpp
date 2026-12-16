@@ -74,6 +74,9 @@ namespace Provider
 		int32_t ExchangeInstrumentId = -1;
 		Tools::String64 Symbol;
 
+		// The reply to this request when the server refuses it: InstrumentId -1, on which the client throws.
+		AllocateInstrument NewRefused() const { AllocateInstrument refused = *this; refused.InstrumentId = -1; return refused; }
+
 		std::string ToString() const
 		{
 			return Tools::Json::Serialize(*this);
@@ -103,6 +106,9 @@ namespace Provider
 		int32_t ClientId = -1;
 		int32_t InstrumentHeaderId = -1;
 		int32_t InstrumentId = -1;
+
+		// The reply to this request when the server refuses it: InstrumentId -1, on which the client throws.
+		AllocatePosition NewRefused() const { AllocatePosition refused = *this; refused.InstrumentId = -1; return refused; }
 
 		std::string ToString() const
 		{

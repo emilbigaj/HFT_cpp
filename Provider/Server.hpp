@@ -601,13 +601,16 @@ public:
                     case static_cast<uint8_t>(AllocateType::Instrument):
                     {
                         Provider::AllocateInstrument allocateInstrument = *reinterpret_cast<const Provider::AllocateInstrument*>(rdst.data());
-                        OnAllocateInstrument(clientId, allocateInstrument);
+                        // Why the catch: the client blocks on the reply, so a failed allocation still answers it, refused (see Spec.md "Refused allocation")
+                        try { OnAllocateInstrument(clientId, allocateInstrument); }
+                        catch (...) { WriteToAdmin(clientId, reinterpret_cast<const Provider::AllocateInstrument*>(rdst.data())->NewRefused()); throw; }
                         break;
                     }
                     case static_cast<uint8_t>(AllocateType::Position):
                     {
                         Provider::AllocatePosition allocatePosition = *reinterpret_cast<const Provider::AllocatePosition*>(rdst.data());
-                        OnAllocatePosition(clientId, allocatePosition);
+                        try { OnAllocatePosition(clientId, allocatePosition); }
+                        catch (...) { WriteToAdmin(clientId, reinterpret_cast<const Provider::AllocatePosition*>(rdst.data())->NewRefused()); throw; }
                         break;
                     }
                     default:
@@ -830,14 +833,15 @@ private:
         if (clientId != Execution::OrderIdAllocator::ServerStrategyId)
             _serverContext.AllocateInstrument(Execution::OrderIdAllocator::ServerStrategyId, instrumentId);
 
-        if (writeAdminReply)
-            WriteToAdmin(clientId, allocateInstrument);
-
         // After the work, not before: on entry InstrumentId is still -1 and Symbol is empty.
         std::cout << ServerName.string() << "::OnAllocateInstrument()\n" << allocateInstrument.ToString() << std::endl;
 
         if (AllocateInstrument)
             AllocateInstrument(allocateInstrument);
+
+        // Why last: a step that throws after the reply would make ReadAdmin send a refusal as well, a second reply the client never reads
+        if (writeAdminReply)
+            WriteToAdmin(clientId, allocateInstrument);
     }
 
     void OnAllocatePosition(int32_t clientId, int32_t instrumentId)

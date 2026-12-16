@@ -1310,3 +1310,22 @@ C# is the reference unless it is wrong; then C# changes first and C++ follows.
   - Client's spread guard stays `std::logic_error`; C# throws NotImplementedException.
 - **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME builds in a scratch folder once its
   `ILink3Config.hpp:40` uses `DirectoriesRoot`.
+
+## 40. 2026-12-16: P89 ported (C# `2af2b39`): a refused allocation is answered, and the client throws (A1)
+
+- **`Provider/Server.hpp`:**
+  - `ReadAdmin` wraps `OnAllocateInstrument` and `OnAllocatePosition`, each in a try/catch. On failure it writes the request as
+    read from the channel back to that client, but with `InstrumentId = -1` (`NewRefused()`), then rethrows so the alert still
+    fires.
+  - `OnAllocateInstrument` writes its success reply last, after the console line and the `AllocateInstrument` callback, so a
+    throw after the reply can't produce a second reply.
+- **`Provider/Allocate.hpp`:** `AllocateInstrument::NewRefused()` and `AllocatePosition::NewRefused()`. The layout is unchanged.
+- **`Provider/Client.hpp`:**
+  - `GetInstrument` throws `Client.GetInstrument: <symbol> refused by server <server>; see the server's log for why` when the
+    reply's InstrumentId is negative.
+  - `GetPosition` reads its reply and throws `Client.GetPosition: ...` in the same case.
+  - `<server>` is the last component of C++'s `ServerName`, a directory path, so the text names the server as C# does.
+    `std::logic_error` stands in for InvalidOperationException.
+- **Checked:** the debug build is clean, and ToolsTests, DataTests and ExecutionTests pass.
+  - There's no C++ client process in production, so the client half is untested here.
+  - The server half (CmeServer) is in ILink3's next battery.

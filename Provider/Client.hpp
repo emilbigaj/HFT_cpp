@@ -190,6 +190,8 @@ public:
 
             allocateInstrument = *reinterpret_cast<const Provider::AllocateInstrument*>(rdst.data());
             instrumentId = allocateInstrument.InstrumentId;
+            if (instrumentId < 0)
+                throw std::logic_error("Client.GetInstrument: " + allocateInstrument.Symbol.ToString() + " refused by server " + ServerName.filename().string() + "; see the server's log for why");
         }
 
         return OnInstrumentAllocated(instrumentId);
@@ -228,7 +230,8 @@ public:
             allocatePosition.InstrumentHeaderId = instrument.Header().State.InstrumentHeaderId;
             allocatePosition.InstrumentId = instrumentId;
             _socket.Write(Socket::SocketChannel::Admin, allocatePosition);
-            ReadAdmin();
+            if (reinterpret_cast<const Provider::AllocatePosition*>(ReadAdmin().data())->InstrumentId < 0)
+                throw std::logic_error("Client.GetPosition: " + instrument.Symbol() + " refused by server " + ServerName.filename().string() + "; see the server's log for why");
         }
         return OnPositionAllocated(instrument);
     }
