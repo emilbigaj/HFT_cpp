@@ -1,4 +1,4 @@
-//BEGIN_FILE HFT/Server/Client.hpp
+//BEGIN_FILE HFT/Provider/Client.hpp
 #pragma once
 
 #include "Allocate.hpp"
@@ -41,22 +41,12 @@ private:
 
     // CoreGroupIds of the instruments this client has allocated => which execution channels ReadSocket drains.
     Tools::Bitset64 _coreGroupIds;
-    Tools::Bitset64 _positionIds;
-    Execution::CMEGetWeightedMessage _cmeGetWeightedMessage;   // the positions this client got with GetPosition (C# Client._positionIds)
+    Tools::Bitset64 _positionIds;   // the positions this client got with GetPosition (C# Client._positionIds)
+    Execution::CMEGetWeightedMessage _cmeGetWeightedMessage;
     // Instruments touched in phase 1 of the current ReadSocket pass; phase 2 pops them (ascending
     // id, books before positions) and raises once per changed object on the final state.
     Tools::Bitset64 _dirtyBooks = Tools::Bitset64(0ULL);
     Tools::Bitset64 _dirtyPositions = Tools::Bitset64(0ULL);
-
-    // Blocking read of the admin channel (0) until a message arrives. Used for the connect handshake
-    // (AllocateClient) and the instrument-allocation reply (AllocateInstrument).
-    std::span<const uint8_t> ReadAdmin()
-    {
-        std::span<const uint8_t> rdst;
-        while (_socket.TryRead(Socket::SocketChannel::Admin, rdst) != Socket::ReadStatus::New)
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        return rdst;
-    }
 
     int32_t OnClientAllocated(const Provider::AllocateClient& allocate)
     {
@@ -98,7 +88,7 @@ public:
     std::function<void(const Execution::OrderState&)> OrderState;
     std::function<void(const Execution::OrderRejected&)> OrderRejected;
     std::function<void(const Execution::Fill&)> Fill;
-    std::function<void(const Execution::PositionHeader&)> Position;
+    std::function<void(const Execution::PositionHeader&)> PositionHeader;
 
     Client(const std::string& clientName, const std::string& serverName)
         : ClientName(Provider::ClientContext::GetDirectoryPath(clientName)),
@@ -118,6 +108,16 @@ public:
         // The server admitted this process only once every previous order was Done (Server::IsClientReady): skip what is queued for them.
         _socket.Recover();
         _closeOnThrow.IsConstructed = true;
+    }
+
+    // Blocking read of the admin channel (0) until a message arrives: the server's reply to an AllocateInstrument
+    // (GetInstrument) or an AllocatePosition (GetPosition).
+    std::span<const uint8_t> ReadAdmin()
+    {
+        std::span<const uint8_t> rdst;
+        while (_socket.TryRead(Socket::SocketChannel::Admin, rdst) != Socket::ReadStatus::New)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return rdst;
     }
 
     // One strategy run per pass (2026-09-14 report): phase 1 folds everything queued into the
@@ -195,12 +195,15 @@ public:
         return OnInstrumentAllocated(instrumentId);
     }
 
+private:
     Data::Instrument& OnInstrumentAllocated(int32_t instrumentId)
     {
         Data::Instrument& instrument = ClientContext.GetInstrument(instrumentId);
         OpenInstrumentDataSocket(instrumentId, instrument.Symbol());
         return instrument;
     }
+
+public:
 
     /// This client's position in an instrument it got with GetInstrument. The first time, the server allocates it (the position,
     /// risk-limit and working-risk rows, and the instrument's execution channel); until then the instrument is data only and an
@@ -433,6 +436,7 @@ public:
         return sent;
     }
 
+protected:
     bool Create(Execution::OrderTarget& orderTarget)
     {
         orderTarget.OrderHeader.Seq = 1;
@@ -600,8 +604,8 @@ private:
         ClientContext.GetPosition(instrumentId).ApplyPositionHeader(positionHeader);
         _dirtyPositions.Set(instrumentId);
 
-        if (Position)
-            Position(positionHeader);
+        if (PositionHeader)
+            PositionHeader(positionHeader);
     }
 
     void OnSocketMessage(std::span<const uint8_t> rsrc)
@@ -651,6 +655,9 @@ public:
             return;
 
         _isDisposed = true;
+        // Why: the process's book outlives this client, so it must stop calling this client's RiskLayer
+        for (int32_t instrumentId : _positionIds)
+            ClientContext.GetInstrument(instrumentId).TradingStatusUpdateEvent = nullptr;
 
         for (std::unique_ptr<Socket::ReadOnlySocket>& reader : _instrumentData)
         {
@@ -660,9 +667,10 @@ public:
 
         _socket.Close();
         _socket.Dispose();
+        ClientContext.Dispose();
     }
 };
 
 }
 
-//END_FILE HFT/Server/Client.hpp
+//END_FILE HFT/Provider/Client.hpp

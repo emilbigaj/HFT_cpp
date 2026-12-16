@@ -308,7 +308,7 @@ namespace Provider
 	struct ServerHeader final
 	{
 		Tools::String256 ServerName;   // 256 bytes since 2026-10-20 (was 128): names are full folder paths
-		Tools::Timestamp Timestamp;
+		Tools::Timestamp Timestamp;   // unused since 2026-11-04 (was the simulation clock); kept for the layout
 		int32_t InstrumentsCapacity = 4096;
 		int32_t InstrumentsCount = 0;
 
@@ -367,14 +367,6 @@ namespace Provider
 	struct CalendarHeader final
 	{
 		int32_t CalendarProcessId = 0;   // @0: CalendarPublisher's process id; 0 none
-
-		struct glaze
-		{
-			using T = CalendarHeader;
-			static constexpr auto value = glz::object(
-				"CalendarProcessId", &T::CalendarProcessId
-			);
-		};
 	};
 	static_assert(Tools::PlainOldData<CalendarHeader> && sizeof(CalendarHeader) == 4);
 	static_assert(offsetof(AllocateInstrument, ClientId) == 4

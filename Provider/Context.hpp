@@ -31,19 +31,72 @@
 #include <map>
 #include <utility>
 #include <mutex>
+#include <charconv>
+#include <typeinfo>
 #include "MarketByPrice.hpp"
 
 namespace Provider
 {
+
+// C#'s Type.ToString() of a Provider type, what a message's {GetType()} prints: the namespace and the class, "Provider.ServerContext".
+inline std::string GetFullTypeName(const std::type_info& typeInfo)
+{
+	return "Provider." + Tools::GetTypeName(typeInfo);
+}
+
+// C#'s double.ToString() (.NET Core 3.0 and later, invariant culture), what a message's {value} prints for a double: the shortest
+// digits that read back as the same double; scientific notation once the decimal point is more than max(15, digits) places right
+// of the first digit or more than 4 places left of it, as "1E+16" or "1E-05"; "NaN", "Infinity", "-Infinity"; "-0" for negative zero.
+inline std::string FormatDouble(double value)
+{
+	// Step 1: the names .NET gives the values that have no digits
+	if (std::isnan(value))
+		return "NaN";
+	if (std::isinf(value))
+		return value > 0 ? "Infinity" : "-Infinity";
+	std::string text = std::signbit(value) ? "-" : "";
+	if (value == 0)
+		return text + "0";
+
+	// Step 2: the shortest round-trip digits and the decimal exponent of the first one ("d.ddde+XX")
+	char buffer[32];
+	std::to_chars_result result = std::to_chars(buffer, buffer + sizeof(buffer), std::abs(value), std::chars_format::scientific);
+	std::string_view scientific(buffer, static_cast<size_t>(result.ptr - buffer));
+	size_t exponentIndex = scientific.find('e');
+	std::string digits;
+	for (char c : scientific.substr(0, exponentIndex))
+		if (c != '.')
+			digits += c;
+	int32_t exponent = 0;
+	std::string_view exponentText = scientific.substr(exponentIndex + 1);
+	std::from_chars(exponentText.data() + (exponentText.front() == '+' ? 1 : 0), exponentText.data() + exponentText.size(), exponent);
+
+	// Step 3: .NET's general format ('G', FormatGeneral): the point's place, Scale, decides between plain and scientific
+	int32_t digitsCount = static_cast<int32_t>(digits.size());
+	int32_t scale = exponent + 1;
+	if (scale > std::max(digitsCount, 15) || scale < -3)
+	{
+		text += digits[0];
+		if (digitsCount > 1)
+			text += "." + digits.substr(1);
+		std::string exponentDigits = std::to_string(std::abs(exponent));
+		return text + (exponent < 0 ? "E-" : "E+") + (exponentDigits.size() < 2 ? "0" : "") + exponentDigits;
+	}
+	if (scale <= 0)
+		return text + "0." + std::string(static_cast<size_t>(-scale), '0') + digits;
+	if (scale >= digitsCount)
+		return text + digits + std::string(static_cast<size_t>(scale - digitsCount), '0');
+	return text + digits.substr(0, static_cast<size_t>(scale)) + "." + digits.substr(static_cast<size_t>(scale));
+}
 
 class ContextManager; // Forward declaration
 
 class Context
 {
 public:
-	// The one mount every durable path on this machine hangs off: servers, strategies, venue logs and
-	// session state alike. Named here so no caller ever spells it out again.
-	static inline const std::filesystem::path RootDirectoryPath = "/mnt/S";
+	// Root of every server and strategy directory: /mnt/S (C#'s S:\ on Windows). C# lets a program set it at startup (only
+	// Mirror does); no C++ program does, so it is const here.
+	static inline const std::filesystem::path DirectoriesRoot = "/mnt/S";
 
 	// Every context, server or client, checks this before any shared memory is opened: a server lives under
 	// Servers/<ClockMode>/, so a simulation never attaches to a live server or the reverse.
@@ -51,7 +104,7 @@ public:
 	{
 		// As C#'s GetDirectoryPath(""): Path.Combine(DirectoriesPath, "") adds no separator
 		std::string modeStr = Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime";
-		std::filesystem::path validDirectoryPath = RootDirectoryPath / "Servers" / modeStr;
+		std::filesystem::path validDirectoryPath = DirectoriesRoot / "Servers" / modeStr;
 		if (!serverName.string().starts_with(validDirectoryPath.string()))
 			throw std::invalid_argument("ServerContext.ThrowIfInvalidServerName(" + serverName.string() + "), serverName is invalid, must start with: " + validDirectoryPath.string());
 	}
@@ -136,12 +189,6 @@ public:
 		return directoryPath / "Fees" / (exchange + " " + root + ".fees");
 	}
 
-	// A Telegram channel's bot config, JSON {ApiToken, ChatId}; the server's Alert is the only one read today, by C# Logging (C# Context.GetTelegramFilePath)
-	static std::filesystem::path GetTelegramFilePath(const std::filesystem::path& directoryPath, const std::string& channelName)
-	{
-		return directoryPath / "Telegram" / (channelName + ".telegramconfig");
-	}
-
 	static std::filesystem::path GetCoreGroupFilePath(const std::filesystem::path& directoryPath, const std::string& coreGroupName)
 	{
 		return directoryPath / "CoreGroups" / (coreGroupName + ".coregroup");
@@ -152,6 +199,7 @@ public:
 		return directoryPath / "LoggingServer";
 	}
 
+protected:
 	// The Strategies tree for the current clock mode. ClientContext::GetDirectoryPath is the public
 	// spelling; it lives here because ServerContext is declared first and needs it for strategy 0.
 	static std::filesystem::path GetStrategyDirectoryPath(const std::string& clientName)
@@ -160,10 +208,11 @@ public:
 		// Why the leaf: as C#'s Path.GetFileName, so a full path or a nested name names the same folder on both sides;
 		// an empty leaf adds no separator, as C#'s Path.Combine(DirectoriesPath, "")
 		std::filesystem::path leaf = std::filesystem::path(clientName).filename();
-		std::filesystem::path directoriesPath = RootDirectoryPath / "Strategies" / modeStr;
+		std::filesystem::path directoriesPath = DirectoriesRoot / "Strategies" / modeStr;
 		return leaf.empty() ? directoriesPath : directoriesPath / leaf;
 	}
 
+public:
 	const std::filesystem::path FillsDirectoryPath;
 	const std::filesystem::path PositionsDirectoryPath;
 	const std::filesystem::path AlertsDirectoryPath;
@@ -258,11 +307,11 @@ protected:
 	std::vector<std::unique_ptr<Position>> _positions;
 
 protected:
-	Context(const std::filesystem::path& serverName, const std::filesystem::path& directoryPath, Tools::Access serverAccess, Tools::Access clientAccess)
+	// typeName: the subclass's, as C#'s GetType().Name, for the banner
+	Context(std::string_view typeName, const std::filesystem::path& serverName, const std::filesystem::path& directoryPath, Tools::Access serverAccess, Tools::Access clientAccess)
     :
-    // First initialiser, ahead of every shared array: a wrong-mode server name throws before anything is opened.
     // First initialiser, ahead of every shared array: the banner, then a wrong-mode server name throws before anything is opened (as C#)
-    ServerName((PrintContext(serverName, directoryPath, serverAccess, clientAccess), ThrowIfInvalidServerName(serverName), serverName)),
+    ServerName((PrintContext(typeName, serverName, directoryPath, serverAccess, clientAccess), ThrowIfInvalidServerName(serverName), serverName)),
     LoggingServerName(GetLoggingServerDirectoryPath(ServerName)),
     DirectoryPath(directoryPath),
     ServerAccess(serverAccess),
@@ -321,9 +370,9 @@ protected:
 	}
 
 	// C#'s first line: Console.WriteLine($"{GetType().Name}({serverName}, {directoryPath}, {serverAccess}, {clientAccess})")
-	static void PrintContext(const std::filesystem::path& serverName, const std::filesystem::path& directoryPath, Tools::Access serverAccess, Tools::Access clientAccess)
+	static void PrintContext(std::string_view typeName, const std::filesystem::path& serverName, const std::filesystem::path& directoryPath, Tools::Access serverAccess, Tools::Access clientAccess)
 	{
-		std::cout << (serverName == directoryPath ? "ServerContext" : "ClientContext") << "(" << serverName.string() << ", " << directoryPath.string() << ", "
+		std::cout << typeName << "(" << serverName.string() << ", " << directoryPath.string() << ", "
 		          << Tools::EnumName(serverAccess) << ", " << Tools::EnumName(clientAccess) << ")" << std::endl;
 	}
 
@@ -350,7 +399,7 @@ protected:
 		Provider::ServerHeader serverHeader;
 		while (!_serverHeaderBox.TryPeek(serverHeader))
         {
-            std::cout << "Context " << ServerName << " failed to connect to server " << ServerName << " ... will try again." << std::endl;
+            std::cout << "Context::EnsureConnected(" << ServerName.string() << ") failed to connect to server " << ServerName.string() << " ... will try again." << std::endl;
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
         }
 	}
@@ -369,6 +418,38 @@ public:
 		if (_isLegHeaderOwner)
 			Data::LeggedHeader::GetLegHeader = nullptr;
 	}
+
+	// Unmaps the shared memory, as C#'s Context.Dispose and in its order; the rest is unmapped when the context is destroyed. Once
+	// only. Nothing may read through the context afterwards.
+	virtual void Dispose()
+	{
+		if (_isDisposed)
+			return;
+		_isDisposed = true;
+
+		// Why: the instrument check reads the server header's or the client's set in place; once unmapped every id is refused instead
+		_instrumentIds = &s_noInstrumentIds;
+		_instrumentHeaders.Dispose();
+		_marketsByPrice.Dispose();
+		_orderStates.Dispose();
+		_orderTargets.Dispose();
+		_clientSocketHeaders.Dispose();
+		_serverHeaderBox.Dispose();
+		_instrumentHeaderIdByInstrumentId.Dispose();
+		_instrumentIdsByClientId.Dispose();
+		_serverPositionHeaders.Dispose();
+		_serverRiskLimits.Dispose();
+		_localRiskLimits.Dispose();
+		_serverWorkingRisks.Dispose();
+		_localWorkingRisks.Dispose();
+		_clientSocketHeaders.Dispose();
+	}
+
+private:
+	bool _isDisposed = false;
+	static inline const Tools::Bitset64 s_noInstrumentIds = Tools::Bitset64(0ULL);
+
+public:
 
 	virtual Socket::SharedArrayEntry<Execution::PositionHeader>& GetPositionHeader(int32_t instrumentId) = 0;
 
@@ -569,7 +650,6 @@ public:
 	// This context's own exposure, the one its RiskLayer moves and checks: the firm's on the server, the strategy's on a client.
 	virtual Socket::SharedArrayEntry<Execution::WorkingRisk>& GetWorkingRisk(int32_t instrumentId) = 0;
 
-	// One per CoreGroup, server-written (index == CoreGroupId).
 	// Finds a client by its exact name; false when no client has it.
 	bool TryGetClientId(const Tools::String256& clientName, int32_t& clientId)
 	{
@@ -605,7 +685,7 @@ public:
 			if (!coreGroupEntry.IsEmpty() && coreGroupEntry.GetReadonlyRef().CoreGroupName == coreGroupName)
 				return coreGroupId;
 		}
-		throw std::runtime_error(std::string(Tools::GetTypeName(typeid(*this))) + ".GetCoreGroupId(" + coreGroupName.ToString() + "), no CoreGroup with that name in " + CoreGroupsDirectoryPath.string());
+		throw std::runtime_error(GetFullTypeName(typeid(*this)) + ".GetCoreGroupId(" + coreGroupName.ToString() + "), no CoreGroup with that name in " + CoreGroupsDirectoryPath.string());
 	}
 
 	Socket::SharedArrayEntry<Data::MarketByPrice64>& GetMarketByPrice64(int32_t instrumentId)
@@ -710,18 +790,16 @@ public:
 	{
 		if (!(*_instrumentIds)[instrumentId]) [[unlikely]]
 		{
-			throw std::out_of_range(std::string(typeid(*this).name()) + ".ThrowIfInstrumentIdOutOfRange(" + std::to_string(instrumentId) + "), instrumentId has not been allocated.");
+			throw std::out_of_range(GetFullTypeName(typeid(*this)) + ".ThrowIfInstrumentIdOutOfRange(" + std::to_string(instrumentId) + "), instrumentId has not been allocated.");
 		}
 	}
-
-protected:
 
 	ALWAYS_INLINE void ThrowIfInstrumentHeaderIdOutOfRange(int32_t instrumentHeaderId)
 	{
 		int32_t maxCount = ServerHeader().GetReadonlyRef().InstrumentsCount;
 		if (instrumentHeaderId < 0 || instrumentHeaderId >= maxCount) [[unlikely]]
 		{
-			throw std::out_of_range(std::string(typeid(*this).name()) + ".ThrowIfInstrumentHeaderIdOutOfRange(" + std::to_string(instrumentHeaderId) + "), instrumentHeaderId should be less than: " + std::to_string(maxCount));
+			throw std::out_of_range(GetFullTypeName(typeid(*this)) + ".ThrowIfInstrumentHeaderIdOutOfRange(" + std::to_string(instrumentHeaderId) + "), instrumentHeaderId should be less than: " + std::to_string(maxCount));
 		}
 	}
 
@@ -729,10 +807,11 @@ protected:
 	{
 		if (!ServerHeader().GetReadonlyRef().ClientIds[clientId]) [[unlikely]]
 		{
-			throw std::out_of_range(std::string(typeid(*this).name()) + ".ThrowIfClientIdOutOfRange(" + std::to_string(clientId) + "), clientId has not been allocated.");
+			throw std::out_of_range(GetFullTypeName(typeid(*this)) + ".ThrowIfClientIdOutOfRange(" + std::to_string(clientId) + "), clientId has not been allocated.");
 		}
 	}
 
+protected:
     std::atomic<bool> _lock{false};
 	void CreateInstrument(int32_t instrumentId)
 	{
@@ -784,7 +863,7 @@ protected:
 				instrument = std::make_unique<class Data::Spread>(instrumentId, instrumentHeaderEntry.Cast<Data::LeggedHeader>(), mbpEntry, exchangeRateEntry, GetLegInstruments(instrumentHeaderEntry.GetReadonlyRef().AsLegged()));
 				break;
 			default:
-				throw std::runtime_error(std::string(typeid(*this).name()) + ".CreateInstrument(" + std::to_string(instrumentId) + "), Unknown instrument type: " + std::to_string(static_cast<int32_t>(definition.InstrumentType)));
+				throw std::runtime_error(GetFullTypeName(typeid(*this)) + ".CreateInstrument(" + std::to_string(instrumentId) + "), Unknown instrument type: " + std::to_string(static_cast<int32_t>(definition.InstrumentType)));
 		}
 
 		_instruments[static_cast<size_t>(instrumentId)] = std::move(instrument);
@@ -846,11 +925,28 @@ public:
 		int32_t instrumentsCount = ServerHeader().GetReadonlyRef().InstrumentsCount;
 		for (int32_t instrumentHeaderId = 0; instrumentHeaderId < instrumentsCount; instrumentHeaderId++)
 		{
-			if (_instrumentHeaders[instrumentHeaderId].GetReadonlyRef().Symbology()->Symbol() == symbol)
+			if (GetSymbol(instrumentHeaderId) == symbol)
 				return instrumentHeaderId;
 		}
 		return -1;
 	}
+
+private:
+	// The header's symbol, read through its seqlock; "?" for a header with no symbology or one not written (C#'s
+	// NewSymbolStrings, whose Symbol GetInstrumentHeaderIdBySymbol compares).
+	std::string GetSymbol(int32_t instrumentHeaderId)
+	{
+		try
+		{
+			return GetInstrumentHeader(instrumentHeaderId).Read().Symbology()->Symbol();
+		}
+		catch (...)
+		{
+			return "?";   // Why: an instrument type with no Symbology (or an unwritten header) must never take down the caller
+		}
+	}
+
+public:
 
 	std::filesystem::path GetClientsFilePath(Tools::Timestamp date)
 	{
@@ -864,7 +960,7 @@ public:
 
 
 	ServerContext(const std::filesystem::path& serverName, Tools::Access access)
-    : Context(serverName.string(), serverName, access, Tools::Access::Read),
+    : Context("ServerContext", serverName.string(), serverName, access, Tools::Access::Read),
       ClientsDirectoryPath(ServerName / "Clients"),
       InstrumentsDirectoryPath(ServerName / "Instruments"),
       ServerStrategyName(GetStrategyDirectoryPath(ServerName.filename().string()))
@@ -899,7 +995,7 @@ public:
 				Provider::CoreGroup coreGroup = Tools::Json::Deserialize<Provider::CoreGroup>(Tools::ReadAllText(entry.path()));
 				int32_t coreGroupId = coreGroup.CoreGroupId;
 				if (!serverHeader.CoreGroupIds[coreGroupId])
-					throw std::runtime_error(std::string(typeid(*this).name()) + "(" + ServerName.string() + "), " + entry.path().string() + ": CoreGroupId " + std::to_string(coreGroupId) + " is not set in ServerHeader.CoreGroupIds");
+					throw std::runtime_error(GetFullTypeName(typeid(*this)) + "(" + ServerName.string() + "), " + entry.path().string() + ": CoreGroupId " + std::to_string(coreGroupId) + " is not set in ServerHeader.CoreGroupIds");
 				_coreGroups[coreGroupId].Write(coreGroup);
 
 				std::filesystem::path rateLimitPath = GetRateLimitFilePath(DirectoryPath, coreGroup.CoreGroupName.ToString());
@@ -939,13 +1035,14 @@ public:
 		}
 	}
 
+private:
 	// A currency's rate must exist and be positive: NaN means its file is empty, 0 means it has no file at all.
 	// Why not on the read path: it is written once at startup and cannot change during the run (see Spec.md).
 	static void ThrowIfExchangeRateIsNotValid(Data::Currency currency, double usdRate)
 	{
 		// Why not <= 0: every comparison against NaN is false, so a missing rate would walk straight past that test
 		if (!(usdRate > 0))
-			throw std::runtime_error("ServerContext::ThrowIfExchangeRateIsNotValid(" + Tools::EnumName(currency) + "): rate is " + std::to_string(usdRate)
+			throw std::runtime_error("ServerContext.ThrowIfExchangeRateIsNotValid(" + Tools::EnumName(currency) + "): rate is " + FormatDouble(usdRate)
 				+ ", must be greater than 0; add " + Tools::EnumName(currency) + ".exchangerate to the server's ExchangeRates folder and restart.");
 	}
 
@@ -957,15 +1054,16 @@ public:
 		bool isPriced = definition.InstrumentType != Data::InstrumentType::Spread && definition.InstrumentType != Data::InstrumentType::Index;
 		// Why not <= 0: NaN walks past that test
 		if (isPriced && !(definition.PointValue > 0))
-			throw std::runtime_error("ServerContext::ThrowIfNotPriceable(" + definition.Root.ToString() + "): PointValue is " + std::to_string(definition.PointValue)
+			throw std::runtime_error("ServerContext.ThrowIfNotPriceable(" + definition.Root.ToString() + "): PointValue is " + FormatDouble(definition.PointValue)
 				+ ", must be greater than 0; rebuild its InstrumentDetails with a PointValue.");
 		if (definition.InstrumentType == Data::InstrumentType::Perpetual && instrumentHeader.AsPerpetual().Perpetual.IsInverse)
-			throw std::runtime_error("ServerContext::ThrowIfNotPriceable(" + definition.Root.ToString() + "): an inverse perpetual pays profit in its base asset, which positions do not support yet; trade a linear one.");
+			throw std::runtime_error("ServerContext.ThrowIfNotPriceable(" + definition.Root.ToString() + "): an inverse perpetual pays profit in its base asset, which positions do not support yet; trade a linear one.");
 	}
 
+public:
 	static inline std::filesystem::path DirectoriesPath()
 	{
-		return RootDirectoryPath / "Servers" / (Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime");
+		return DirectoriesRoot / "Servers" / (Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime");
 	}
 
 	static inline std::filesystem::path GetDirectoryPath(const std::string& serverName)
@@ -1146,6 +1244,7 @@ public:
         serverHeaderEntry.ReleaseLock();
     }
 
+private:
 	// The product's fees from its file, read once and kept: every expiry and spread of an exchange's root shares them. No file
 	// means no fees (0), as every header read before fees had files. Called as headers are published; cold path.
 	const Data::Fees& GetFees(const Tools::String8& exchange, const Tools::String8& root)
@@ -1164,6 +1263,7 @@ public:
 		return _feesByExchangeAndRoot.emplace(key, fees).first->second;
 	}
 
+public:
 	int32_t AllocateInstrument(int32_t instrumentHeaderId)
 	{
 		Socket::SharedArrayEntry<Provider::ServerHeader> serverHeaderEntry = ServerHeader();
@@ -1177,7 +1277,7 @@ public:
 		}
 
 		if (serverHeader.InstrumentIds.IsFull())
-			throw std::runtime_error(std::string(typeid(*this).name()) + ".AllocateInstrument(" + std::to_string(instrumentHeaderId) + "), InstrumentIds is Full. InstrumentIds.Length: " + std::to_string(serverHeader.InstrumentIds.Length()));
+			throw std::runtime_error(GetFullTypeName(typeid(*this)) + ".AllocateInstrument(" + std::to_string(instrumentHeaderId) + "), InstrumentIds is Full. InstrumentIds.Length: " + std::to_string(serverHeader.InstrumentIds.Length()));
 		// The server refuses an instrument it cannot price. Why before the lock: a throw past AcquireLock leaves the ServerHeader row odd for every reader
 		ThrowIfExchangeRateIsNotValid(instrumentHeader.Definition.Currency, GetExchangeRate(instrumentHeader.Definition.Currency).GetReadonlyRef());
 		ThrowIfNotPriceable(instrumentHeader);
@@ -1207,7 +1307,7 @@ private:
 		// Step 1: an instrument of a group already claimed shares its row
 		Tools::String8 productGroupRoot = instrumentHeader.Definition.ProductGroupRoot;
 		if (productGroupRoot.ToString().empty())
-			throw std::runtime_error("ServerContext::AllocateProductGroupId: instrument header " + std::to_string(instrumentHeader.State.InstrumentHeaderId) + " (" + instrumentHeader.Definition.Root.ToString() + ") has no ProductGroupRoot, must have one; the feed or simulator that builds the header sets it");
+			throw std::runtime_error("ServerContext.AllocateProductGroupId: instrument header " + std::to_string(instrumentHeader.State.InstrumentHeaderId) + " (" + instrumentHeader.Definition.Root.ToString() + ") has no ProductGroupRoot, must have one; the feed or simulator that builds the header sets it");
 		int32_t productGroupCount = ServerHeader().GetReadonlyRef().InstrumentIds.Length();
 		int32_t productGroupId = 0;
 		for (; productGroupId < productGroupCount && !_messageEfficiency[productGroupId].IsEmpty(); productGroupId++)
@@ -1216,7 +1316,7 @@ private:
 				return productGroupId;
 		}
 		if (productGroupId == productGroupCount)
-			throw std::runtime_error("ServerContext::AllocateProductGroupId: " + productGroupRoot.ToString() + " needs a row, but all " + std::to_string(productGroupCount) + " are taken; raise InstrumentIds' capacity");
+			throw std::runtime_error("ServerContext.AllocateProductGroupId: " + productGroupRoot.ToString() + " needs a row, but all " + std::to_string(productGroupCount) + " are taken; raise InstrumentIds' capacity");
 
 		// Step 2: the group's first instrument claims the next row and loads the group's last day from its file
 		std::optional<std::string> messageEfficiencyLine = Tools::ReadLastLine(GetMessageEfficiencyFilePath(DirectoryPath, productGroupRoot.ToString()).string());
@@ -1325,6 +1425,17 @@ public:
         instrumentIdsEntry.ReleaseLock();
         clientIdsEntry.ReleaseLock();
 	}
+
+	void Dispose() override
+	{
+		// Why: a test that starts another server in this process takes the leg lookup over, never keeping a pointer into unmapped memory
+		if (_isLegHeaderOwner)
+		{
+			Data::LeggedHeader::GetLegHeader = nullptr;
+			_isLegHeaderOwner = false;
+		}
+		Context::Dispose();
+	}
 };
 
 class ClientContext : public Context
@@ -1335,7 +1446,7 @@ public:
 
 	// As C#, in its order: the name checks, then the id lookup
 	ClientContext(const std::filesystem::path& clientName, const std::filesystem::path& serverName, Tools::Access access) 
-        : Context(serverName.string(), clientName, Tools::Access::Read, access),
+        : Context("ClientContext", serverName.string(), clientName, Tools::Access::Read, access),
           ClientName((ThrowIfInvalidNames(clientName, serverName), clientName.string())),
           ClientId(GetClientIdFromMap(ClientName))
 	{
@@ -1391,7 +1502,7 @@ public:
 
 	static inline std::filesystem::path DirectoriesPath()
 	{
-		return RootDirectoryPath / "Strategies" / (Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime");
+		return DirectoriesRoot / "Strategies" / (Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime");
 	}
 
 	static inline std::filesystem::path GetDirectoryPath(const std::string& clientName)
@@ -1399,13 +1510,16 @@ public:
 		return GetStrategyDirectoryPath(clientName);
 	}
 
+private:
 	int32_t GetClientIdFromMap(const std::string& clientName)
 	{
 		int32_t clientId = -1;
 		if (TryGetClientId(Tools::String256(clientName), clientId))
 			return clientId;
-		throw std::runtime_error(std::string(typeid(*this).name()) + ".GetClientIdFromMap(" + clientName + "), Client not connected to server '" + ServerName.string() + "'.");
+		throw std::runtime_error(GetFullTypeName(typeid(*this)) + ".GetClientIdFromMap(" + clientName + "), Client not connected to server '" + ServerName.string() + "'.");
 	}
+
+public:
 
 	// --- Local Implementations ---
 	using Context::GetPositionHeader;
@@ -1453,6 +1567,12 @@ public:
 
 		return true;
 	}
+
+	void Dispose() override
+	{
+		_localPositionHeaders.Dispose();
+		Context::Dispose();
+	}
 };
 
 class ContextManager
@@ -1463,7 +1583,7 @@ private:
 
 public:
     static inline std::filesystem::path ServerName;
-    static inline std::unique_ptr<ServerContext> ServerContextInstance;
+    static inline std::unique_ptr<Provider::ServerContext> ServerContext;
     static inline bool IsInitialized = false;
 
     static void Initialize(const std::filesystem::path& serverName)
@@ -1474,7 +1594,7 @@ public:
         if (!IsInitialized)
         {
             ServerName = serverName;
-            ServerContextInstance = std::make_unique<ServerContext>(serverName, Tools::Access::Read);
+            ServerContext = std::make_unique<Provider::ServerContext>(serverName, Tools::Access::Read);
             IsInitialized = true;
         }
     }
@@ -1499,7 +1619,7 @@ public:
         if (IsInitialized)
         {
             s_clientContexts.clear();
-            ServerContextInstance.reset();
+            ServerContext.reset();
             IsInitialized = false;
         }
     }

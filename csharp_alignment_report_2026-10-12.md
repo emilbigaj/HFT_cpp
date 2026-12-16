@@ -1275,3 +1275,38 @@ C# is the reference unless it is wrong; then C# changes first and C++ follows.
   - C++ next: `Tools::Memory` lengths to int64; delete the Strategy/Scenario toy harness; port `Client::IsServerAlive` and
     the simulation audit wipe.
   - Recorded difference: CTX-1 (per-client `Instrument`); no C++ client process is in production.
+
+## 39. 2026-12-16: the full audit's Provider items ported (A18, A14, A23, A29)
+
+- **Context:**
+  - Messages that C# writes with `{GetType()}` say `Provider.ServerContext` or `Provider.ClientContext`, and `::` became `.`.
+  - Doubles in messages print as .NET's `double.ToString()`: shortest round-trip, `E+XX`, `NaN`, `Infinity`, `-0`.
+    22 cases are tested in `Execution/Main.cpp`.
+  - `virtual Dispose()` unmaps every region in C#'s order, once. Afterwards every instrument id is refused rather than read.
+    `ServerContext::Dispose` clears the leg lookup it installed first; `ClientContext::Dispose` disposes its local position headers.
+  - `GetInstrumentHeaderIdBySymbol` reads each symbol through a `GetSymbol` that answers "?" when the read throws, as C#.
+  - `PrintContext` and `EnsureConnected` print C#'s text. Access levels as C#.
+  - `GetTelegramFilePath` removed (C# has none). ContextManager's `ServerContextInstance` is renamed `ServerContext`.
+  - A23: `RootDirectoryPath` is renamed `DirectoriesRoot`, as C#. It stays a static const: C# lets a program set it at startup and only Mirror does; no C++ program does. CME's one use follows.
+- **Server:**
+  - A29: `Dispose` disposes the ServerContext and the server header box after the logging socket, as C#.
+  - The `UnknownAdminMessages` and `UnknownExecutionMessages` counters are gone: an unknown message is ignored, as C#.
+    This corrects §34, which said they were already gone.
+  - `LoadClients` and `LoadInstruments` throw .NET's I/O messages when the file can't be opened or read.
+    `SaveClient` and `SaveInstrument` append through `AppendAllLines` (O_APPEND, retry on EINTR) and throw the same way.
+    .NET's IOException becomes `std::runtime_error`.
+  - Messages say `Server.X`; the tick size prints as .NET does.
+  - Access levels as C#.
+  - A14: the `_clientIdsByCoreGroupId` comment is C# `2e66e35`'s word for word.
+- **RiskLayer, Client, Position, Allocate:**
+  - Access levels as C#. The RiskLayer exception print is `Exception in RiskLayer: {type}: {message}`.
+  - `Client::Dispose` runs C#'s order: it clears each position's `TradingStatusUpdateEvent`, disposes the readers, closes and
+    disposes the socket, then disposes the context.
+  - The `Position` callback is renamed `PositionHeader`. `Profit::ToString` is JSON.
+  - `CalendarHeader` has no glaze block; `ServerHeader.Timestamp` has C#'s comment.
+- **Held, not ported:**
+  - `ClientContext`'s empty-name message waits on the `(Parameter 'x')` sweep (A9).
+  - `GetServerName`'s message can't match .NET's JsonException text.
+  - Client's spread guard stays `std::logic_error`; C# throws NotImplementedException.
+- **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME builds in a scratch folder once its
+  `ILink3Config.hpp:40` uses `DirectoriesRoot`.

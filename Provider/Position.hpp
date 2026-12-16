@@ -1,9 +1,10 @@
-//BEGIN_FILE HFT/Server/Position.hpp
+//BEGIN_FILE HFT/Provider/Position.hpp
 #pragma once
 
 #include <cmath>
 #include "Order.hpp"
 #include "Instrument.hpp"
+#include "Json.hpp"
 #include "Bitset.hpp"
 #include "Tick.hpp"
 #include "Timestamp.hpp"
@@ -24,6 +25,25 @@ namespace Provider
 
         Profit(Tools::Timestamp timestamp, double total, double floating, double realized, int32_t quantity, double avgPrice, double midPrice)
             : Timestamp(timestamp), Total(total), Floating(floating), Realized(realized), Quantity(quantity), AvgPrice(avgPrice), MidPrice(midPrice) {}
+
+        std::string ToString() const
+        {
+            return Tools::Json::SerializeToLine(*this);
+        }
+
+        struct glaze
+        {
+            using T = Profit;
+            static constexpr auto value = glz::object(
+                "Timestamp", &T::Timestamp,
+                "Total", &T::Total,
+                "Floating", &T::Floating,
+                "Realized", &T::Realized,
+                "Quantity", &T::Quantity,
+                "AvgPrice", &T::AvgPrice,
+                "MidPrice", &T::MidPrice
+            );
+        };
     };
 
     class Position
@@ -45,12 +65,14 @@ namespace Provider
         {
         }
 
+    private:
         // Context keys order rows by OrderId; build one whose GlobalIndex is (clientId, localIndex).
         ALWAYS_INLINE Execution::OrderId GetOrderId(int32_t localOrderIndex) const
         {
             return Execution::OrderId().ClientId(_clientId).LocalIndex(localOrderIndex);
         }
 
+    public:
         const Execution::PositionHeader& Header() { return _headerEntry.GetReadonlyRef(); }
 
         Profit GetProfit(); // Implemented inline in Context.hpp: it stamps with Clock, declared there
@@ -102,4 +124,4 @@ namespace Provider
     };
 }
 
-//END_FILE HFT/Server/Position.hpp
+//END_FILE HFT/Provider/Position.hpp

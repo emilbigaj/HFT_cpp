@@ -1,5 +1,6 @@
 #include "RateLimit.hpp"
 #include "Order.hpp"
+#include "../Provider/Context.hpp"
 #include <algorithm>
 #include <cmath>
 #include <new>
@@ -537,6 +538,37 @@ int main()
         try { Tools::Json::Deserialize<Execution::PositionHeader>("{\"AvgPrice\":null}"); } catch (const std::exception&) { threw = true; }
         CHECK(threw);
         CHECK(Tools::Json::Deserialize<Execution::PositionHeader>("{\"avgprice\":\"12.5\",\"quantity\":3}").AvgPrice == 12.5);
+    }
+
+    // ---------------------------------------------------------------------
+    // Provider's message helpers, as C#: a double as .NET's double.ToString() writes it, and {GetType()}'s full type name
+    // ---------------------------------------------------------------------
+    {
+        CHECK(Provider::FormatDouble(0.0) == "0");
+        CHECK(Provider::FormatDouble(-0.0) == "-0");
+        CHECK(Provider::FormatDouble(1.0) == "1");
+        CHECK(Provider::FormatDouble(-2.5) == "-2.5");
+        CHECK(Provider::FormatDouble(0.5) == "0.5");
+        CHECK(Provider::FormatDouble(0.1) == "0.1");
+        CHECK(Provider::FormatDouble(123.45) == "123.45");
+        CHECK(Provider::FormatDouble(0.25) == "0.25");
+        CHECK(Provider::FormatDouble(1.0 / 3.0) == "0.3333333333333333");
+        CHECK(Provider::FormatDouble(0.0001) == "0.0001");
+        CHECK(Provider::FormatDouble(0.00001) == "1E-05");
+        CHECK(Provider::FormatDouble(0.000012345) == "1.2345E-05");
+        CHECK(Provider::FormatDouble(1e14) == "100000000000000");
+        CHECK(Provider::FormatDouble(1e15) == "1E+15");
+        CHECK(Provider::FormatDouble(1234567890123456.0) == "1234567890123456");
+        CHECK(Provider::FormatDouble(12345678901234567890.0) == "1.2345678901234567E+19");
+        CHECK(Provider::FormatDouble(1e100) == "1E+100");
+        CHECK(Provider::FormatDouble(5e-324) == "5E-324");
+        CHECK(Provider::FormatDouble(std::numeric_limits<double>::max()) == "1.7976931348623157E+308");
+        CHECK(Provider::FormatDouble(std::numeric_limits<double>::quiet_NaN()) == "NaN");
+        CHECK(Provider::FormatDouble(std::numeric_limits<double>::infinity()) == "Infinity");
+        CHECK(Provider::FormatDouble(-std::numeric_limits<double>::infinity()) == "-Infinity");
+
+        CHECK(Provider::GetFullTypeName(typeid(Provider::ServerContext)) == "Provider.ServerContext");
+        CHECK(Provider::GetFullTypeName(typeid(Provider::ClientContext)) == "Provider.ClientContext");
     }
 
     if (s_failures == 0)

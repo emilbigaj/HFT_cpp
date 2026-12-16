@@ -18,10 +18,14 @@
 #include "Tools.hpp"
 #include "SeqLock.hpp"
 #include "InProcessSocket.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
+#include <unistd.h>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -39,7 +43,7 @@ class Server
 public:
     const std::filesystem::path ServerName;
 private:
-    const Socket::LetterBox<ServerHeader> _serverHeaderBox;
+    Socket::LetterBox<ServerHeader> _serverHeaderBox;
     Socket::ServerSocket _serverSocket;
     Provider::ServerContext _serverContext;
     Socket::ClientSocket _loggingServer;
@@ -62,9 +66,9 @@ private:
     // unique_ptr: non-movable.
     std::array<std::unique_ptr<Socket::InProcessSocket<Execution::OrderTarget>>, 8> _orderTargetSockets;
 
-    // Per CoreGroup: which clients trade it (= the clients ReadExecution(coreGroupId) polls). Set on the
-    // admin thread at instrument allocation, read on the exec threads => atomic ops. Indexed by
-    // CoreGroupId; a set bit is a clientId. Sized to highest CoreGroupId + 1 in the ctor.
+    // Per CoreGroup: which clients trade it (= the clients ReadExecution(coreGroupId) polls). Set at position allocation
+    // (admin thread) and when a client opens, cleared when it closes (listen thread); read on the CoreGroup threads =>
+    // atomic ops. Indexed by CoreGroupId; a set bit is a clientId. One slot per channel.
     std::vector<Tools::Bitset64> _clientIdsByCoreGroupId;
 
     // A counter padded to a cache line, so nothing after it shares its line: a drain counter one thread writes must not share another's.
@@ -82,13 +86,6 @@ private:
     bool _isDisposed = false;
 
 public:
-    // A silent default: in the dispatchers hid a real bug on the C# side for weeks — a zeroed
-    // Header::Type made every risk-limit edit a no-op with no reject and no log line. Counted, not
-    // swallowed.
-    uint64_t UnknownAdminMessages = 0;
-    uint64_t UnknownExecutionMessages = 0;
-
-
     Provider::ServerContext& Context()
     {
         return _serverContext;
@@ -155,10 +152,6 @@ public:
             if (coreGroupId != Socket::SocketChannel::Admin)
                 _orderTargetSockets[static_cast<size_t>(coreGroupId)] = std::make_unique<Socket::InProcessSocket<Execution::OrderTarget>>(
                     ServerName.string() + ".OrderTargets" + std::to_string(coreGroupId), serverHeader.OrdersCapacity());
-
-        // Rate-limit rows are no longer seeded here: ServerContext (write mode) loads each
-        // CoreGroup's .coregroup file and its .ratelimit by name - New Release, Certification and
-        // Production publish different limits, so the number is per server directory (see Spec.md).
 
         _serverSocket.AllocateClientId = [this](const Socket::SocketHeader& socketHeader) {
             return _serverContext.AllocateClientId(socketHeader); 
@@ -323,7 +316,6 @@ public:
                         break;
                     }
                     default:
-                        UnknownExecutionMessages++;
                         break;
                 }
             }
@@ -398,8 +390,6 @@ private:
         WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId, riskLimit);
     }
 
-public:
-
     // Puts a server-owned row on record: strategy 0's (the server's) on the audit channel, Logging keeping it under <server>; any
     // other strategy's on its execution channel, Logging's tap keeping it under <strategy>. CoreGroup thread only.
     template<typename T>
@@ -410,6 +400,8 @@ public:
         else
             WriteToExecution(strategyId, coreGroupId, row);
     }
+
+public:
 
     // CoreGroup thread only (ReadExecution, Reject): the position row's sole writer alongside OnFill. A strategy's switch is its own
     // row; strategy 0's (a server workspace's) is the server row, the master switch every algo on the instrument also needs Live.
@@ -464,6 +456,7 @@ public:
         WriteTransferFill(toFill);
     }
 
+private:
     // One Transfer fill on record as OnFill writes a fill: the fill and its book's row on the book's channel (where Logging's tap
     // files them, the ServerStrategy's included), the fill in the audit. Never the firm's row: the firm traded nothing.
     void WriteTransferFill(const Execution::Fill& fill)
@@ -475,6 +468,8 @@ public:
         WriteToExecution(strategyId, coreGroupId, _serverContext.GetPositionHeader(strategyId, instrumentId).GetRef());
         WriteToAudit(coreGroupId, fill);
     }
+
+public:
 
     // CoreGroup thread only: the position order target rows' sole writer. Numbers and stamps a client's target and writes it to its
     // position's row: one row per position, so a new one replaces the working one, and Done cancels it. Cold: a user's click.
@@ -499,6 +494,7 @@ public:
         WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId, acceptedPositionOrderTarget);
     }
 
+private:
     // Cancels the working algo orders a user's stop or reduce-only governs: the master switch every strategy's on the instrument, a strategy's
     // switch that strategy's. Algo orders only: a manual order (a GUI's, the ServerStrategy's) is never touched. CoreGroup thread only.
     void CancelAlgoOrders(int32_t strategyId, int32_t instrumentId)
@@ -525,6 +521,8 @@ public:
         WriteToExecution(orderTarget);
         OnOrderTarget(orderTarget);
     }
+
+public:
 
     // Closes out a gone client's 64 order slots: cancels what is working, marks a Create the server never read Done, repairs a
     // row left mid-write. Returns true once nothing waits on the exchange (see Spec.md "Client restart"). Listen thread only.
@@ -566,6 +564,7 @@ public:
         return isClosedOut;
     }
 
+private:
     // Ready once the client's previous process left nothing working; until then its orders are cancelled again (the cancel
     // on close can fail, e.g. while iLink is down). Asked only for a name no live process holds.
     bool IsClientReady(int32_t clientId)
@@ -583,6 +582,8 @@ public:
         }
         return true;
     }
+
+public:
 
     // Realtime: the caller wraps each call in try/catch -> AlertManager::OnException and keeps polling; an exception must never end the process.
     void ReadAdmin()
@@ -610,10 +611,6 @@ public:
                         break;
                     }
                     default:
-                        // Controls (RiskLimit, AlgoStatus) travel on the CoreGroup EXECUTION channel
-                        // now, so the CoreGroup thread - the rows' sole writer - applies them. The
-                        // admin thread does allocation only.
-                        UnknownAdminMessages++;
                         break;
                 }
             }
@@ -649,6 +646,7 @@ public:
         return existingOrderState;
     }
 
+private:
     // Row write + risk ledger ONLY - safe inside OnFill's position-lock envelope. The forward and
     // callback live in the public OnOrderState/OnFill, after every lock is released; calling the
     // public method from OnFill would send the state twice, from inside the lock.
@@ -679,6 +677,8 @@ public:
         }
         return existingOrderState;
     }
+
+public:
 
     // The entry point for every refused target, the server's own (OnOrderTarget) and the exchange's (see Spec.md).
     Execution::OrderRejected OnOrderRejected(Execution::OrderRejected& orderRejected, const std::string& message)
@@ -767,7 +767,7 @@ public:
         ServerHeader& serverHeader = _serverContext.ServerHeader().GetRef();
         if (allocateInstrument.InstrumentHeaderId >= serverHeader.InstrumentsCount)
         {
-            throw std::out_of_range("Server::AllocateInstrument: instrumentHeaderId out of range");
+            throw std::out_of_range("Server.AllocateInstrument: instrumentHeaderId out of range");
         }
 
         int32_t instrumentId = _serverContext.AllocateInstrument(allocateInstrument.InstrumentHeaderId);
@@ -795,7 +795,7 @@ public:
         ServerHeader& serverHeader = _serverContext.ServerHeader().GetRef();
         if (clientId >= serverHeader.ClientIds.Length())
         {
-            throw std::out_of_range("Server::OnInstrumentAllocated: clientId out of range");
+            throw std::out_of_range("Server.OnInstrumentAllocated: clientId out of range");
         }
 
         // Spread => legs: a spread's legs must exist BEFORE the spread - CreateInstrument resolves
@@ -889,7 +889,7 @@ public:
 
         if (existingOrderState.OrderHeader.OrderId != orderState.OrderHeader.OrderId)
         {
-            throw std::out_of_range("Server::OnFill: unknown clientOrderId");
+            throw std::out_of_range("Server.OnFill: unknown clientOrderId");
         }
 
         // A resent fill (iLink PossRetransFlag) repeats a cumulative filled quantity the row already holds: drop it whole.
@@ -903,7 +903,7 @@ public:
             // local slot) is the belongs-to-this-order check plain id equality can no longer be.
             if (fill.OrderHeader.OrderId.GlobalIndex() != orderState.OrderHeader.OrderId.GlobalIndex())
             {
-                throw std::out_of_range("Server::OnFill: fill does not belong to the order");
+                throw std::out_of_range("Server.OnFill: fill does not belong to the order");
             }
         }
 
@@ -1047,11 +1047,10 @@ private:
             return;
         // Why refused: a variable-tick instrument's grid is its rule's finest step and its rule's bands are counted in it (see Spec.md "Tick bands")
         if (instrumentHeader.Definition.TickRuleType != Data::TickRuleType::None)
-            throw std::runtime_error(std::format("Server.OnTickSizeUpdate: tick size {} for instrument {}, which is on tick rule {}, must not happen; the converter must not write one", tickSizeUpdate.TickSize, tickSizeUpdate.TickHeader.InstrumentId, Tools::EnumName(instrumentHeader.Definition.TickRuleType)));
+            throw std::runtime_error(std::format("Server.OnTickSizeUpdate: tick size {} for instrument {}, which is on tick rule {}, must not happen; the converter must not write one", FormatDouble(tickSizeUpdate.TickSize), tickSizeUpdate.TickHeader.InstrumentId, Tools::EnumName(instrumentHeader.Definition.TickRuleType)));
         instrumentHeader.State.SetTickSize(tickSizeUpdate.TickSize);
     }
 
-public:
     // Starts the next message-efficiency day of this instrument's product group; in Realtime the day that ended is posted on the
     // audit channel and Logging appends it to the group's file. CoreGroup thread: no I/O.
     void EndMessageEfficiencyDay(const Data::InstrumentState& instrumentState, const Data::TradingStatusUpdate& tradingStatusUpdate)
@@ -1079,6 +1078,8 @@ public:
         }
     }
 
+public:
+
     // Opens (once) the per-instrument broadcast ring this server writes market data to.
     void OpenInstrumentData(int32_t instrumentId, const std::string& symbol)
     {
@@ -1089,7 +1090,7 @@ public:
         _instrumentData[static_cast<size_t>(instrumentId)]->Recover();
     }
 
-    // Broadcast a trade/settlement tick verbatim to the instrument's ring.
+    // Broadcast a trade or a generic tick verbatim to the instrument's ring.
     template <typename T> requires Tools::PlainOldData<T>
     void WriteToInstrumentData(const T& tick)
     {
@@ -1214,7 +1215,8 @@ public:
             PostMessageEfficiencies();
         _audit.Dispose();
         _loggingServer.Dispose();
-        // _serverContext and _serverHeaderBox are RAII here; C# disposes them explicitly.
+        _serverContext.Dispose();
+        _serverHeaderBox.Dispose();
     }
 
     void LoadClients(const Tools::Timestamp date)
@@ -1223,6 +1225,11 @@ public:
         if (!std::filesystem::exists(clientsFilePath))
             return;
         std::ifstream clientsFile(clientsFilePath);
+        if (!clientsFile.is_open())
+        {
+            int errorNumber = errno;
+            ThrowIoException(errorNumber, clientsFilePath, /*isDirectory*/ !std::filesystem::exists(clientsFilePath.parent_path()));
+        }
         std::string line;
         while (std::getline(clientsFile, line))
         {
@@ -1237,6 +1244,8 @@ public:
             _serverSocket.CreateDetatchedClient(socketHeader);
             OnClientAllocated(socketHeader);
         }
+        if (clientsFile.bad())
+            ThrowIoException(errno, clientsFilePath, /*isDirectory*/ false);
     }
 
     void LoadInstruments(const Tools::Timestamp date)
@@ -1245,6 +1254,11 @@ public:
         if (!std::filesystem::exists(instrumentsFilePath))
             return;
         std::ifstream instrumentsFile(instrumentsFilePath);
+        if (!instrumentsFile.is_open())
+        {
+            int errorNumber = errno;
+            ThrowIoException(errorNumber, instrumentsFilePath, /*isDirectory*/ !std::filesystem::exists(instrumentsFilePath.parent_path()));
+        }
         std::string line;
         while (std::getline(instrumentsFile, line))
         {
@@ -1255,7 +1269,7 @@ public:
             allocateInstrument.InstrumentHeaderId = _serverContext.GetInstrumentHeaderIdByExchangeInstrumentId(allocateInstrument.ExchangeInstrumentId);
             if (allocateInstrument.InstrumentHeaderId < 0)
             {
-                std::cout << "Server::LoadInstruments: " << allocateInstrument.Symbol.ToString() << " (exchange instrument id "
+                std::cout << "Server.LoadInstruments: " << allocateInstrument.Symbol.ToString() << " (exchange instrument id "
                           << allocateInstrument.ExchangeInstrumentId << ") is no longer listed; not restored." << std::endl;
                 continue;
             }
@@ -1264,6 +1278,8 @@ public:
             // and market data for orders still working at the exchange after a restart.
             OnAllocateInstrument(allocateInstrument.ClientId, allocateInstrument);
         }
+        if (instrumentsFile.bad())
+            ThrowIoException(errno, instrumentsFilePath, /*isDirectory*/ false);
     }
 
     // At startup, loads every position this server holds that is not flat, whether or not anyone asks for it: its own (the
@@ -1320,7 +1336,7 @@ public:
             std::string symbols;
             for (const std::string& symbol : unlistedSymbols)
                 symbols += (symbols.empty() ? "" : ", ") + symbol;
-            throw std::runtime_error("Server::LoadPositions: " + symbols + ", must be listed instruments: the server holds a position in each; flatten its position file if the contract has expired, or publish its instrument and restart");
+            throw std::runtime_error("Server.LoadPositions: " + symbols + ", must be listed instruments: the server holds a position in each; flatten its position file if the contract has expired, or publish its instrument and restart");
         }
     }
 
@@ -1332,6 +1348,7 @@ public:
         return GetGuiSuffixIndex(clientName, machineIndex != std::string::npos && machineIndex > 0 ? machineIndex : clientName.size(), guiNumber) > 0;
     }
 
+private:
     // Where the "_GUI<n>" that ends at nameEnd starts, with its n; -1 (n 0) when the name has none there (C# Client.GetGuiSuffixIndex).
     static int64_t GetGuiSuffixIndex(const std::string& name, size_t nameEnd, int32_t& guiNumber)
     {
@@ -1343,7 +1360,7 @@ public:
     }
 
     // .NET int.TryParse(span) with NumberStyles.Integer, invariant culture: optional white space around, an optional sign,
-    // at least one digit, within Int32; trailing '\0's are allowed as .NET allows them. guiNumber is 0 on failure.
+    // at least one digit, within Int32; trailing '\0's are allowed as .NET allows them. value is 0 on failure.
     static bool TryParseInt32(std::string_view text, int32_t& value)
     {
         auto isWhite = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
@@ -1374,7 +1391,6 @@ public:
         return true;
     }
 
-private:
     // The *.position files of a Positions folder in the directory's own order, as C#'s Directory.EnumerateFiles; a missing folder throws.
     static std::vector<std::filesystem::path> GetPositionFilePaths(const std::filesystem::path& positionsDirectoryPath)
     {
@@ -1427,7 +1443,7 @@ private:
         Socket::SocketHeader socketHeader(ServerName.string(), clientName, Socket::SocketChannel::ChannelLengths, Socket::SocketChannel::ChannelLengths, /*clientProcessId*/ 0);
         socketHeader.ClientId = _serverContext.AllocateClientId(socketHeader);
         if (socketHeader.ClientId < 0)
-            throw std::runtime_error("Server::AllocateDetachedClient: " + clientName + " refused: " + Tools::EnumName(static_cast<Socket::ConnectRefusal>(socketHeader.ClientId)) + ", must be given a client id to load its positions; free a client id and restart");
+            throw std::runtime_error("Server.AllocateDetachedClient: " + clientName + " refused: " + Tools::EnumName(static_cast<Socket::ConnectRefusal>(socketHeader.ClientId)) + ", must be given a client id to load its positions; free a client id and restart");
         _serverSocket.CreateDetatchedClient(socketHeader);
         OnClientAllocated(socketHeader);
         return socketHeader.ClientId;
@@ -1438,19 +1454,61 @@ public:
     {
         std::filesystem::path clientsFilePath = _serverContext.GetClientsFilePath(date);
         std::string line = Tools::Json::SerializeToLine(socketHeader);
-        std::ofstream clientsFile(clientsFilePath, std::ios::app);
-        clientsFile << line << std::endl;
+        AppendAllLines(clientsFilePath, line);
     }
 
     void SaveInstrument(const Provider::AllocateInstrument& allocateInstrument, const Tools::Timestamp date)
     {
         std::filesystem::path instrumentsFilePath = _serverContext.GetInstrumentsFilePath(date);
         std::string line = Tools::Json::SerializeToLine(allocateInstrument);
-        std::ofstream instrumentsFile(instrumentsFilePath, std::ios::app);
-        instrumentsFile << line << std::endl;
+        AppendAllLines(instrumentsFilePath, line);
     }
 
 private:
+    // .NET's File.AppendAllLines with one line: the line and a newline appended, the file created if missing; throws as .NET does when
+    // the file cannot be opened or written.
+    static void AppendAllLines(const std::filesystem::path& filePath, const std::string& line)
+    {
+        int fileDescriptor = ::open(filePath.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0666);
+        if (fileDescriptor < 0)
+            ThrowIoException(errno, filePath, /*isDirectory*/ true);   // Why the directory: with O_CREAT only a missing directory gives ENOENT
+        std::string text = line + "\n";
+        size_t writtenLength = 0;
+        while (writtenLength < text.size())
+        {
+            ssize_t length = ::write(fileDescriptor, text.data() + writtenLength, text.size() - writtenLength);
+            if (length < 0 && errno == EINTR)
+                continue;
+            if (length < 0)
+            {
+                int errorNumber = errno;
+                ::close(fileDescriptor);
+                ThrowIoException(errorNumber, filePath, /*isDirectory*/ false);
+            }
+            writtenLength += static_cast<size_t>(length);
+        }
+        ::close(fileDescriptor);
+    }
+
+    // The exception .NET raises for a failed file call with this errno (Interop.GetExceptionForIoErrno), with its message; isDirectory
+    // blames a missing directory rather than a missing file, as .NET does when it creates the file or its directory is gone.
+    [[noreturn]] static void ThrowIoException(int errorNumber, const std::filesystem::path& filePath, bool isDirectory)
+    {
+        std::string path = filePath.string();
+        switch (errorNumber)
+        {
+            case ENOENT:
+                throw std::runtime_error(isDirectory ? "Could not find a part of the path '" + path + "'." : "Could not find file '" + path + "'.");
+            case EACCES:
+            case EBADF:
+            case EPERM:
+                throw std::runtime_error("Access to the path '" + path + "' is denied.");
+            case ENAMETOOLONG:
+                throw std::runtime_error("The path '" + path + "' is too long, or a component of the specified path is too long.");
+            default:
+                throw std::runtime_error(std::string(std::strerror(errorNumber)) + " : '" + path + "'");
+        }
+    }
 
     static inline const std::array<const char*, 7> SubDirectories =
         { "Alerts", "Audit", "Fills", "Positions", "Series", "Clients", "Instruments" };

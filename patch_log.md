@@ -4,6 +4,19 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The full audit's Provider items; RootDirectoryPath is DirectoriesRoot (report 2026-10-12 §39)
+
+- `Provider/Context.hpp`: type names and doubles in messages as .NET prints them; `Dispose` unmaps every region once, as C#;
+  `RootDirectoryPath` renamed `DirectoriesRoot`; `GetTelegramFilePath` removed; access levels as C#.
+- `Provider/Server.hpp`: `Dispose` disposes the context and the header box; the Unknown*Messages counters are gone; client and
+  instrument files are read and appended with .NET's errors; access levels and messages as C#.
+- `Provider/Client.hpp`, `RiskLayer.hpp`, `Position.hpp`, `Allocate.hpp`: access levels, `Dispose` order, the `PositionHeader`
+  callback, texts as C#.
+- **Breaks:** CME's `ILink3Config.hpp:40` must say `DirectoriesRoot` (ILink3 changes it). After `Server::Dispose` nothing may read
+  through the server's context: its regions are unmapped.
+
+---
+
 ## The full audit's Socket, Execution and Data items (report 2026-10-12 §38)
 
 - `Socket`: `ServerSocket` takes each client socket once per call, null-checks it in `OpenClient`, cancels its exit action and

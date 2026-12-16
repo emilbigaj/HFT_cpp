@@ -194,6 +194,7 @@ public:
         return orderRejectedReasons;
     }
 
+private:
     // The single home of aggregate arithmetic - every hook and the validator commit go through it.
     // Aggregates are per LEG (an outright is its own single leg, weight +1). Applies an ORDER-unit
     // magnitude delta (negative = release) to each leg's side of exposure. legSide = orderSide *
@@ -219,6 +220,7 @@ public:
         }
     }
 
+public:
     ALWAYS_INLINE void OnOrderState(const Execution::OrderState& orderState)
     {
         // Expects the exchange to acknowledge before it trades: a marketable create or amend arrives as Acked,
@@ -252,7 +254,7 @@ public:
         }
     }
 
-    // Every fill moves Position; only an outright fill of an order this RiskLayer reserved releases one.
+    // Every fill moves Position; only an algo order's counts toward the session's fills, and only an outright fill of an order this RiskLayer reserved releases one.
     // Raw fill quantity, NOT a state delta: per-fill releases + the Done remainder telescope to
     // exactly the reserved worst, per leg. A leg fill IS an outright fill - its OrderId carries the
     // leg's InstrumentId, whose single self-leg releases the leg's own reservation directly.
@@ -328,6 +330,7 @@ public:
         return std::abs(orderTarget.OrderProfile.Quantity) <= GetAbsAllowedOrderQuantity(orderTarget, riskRoom);
     }
 
+private:
     // An algo order that may only take its position toward flat. Why the copies differ: a client's room is its strategy's own position,
     // which either switch reduces; the server's is the firm's, which only the master governs (see Spec.md "Algo stop"). Hot path: byte reads.
     ALWAYS_INLINE bool IsReduceOnly(const Execution::OrderTarget& orderTarget)
@@ -338,8 +341,10 @@ public:
             : _context.IsAlgoReduceOnly(orderId.StrategyId(), orderId.InstrumentId()));
     }
 
+public:
     // A client took a position: its working risk starts from the position it holds, and an algo client's fills count starts again at
-    // each close of the instrument (C# RiskLayer.OnPosition). Why an algo client only: manual fills never count. Startup.
+    // each close of the instrument. Why an algo client only: manual fills never count, and a GUI hosted in a strategy's process
+    // shares that strategy's Instrument and must not be called on its thread. Startup.
     void OnPosition(Provider::Position& position, bool isAlgoClient)
     {
         // RiskLayer starts from this strategy's own position, every process: the region can outlive one (the GUI maps it).
@@ -351,7 +356,7 @@ public:
             position.Instrument.TradingStatusUpdateEvent = [this](const Data::TradingStatusUpdate& tradingStatusUpdate) { OnTradingStatusUpdate(tradingStatusUpdate); };
     }
 
-    // An algo client's subscription to each of its instruments' status: as on the server, any closed state starts its fills count again.
+    // An algo client's subscription to each of its instruments' status: as on the server, the close starts its fills count again.
     void OnTradingStatusUpdate(const Data::TradingStatusUpdate& tradingStatusUpdate)
     {
         if (Data::TradingStatuses::IsClosed(tradingStatusUpdate.TradingStatus))
@@ -593,7 +598,7 @@ public:
         catch (const std::exception& ex)
         {
             orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ExceptionThrownByRiskLayer));
-            std::cout << "Exception in RiskLayer: " << ex.what() << std::endl;
+            std::cout << "Exception in RiskLayer: " << Tools::GetTypeName(typeid(ex)) << ": " << ex.what() << std::endl;
         }
         catch (...)
         {
