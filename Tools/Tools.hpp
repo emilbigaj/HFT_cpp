@@ -8,6 +8,8 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <type_traits>
 #include <fstream>
 #include <sstream>
@@ -21,7 +23,10 @@
 
 #include <typeinfo>
 #include <cxxabi.h>
+#include <cerrno>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 #include <unistd.h>
 
 #define ALWAYS_INLINE __attribute__((always_inline)) inline
@@ -160,7 +165,7 @@ namespace Tools
 		return errno != ESRCH;
 	}
 
-	enum class Access
+	enum class Access : uint8_t
 	{
 		Read,
 		Write
@@ -168,9 +173,6 @@ namespace Tools
 
 	template<typename T>
 	concept ByteEnum = std::is_enum_v<T> && sizeof(std::underlying_type_t<T>) == 1;
-
-	template<typename T>
-	concept IntEnum = std::is_enum_v<T> && sizeof(std::underlying_type_t<T>) == 4;
 
 	template <typename T>
 	concept PlainOldData = std::is_trivially_copyable_v<T> && 
@@ -223,6 +225,7 @@ namespace Tools
 
 	// Whole file as one string, for the static-JSON configuration files (.coregroup, .ratelimit):
 	// one document per file, never appended to, unlike the .risklimit line log. Throws if unreadable.
+	// A UTF-8 byte order mark at its start is dropped, as C#'s File.ReadAllText drops it.
 	ALWAYS_INLINE static std::string ReadAllText(const std::filesystem::path& filePath)
 	{
 		std::ifstream stream(filePath, std::ios::in | std::ios::binary);
@@ -230,17 +233,54 @@ namespace Tools
 			throw std::runtime_error("Tools::ReadAllText(" + filePath.string() + "), cannot open file");
 		std::ostringstream buffer;
 		buffer << stream.rdbuf();
-		return buffer.str();
+		std::string text = buffer.str();
+		if (text.starts_with("\xEF\xBB\xBF"))
+			text.erase(0, 3);
+		return text;
 	}
 
-	// C# Tools.ReadLastLine: null for a missing or empty file. Steps back over one final '\n', then to the '\n' before it, and reads
+	// C# Tools.NextPowerOfTwo(int): the smallest power of two at or above value; 1 for any value up to 1, and 0x40000000
+	// for anything above it (so 0x7FFFFFFF gives 0x40000000), never a negative int.
+	ALWAYS_INLINE static int32_t NextPowerOfTwo(int32_t value)
+	{
+		if (value <= 1)
+			return 1;
+
+		uint32_t u = static_cast<uint32_t>(value);
+		int32_t lzc = std::countl_zero(u);
+		uint32_t floor = 1u << (31 - lzc);
+		if (floor == u)
+			return static_cast<int32_t>(floor);
+
+		uint32_t next = floor << 1;
+		return next > 0x40000000u ? 0x40000000 : static_cast<int32_t>(next);
+	}
+
+	// The message of the exception .NET's FileStream throws when it cannot open path (errno error): UnauthorizedAccessException's
+	// for a denied access, DirectoryNotFoundException's for a missing folder, otherwise IOException's "<error> : '<path>'".
+	inline std::string GetOpenFailureMessage(const std::string& path, int error)
+	{
+		if (error == EACCES || error == EBADF || error == EPERM)
+			return "Access to the path '" + path + "' is denied.";
+		if (error == ENOENT)
+			return "Could not find a part of the path '" + path + "'.";
+		return std::string(std::strerror(error)) + " : '" + path + "'";
+	}
+
+	// C# Tools.ReadLastLine: null for a missing (File.Exists false: no such file, or a folder) or empty file; an existing file
+	// that cannot be opened throws, as C#'s FileStream does. Steps back over one final '\n', then to the '\n' before it, and reads
 	// one line from there as StreamReader.ReadLine does: up to the first '\r' or '\n', a UTF-8 byte order mark at its start skipped.
 	// So "A\n" gives "A", "A\n\n" gives "" and "\n" gives "": a blank or whitespace-only last line comes back as it is.
 	ALWAYS_INLINE static std::optional<std::string> ReadLastLine(const std::string& filePath)
 	{
-		std::ifstream stream(filePath, std::ios::in | std::ios::binary | std::ios::ate);
-		if (!stream.is_open())
+		std::error_code existsError;
+		if (!std::filesystem::exists(filePath, existsError) || std::filesystem::is_directory(filePath, existsError))
 			return std::nullopt;
+
+		std::ifstream stream(filePath, std::ios::in | std::ios::binary | std::ios::ate);
+		const int openError = errno;
+		if (!stream.is_open())
+			throw std::runtime_error(GetOpenFailureMessage(filePath, openError));
 
 		const std::streamoff length = stream.tellg();
 		if (length <= 0)
@@ -290,6 +330,58 @@ namespace Tools
 		if (line.starts_with("\xEF\xBB\xBF"))
 			line.erase(0, 3);
 		return line;
+	}
+
+	// Text as C# sees it (UTF-8 here, UTF-16 there): the white space helpers, here so Application.hpp can use them without
+	// Json.hpp; Json.hpp adds the rest of Text.
+	namespace Text
+	{
+		// Length of the character C#'s char.IsWhiteSpace calls white space at s[i] (0x09-0x0D, space, U+0085, U+00A0, U+1680,
+		// U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000), or 0.
+		inline size_t WhiteSpaceAt(std::string_view s, size_t i)
+		{
+			auto byte = [&](size_t k) { return i + k < s.size() ? static_cast<unsigned char>(s[i + k]) : 0u; };
+			unsigned b0 = byte(0);
+			if (b0 == ' ' || (b0 >= 0x09 && b0 <= 0x0D))
+				return 1;
+			if (b0 == 0xC2 && (byte(1) == 0x85 || byte(1) == 0xA0))
+				return 2;
+			if (b0 == 0xE1 && byte(1) == 0x9A && byte(2) == 0x80)
+				return 3;
+			if (b0 == 0xE2 && byte(1) == 0x80 && ((byte(2) >= 0x80 && byte(2) <= 0x8A) || byte(2) == 0xA8 || byte(2) == 0xA9 || byte(2) == 0xAF))
+				return 3;
+			if (b0 == 0xE2 && byte(1) == 0x81 && byte(2) == 0x9F)
+				return 3;
+			if (b0 == 0xE3 && byte(1) == 0x80 && byte(2) == 0x80)
+				return 3;
+			return 0;
+		}
+
+		// C#'s string.Trim(): white space off both ends
+		inline std::string_view Trim(std::string_view s)
+		{
+			size_t start = 0;
+			while (size_t n = WhiteSpaceAt(s, start))
+				start += n;
+			s.remove_prefix(start);
+			while (!s.empty())
+			{
+				size_t n = 0;
+				for (size_t k = 1; k <= 3 && k <= s.size() && n == 0; k++)
+					if (WhiteSpaceAt(s, s.size() - k) == k)
+						n = k;
+				if (n == 0)
+					break;
+				s.remove_suffix(n);
+			}
+			return s;
+		}
+
+		// C#'s string.IsNullOrWhiteSpace
+		inline bool IsWhiteSpace(std::string_view s)
+		{
+			return Trim(s).empty();
+		}
 	}
 
 	// Host (machine) name (C# Platform.Name). Linux-only; resolved once and cached.

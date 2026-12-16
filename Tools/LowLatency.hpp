@@ -1,8 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdlib>
-#include <future>
 #include <vector>
 #include <stdexcept>
 #include <mutex>
@@ -16,7 +17,6 @@
 #include <csignal>
 #include <iostream>
 #include <functional>
-#include <sched.h>
 
 namespace Tools
 {
@@ -29,6 +29,22 @@ private:
 	inline static const int32_t s_threadPriorityNormal = 0;
 	inline static const int32_t s_schedFifo = 1;
 	inline static const int32_t s_fifoMaxPriority = 99;
+
+	// A failure is reported and the thread keeps its affinity: the process goes on.
+	static void ApplyAffinityMask(uint64_t mask)
+	{
+		try
+		{
+			std::lock_guard<std::mutex> lock(s_lock);
+			// Passing 0 as the first argument targets the calling thread; 8 bytes of mask, as C#'s ulong
+			if (sched_setaffinity(0, sizeof(mask), reinterpret_cast<const cpu_set_t*>(&mask)) != 0)
+				throw std::runtime_error("Failed to set affinity on Linux. Error: " + std::to_string(errno));
+		}
+		catch (const std::exception& ex)
+		{
+			std::cout << "LowLatency::ApplyAffinityMask(" << mask << ") Failed to set thread affinity" << std::endl << ex.what() << std::endl;
+		}
+	}
 
 	static int32_t GetCoreCount()
 	{
@@ -58,28 +74,28 @@ private:
 	}
 
 public:
-	inline static std::vector<int32_t> BackgroundCores = { 0, 1, 2, 3 };
+	inline static std::vector<int32_t> HouseKeepingCores = { 0, 1, 2, 3 };
 
 	inline static const int32_t CoreCount = GetCoreCount();
 
     static std::thread StartBackgroundThread(const std::string& name, const std::function<void()>& action)
     {
-        // The C++ equivalent of ManualResetEventSlim
-        std::promise<void> startedPromise;
-        std::future<void> startedFuture = startedPromise.get_future();
+        // As C#: the new thread raises a flag once pinned, and the starter spins on it with a yield.
+        std::atomic<int32_t> isStarted{ 0 };
 
         std::cout << "Starting background thread: " << name << std::endl;
 
-        std::thread thread([name, action, &startedPromise]()
+        std::thread thread([action, &isStarted]()
         {
-            PinCurrentThreadToCoreRange(BackgroundCores);
+            PinCurrentThreadToCoreRange(HouseKeepingCores);
             SetThreadPriorityNormal();
-            startedPromise.set_value();
+            isStarted.store(1, std::memory_order_release);
             action();
         });
         // Set the thread name natively (Linux limits thread names to 15 chars + null terminator)
         pthread_setname_np(thread.native_handle(), name.substr(0, 15).c_str());
-        startedFuture.wait();
+        while (isStarted.load(std::memory_order_acquire) == 0)
+            std::this_thread::yield();
 
         return thread;
     }
@@ -87,23 +103,20 @@ public:
     static void PinCurrentThreadToCoreRange(const std::vector<int32_t>& cores)
     {
         if (cores.empty())
-        {
-            throw std::invalid_argument("Cores vector cannot be empty.");
-        }
+            throw std::invalid_argument("Cores array cannot be null or empty. (Parameter 'cores')");
 
-        cpu_set_t cpuset;
-        CPU_ZERO(&cpuset);
+        uint64_t mask = 0;
 
+        // Every core is checked before any is applied.
         for (int32_t core : cores)
         {
-            CPU_SET(core, &cpuset);
+            if (core < 0 || core >= CoreCount)
+                throw std::out_of_range("Invalid core index: " + std::to_string(core) + " (Parameter 'cores')");
+
+            mask |= 1ULL << (core & 63);   // C#'s 1UL << core: the shift count is taken mod 64
         }
 
-        // Passing 0 as the first argument targets the calling thread
-        if (sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) != 0)
-        {
-            throw std::runtime_error("Failed to set thread affinity.");
-        }
+        ApplyAffinityMask(mask);
     }
 
 	static void BlockInterruptSignalsCurrentThread()
@@ -124,7 +137,6 @@ public:
 		}
 	}
 
-	inline static thread_local int32_t CurrentCoreId = -1;
 	static void PinCurrentThreadToCore(int32_t core)
 	{
 		if (core < 0 || core >= CoreCount)
@@ -132,17 +144,7 @@ public:
 			throw std::out_of_range("core");
 		}
 
-		cpu_set_t cpuset;
-		CPU_ZERO(&cpuset);
-		CPU_SET(core, &cpuset);
-
-		if (sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) != 0)
-		{
-			throw std::runtime_error("Failed to set affinity.");
-		}
-
-		CurrentCoreId = core;   // cache for hot-path reads; invariant once pinned
-
+		ApplyAffinityMask(1ULL << (core & 63));
 		BlockInterruptSignalsCurrentThread();
 		SetThreadPriorityCritical();
 	}
@@ -196,32 +198,31 @@ public:
 	}
 
 
+	// A failure is reported and the thread keeps its priority: the process goes on.
 	static void SetThreadPriorityCritical()
 	{
-        sched_param parameter;
-        parameter.sched_priority = s_fifoMaxPriority;
+		try
+		{
+			sched_param parameter{};
+			parameter.sched_priority = s_fifoMaxPriority;
 
-        if (sched_setscheduler(0, s_schedFifo, &parameter) != 0)
-        {
-            throw std::runtime_error("Failed to set SCHED_FIFO priority.");
-        }
+			if (sched_setscheduler(0, s_schedFifo, &parameter) != 0)
+				throw std::runtime_error("Failed to set SCHED_FIFO priority on Linux. Error: " + std::to_string(errno) + ". Ensure you are running as root or have CAP_SYS_NICE.");
+		}
+		catch (const std::exception& ex)
+		{
+			std::cout << "LowLatency::SetThreadPriorityCritical() Failed to set thread priority to critical" << std::endl << ex.what() << std::endl;
+		}
 	}
 
+	// Errors are ignored, as C#'s.
 	static void SetThreadPriorityNormal()
 	{
-        sched_param parameter;
-        parameter.sched_priority = s_threadPriorityNormal;
+		sched_param parameter{};
+		parameter.sched_priority = s_threadPriorityNormal;
 
-        if (sched_setscheduler(0, SCHED_OTHER, &parameter) != 0)
-        {
-            throw std::runtime_error("Failed to set SCHED_OTHER priority.");
-        }
+		sched_setscheduler(0, SCHED_OTHER, &parameter);
 	}
-
-    static int32_t GetCurrentCoreId()
-    {
-        return sched_getcpu();
-    }
 
     static std::string GetCurrentThreadName()
     {

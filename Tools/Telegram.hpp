@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +24,7 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <curl/curl.h>
 
@@ -42,8 +45,9 @@ namespace Tools
 	};
 
 	// <directoryPath>/Telegram/<channelName>.telegramconfig: one file per destination, named for its channel; the server's
-	// "Alert" is the only one read today. C# has it as Provider.Context.GetTelegramFilePath (Provider/Context.cs:197); it is
-	// here because nothing in C++ reads a Telegram config yet and Tools cannot see Provider.
+	// "Alert" is the only one read today. C# has it as Provider.Context.GetTelegramFilePath (Provider/Context.cs:197), and so
+	// does C++ (Provider::Context::GetTelegramFilePath); this copy is for ToolsTests, which links Tools alone and cannot
+	// include Provider.
 	inline std::filesystem::path GetTelegramFilePath(const std::filesystem::path& directoryPath, const std::string& channelName)
 	{
 		return directoryPath / "Telegram" / (channelName + ".telegramconfig");
@@ -170,7 +174,7 @@ namespace Tools
 		Telegram(Telegram&&) = delete;
 		Telegram& operator=(Telegram&&) = delete;
 
-		// C#'s Logger { get; set; }: where delivery failures go; none means the console.
+		// C#'s Logger { get; set; }: where delivery failures go; none means they are not reported (C#'s Logger?.Log).
 		Tools::Logger* GetLogger() const
 		{
 			std::lock_guard<std::mutex> lock(_state->LoggerMutex);
@@ -221,7 +225,7 @@ namespace Tools
 			}
 
 			_state->IsDisposed.store(true, std::memory_order_release);
-			// The owner's Logger may be gone once this returns; a thread still running reports to the console instead.
+			// The owner's Logger may be gone once this returns; a thread still running then reports nothing.
 			SetLogger(nullptr);
 		}
 
@@ -256,7 +260,9 @@ namespace Tools
 			return joined;
 		}
 
-		// C#'s object.ToString(): text as is, a type's own ToString(), otherwise its JSON.
+	public:
+		// C#'s object.ToString(): text as is, bool's "True"/"False", a number as C# prints it, a type's own ToString(),
+		// otherwise its JSON.
 		template <typename T>
 		static std::string ToText(T&& value)
 		{
@@ -266,12 +272,63 @@ namespace Tools
 				return std::forward<T>(value);
 			else if constexpr (std::is_convertible_v<V, std::string_view>)
 				return std::string(std::string_view(value));
+			else if constexpr (std::is_same_v<V, bool>)
+				return value ? "True" : "False";
+			else if constexpr (std::is_same_v<V, char>)
+				return std::string(1, value);
+			else if constexpr (std::is_integral_v<V>)
+				return std::to_string(value);
+			else if constexpr (std::is_floating_point_v<V>)
+				return FloatToText(value);
 			else if constexpr (requires { { value.ToString() } -> std::convertible_to<std::string>; })
 				return value.ToString();
 			else
 				return Tools::Json::SerializeToLine(value);
 		}
 
+		// C#'s double.ToString() and float.ToString() (.NET Core 3.0 and later, current culture en-US): the shortest digits that
+		// read back to the same value, in fixed notation unless the exponent is below -4 or at least 17 (9 for a float), then
+		// d[.ddd]E+XX with at least two exponent digits. "-0" keeps its sign; the infinities are the culture's "∞" and "-∞".
+		template <std::floating_point F>
+		static std::string FloatToText(F value)
+		{
+			if (std::isnan(value))
+				return "NaN";
+			if (std::isinf(value))
+				return value > 0 ? "\u221E" : "-\u221E";
+
+			char buffer[64];
+			const char* scientific = buffer;
+			const char* end = std::to_chars(buffer, buffer + sizeof(buffer), std::fabs(value), std::chars_format::scientific).ptr;
+			const char* e = std::find(scientific, end, 'e');
+			std::string digits(1, scientific[0]);
+			if (scientific + 1 < e && scientific[1] == '.')
+				digits.append(scientific + 2, e);
+			int exponent = 0;
+			std::from_chars(e + (e[1] == '+' ? 2 : 1), end, exponent);
+			while (digits.size() > 1 && digits.back() == '0')
+				digits.pop_back();
+
+			std::string text = std::signbit(value) ? "-" : "";
+			constexpr int maxExponent = std::same_as<F, float> ? 9 : 17;
+			if (exponent >= maxExponent || exponent < -4)
+			{
+				text += digits[0];
+				if (digits.size() > 1)
+					text += "." + digits.substr(1);
+				const std::string exponentDigits = std::to_string(std::abs(exponent));
+				text += std::string(exponent < 0 ? "E-" : "E+") + (exponentDigits.size() < 2 ? "0" : "") + exponentDigits;
+			}
+			else if (exponent < 0)
+				text += "0." + std::string(static_cast<size_t>(-exponent - 1), '0') + digits;
+			else if (static_cast<size_t>(exponent) + 1 >= digits.size())
+				text += digits + std::string(static_cast<size_t>(exponent) + 1 - digits.size(), '0');
+			else
+				text += digits.substr(0, static_cast<size_t>(exponent) + 1) + "." + digits.substr(static_cast<size_t>(exponent) + 1);
+			return text;
+		}
+
+	private:
 		template <typename... Args>
 		static void Log(State& state, Args&&... args)
 		{
@@ -319,13 +376,58 @@ namespace Tools
 			}
 		}
 
+	public:
+		// The bytes of the UTF-8 sequence its lead byte starts; 1 for a byte that starts none.
+		static size_t SequenceLength(unsigned char lead)
+		{
+			return lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+		}
+
+		// C#'s string.Length of UTF-8 text: one UTF-16 code unit per character, two for one past U+FFFF.
+		static int32_t Utf16Length(std::string_view text)
+		{
+			int32_t length = 0;
+			for (size_t i = 0; i < text.size(); i += SequenceLength(static_cast<unsigned char>(text[i])))
+				length += SequenceLength(static_cast<unsigned char>(text[i])) == 4 ? 2 : 1;
+			return length;
+		}
+
+		// C#'s split of an item longer than one message: MaxMessageLength UTF-16 code units a piece, the last piece the rest.
+		// Whole characters only: one past U+FFFF that would straddle the limit opens the next piece (C# would split its
+		// surrogate pair, which UTF-8 cannot carry).
+		static std::vector<std::string> Split(std::string_view item)
+		{
+			std::vector<std::string> pieces;
+			size_t index = 0;
+			while (index < item.size())
+			{
+				size_t end = index;
+				int32_t units = 0;
+				while (end < item.size())
+				{
+					const size_t length = SequenceLength(static_cast<unsigned char>(item[end]));
+					const int32_t characterUnits = length == 4 ? 2 : 1;
+					if (units + characterUnits > MaxMessageLength)
+						break;
+					units += characterUnits;
+					end = std::min(end + length, item.size());
+				}
+				pieces.emplace_back(item.substr(index, end - index));
+				index = end;
+			}
+			return pieces;
+		}
+
+	private:
 		static void AppendOrChunk(State& state, const std::string& baseAddress, std::string& builder, const std::string& item)
 		{
+			// Lengths in UTF-16 code units, as C#'s string.Length.
 			// Fits in one message: flush pending if it won't co-pack, then append whole — never split an item that didn't need it.
-			if (static_cast<int32_t>(item.size()) <= MaxMessageLength)
+			const int32_t itemLength = Utf16Length(item);
+			if (itemLength <= MaxMessageLength)
 			{
-				const int32_t sepLen = builder.empty() ? 0 : static_cast<int32_t>(Separator.size());
-				if (static_cast<int32_t>(builder.size()) + sepLen + static_cast<int32_t>(item.size()) > MaxMessageLength)
+				const int32_t sepLen = builder.empty() ? 0 : Utf16Length(Separator);
+				if (Utf16Length(builder) + sepLen + itemLength > MaxMessageLength)
 					Flush(state, baseAddress, builder);
 
 				if (!builder.empty())
@@ -336,13 +438,11 @@ namespace Tools
 
 			// Item exceeds a single Telegram message: flush pending, then split across N full-sized messages.
 			Flush(state, baseAddress, builder);
-			size_t idx = 0;
-			while (idx < item.size())
+			const std::vector<std::string> pieces = Split(item);
+			for (size_t i = 0; i < pieces.size(); i++)
 			{
-				const size_t take = std::min(item.size() - idx, static_cast<size_t>(MaxMessageLength));
-				builder.append(item, idx, take);
-				idx += take;
-				if (idx < item.size())
+				builder += pieces[i];
+				if (i + 1 < pieces.size())
 					Flush(state, baseAddress, builder);
 			}
 		}

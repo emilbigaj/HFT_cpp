@@ -5,6 +5,7 @@
 #include <compare>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <glaze/glaze.hpp>
 #include "Json.hpp"
 #include <string>
@@ -39,34 +40,27 @@ struct alignas(1) StringN
 		Set(s);
 	}
 
-	// Set content safely
+	// C# FixedString.Set: a string longer than the capacity throws (ArgumentException) and leaves the content as it was;
+	// one that fits is copied and the rest zeroed. A string of exactly N characters fills the buffer with no terminator.
 	void Set(const std::string& s)
 	{
 		if (s.length() > N)
-			throw std::runtime_error("String<" + std::to_string(N) + ">.Set can not fit " + s);
+			throw std::invalid_argument("FixedString<" + std::to_string(N) + ">.Set can not fit " + s);
 
 		std::memset(Chars, 0, N);
-		size_t len =
-			std::min(s.length(), N); // If exact fit, no null terminator at end?
-		// C# implementation: "s.Length > capacity ? capacity : s.Length"
-		// And then it zeros the rest.
-		// Note: If s.length() == N, the C# impl fills the WHOLE buffer with data.
-		// It does NOT enforce a null terminator if it fills the buffer.
-		// My previous C++ impl forced N-1.
-		// I will match the C# behavior: can fill completely.
-		std::memcpy(Chars, s.data(), len);
+		std::memcpy(Chars, s.data(), s.length());
 	}
 
+	// A null pointer is C#'s null string: the content is zeroed.
 	void Set(const char* s)
 	{
+		size_t len = s ? std::strlen(s) : 0;
+		if (len > N)
+			throw std::invalid_argument("FixedString<" + std::to_string(N) + ">.Set can not fit " + std::string(s));
+
 		std::memset(Chars, 0, N);
-		if (s)
-		{
-			size_t len = std::strlen(s);
-			if (len > N)
-				throw std::runtime_error("String<" + std::to_string(N) + ">.Set can not fit " + std::string(s));
+		if (len > 0)
 			std::memcpy(Chars, s, len);
-		}
 	}
 
 	// Conversion to std::string

@@ -28,7 +28,8 @@ namespace Tools
 
 		static constexpr uint64_t Pack(uint64_t epoch, TState state)
 		{
-			return (epoch << s_stateBits) | static_cast<uint64_t>(state);
+			// Through the byte, as C# BitCast<TState, byte>: a negative int8 state must not sign-extend into the epoch.
+			return (epoch << s_stateBits) | static_cast<uint64_t>(static_cast<uint8_t>(state));
 		}
 
 	public:

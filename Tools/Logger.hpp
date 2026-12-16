@@ -4,7 +4,10 @@
 // NOT ALLOWED ON THE HOT PATH
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +15,8 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -124,11 +129,14 @@ namespace Tools
 	private:
 		Tools::Timestamp _date = Tools::Timestamp::MinValue;
 		BlockingQueue<LogEntry> _logQueue;
-		std::thread _workerThread;
-		bool _started = false;
+		std::optional<std::thread> _workerThread;   // C# Thread? _workerThread: empty until Connect
 
-		std::atomic<bool> _finished{false}; // signalled when WriteLoop() exits
+		// C# ManualResetEvent _finished: set when WriteLoop() exits.
+		bool _finished = false;
+		std::mutex _finishedMutex;
+		std::condition_variable _finishedSignal;
 		std::atomic<int> _disposeCASLock{0};
+		std::shared_ptr<Tools::Application::ExitAction> _exitAction;
 
 	public:
 		explicit Logger(const std::filesystem::path& directoryPath) : DirectoryPath(directoryPath)
@@ -136,14 +144,16 @@ namespace Tools
 			std::filesystem::create_directories(DirectoryPath);
 
 			// int::min priority => disposed last (Application sorts descending by priority).
-			Tools::Application::AddExitAction("Dispose Logger " + DirectoryPath.string(),
+			_exitAction = Tools::Application::AddExitAction("Dispose Logger " + DirectoryPath.string(),
 				std::numeric_limits<int>::min(), [this]() { Dispose(); });
 
 			Connect();
 		}
 
+		// C# never frees a Logger (the exit action's delegate keeps it alive); C++ does, so the action must not outlive it.
 		~Logger()
 		{
+			_exitAction->Cancel();
 			Dispose();
 		}
 
@@ -169,8 +179,9 @@ namespace Tools
 
 			if (!_logQueue.Add(std::move(entry)))
 			{
-				// Queue closed (CompleteAdding called). Mirror C#'s catch-and-report.
-				std::cout << "Logger::Log() Exception, failed to log from source: " << source << std::endl;
+				// Queue closed (CompleteAdding called): C#'s BlockingCollection.Add throws, and Log reports it.
+				std::cout << "Logger::Log() Exception, failed to log:" << std::endl << entry.ToString() << std::endl
+						  << "The collection has been marked as complete with regards to additions." << std::endl;
 			}
 		}
 
@@ -186,21 +197,19 @@ namespace Tools
 
 			_logQueue.CompleteAdding();
 
-			if (_started)
+			if (!_workerThread)
+				return;
+
+			// C# while (!_finished.WaitOne(1000)): each wait ends as soon as the worker does.
 			{
-				while (!_finished.load(std::memory_order_acquire))
-				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-
-					if (!_finished.load(std::memory_order_acquire))
-						std::cout << "Logger::" << DirectoryPath.string()
-								  << " Waiting for logger to close and dispose." << std::endl;
-				}
-
-				// Unconditional join: block until the worker has fully exited (no detach -> no UB).
-				if (_workerThread.joinable())
-					_workerThread.join();
+				std::unique_lock<std::mutex> lock(_finishedMutex);
+				while (!_finishedSignal.wait_for(lock, std::chrono::milliseconds(1000), [this] { return _finished; }))
+					std::cout << "Logger::" << DirectoryPath.string() << " Waiting for logger to close and dispose." << std::endl;
 			}
+
+			// C# Join(1000): the worker has finished, so this returns at once; a std::thread must be joined before it is destroyed.
+			if (_workerThread->joinable())
+				_workerThread->join();
 		}
 
 	private:
@@ -241,10 +250,9 @@ namespace Tools
 
 		void Connect()
 		{
-			if (_started)
+			if (_workerThread)
 				return;
 
-			_started = true;
 			_workerThread = Tools::LowLatency::StartBackgroundThread(
 				"Logger " + DirectoryPath.string(), [this]() { WriteLoop(); });
 		}
@@ -277,11 +285,14 @@ namespace Tools
 
 							std::filesystem::create_directories(DirectoryPath);
 
-							stream = std::make_unique<std::ofstream>(
+							// Opened aside: after a failed open the stream stays null, as C#'s, so the next entry retries.
+							std::unique_ptr<std::ofstream> opened = std::make_unique<std::ofstream>(
 								GetFilePath(_date), std::ios::out | std::ios::app | std::ios::binary);
+							const int openError = errno;
 
-							if (!stream->is_open())
-								throw std::runtime_error("Logger: failed to open log file " + GetFilePath(_date).string());
+							if (!opened->is_open())
+								throw std::runtime_error(Tools::GetOpenFailureMessage(GetFilePath(_date).string(), openError));
+							stream = std::move(opened);
 						}
 
 						std::string line = entry.ToString();
@@ -297,6 +308,8 @@ namespace Tools
 					}
 					catch (const std::exception& ex)
 					{
+						// C# prints {ex.Message}, then {ex}
+						std::cout << "LOGGER ERROR: " << ex.what() << std::endl;
 						std::cout << "LOGGER ERROR: " << ex.what() << std::endl;
 
 						if (Exception)
@@ -310,7 +323,11 @@ namespace Tools
 			}
 
 			closeFile();
-			_finished.store(true, std::memory_order_release);
+			{
+				std::lock_guard<std::mutex> lock(_finishedMutex);
+				_finished = true;
+			}
+			_finishedSignal.notify_all();
 		}
 	};
 }

@@ -1329,3 +1329,52 @@ C# is the reference unless it is wrong; then C# changes first and C++ follows.
 - **Checked:** the debug build is clean, and ToolsTests, DataTests and ExecutionTests pass.
   - There's no C++ client process in production, so the client half is untested here.
   - The server half (CmeServer) is in ILink3's next battery.
+
+## 41. 2026-12-16: the full audit's Tools items ported (A19, A5, A22, A27 C++ side, A28)
+
+- **Application (rewritten as C#'s):**
+  - The signals are taken by a sigaction handler that only writes the signal's number to a close-on-exec pipe.
+    - A thread started during static initialisation, before main can pin anything, reads the pipe. It is reset to
+      SCHED_OTHER with the startup affinity, so the exit chain (CmeServer.Stop among it) never runs pinned.
+    - It prints C#'s text, runs `OnExit`, then re-raises the signal with its default action.
+    - Exit codes are C#'s with `Cancel = false`: 130 on SIGINT, 143 on SIGTERM, 129 on SIGHUP. SIGHUP is left alone under nohup.
+    - The signal mask is untouched, so children from posix_spawn and std::system block nothing (checked: SigBlk 0).
+    - A child forked without exec gets the default actions back.
+  - A second `OnExit` caller waits until the first caller's chain finishes (C#'s `s_exited`). `OnExit` returns void.
+  - `std::atexit` runs the chain on a normal return from main (C#'s ProcessExit). CME's `Server/Main.cpp` calls `OnExit`
+    after its wait loop, so `cmeServer` outlives its Stop.
+  - Equal priorities run in registration order (stable sort). `Cancel` drops the captured action. Texts and the name check as C#.
+  - The Clock's same-thread guard is gone, since no signal runs on the clock's thread any more.
+- **LowLatency:** failures to set affinity or priority print C#'s text and carry on; `PinCurrentThreadToCoreRange` validates
+  every core first (`Invalid core index: N (Parameter 'cores')`); `BackgroundCores` renamed `HouseKeepingCores`;
+  `CurrentCoreId` deleted; `StartBackgroundThread` spins on an atomic flag.
+- **Latency:** `ClientCallStack`/`ServerCallStack` deleted. A5: the flush passes `min(count, MaxRecords)`, as C# `dcf7ec0`. The
+  one-record `Flush` helper is inlined into `Record`, as C#.
+- **Bitset:** `AtomicSet`/`AtomicClear` are seq_cst. **AtomicEnum:** `Pack` casts through uint8_t.
+- **Logger:**
+  - The destructor cancels its exit action. `Dispose` waits on a condition variable and prints C#'s waiting line every second.
+  - A failed open is retried on the next entry. Failure texts as C#, including .NET's FileStream open message.
+- **Json:**
+  - Number errors as .NET's ("Unexpected token X when parsing double.", "'x' is an invalid start of a value.").
+  - A trailing comma is dropped only after a value.
+  - `NullIfThrows` writes null and sets `JsonError`, so `Serialize` throws "Serialization failed: ...".
+  - A28: `1e400` reads as infinity, as .NET's `GetDouble`; tests lock it in.
+- **Session:** `CME()` is 17:00 to 16:00 and closes for the weekend, as C#.
+- **Memory:**
+  - Texts and the `Memory.` prefix as C#; a bad length gives .NET's out-of-range text.
+  - `MutexFLock` renamed `MutexFlock`. Internals private.
+  - Lengths are still int32; A6 widens them next.
+- **String:** `Set` checks the length before it touches the string and throws C#'s text.
+- **SeqLock:** instance `AcquireLock`/`ReleaseLock` renamed `BeginWrite`/`EndWrite`. Removed, as C# has none:
+  `SingleSeqLockWriter`, `SeqPtr`, `SeqRef`, the strategy concept.
+- **Telegram:** lengths and the 4000 split in UTF-16 code units. `ToText` prints bools, integers and doubles as .NET does.
+- **Tools:**
+  - `Access` is uint8_t. `NextPowerOfTwo` as C#. `ReadAllText` strips a BOM. `IntEnum` deleted.
+  - `ReadLastLine` throws .NET's message for an existing file it can't open.
+- **Timestamp:**
+  - `Date` and `RoundUp` use `PositiveMod`, as C#; they differed for negative timestamps.
+  - `Duration::FromString` parses C#'s default format strictly, with C#'s error texts; 42 cases come from C#'s own output.
+- **Checked:**
+  - The debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME builds in a scratch copy.
+  - A scratch program ran SIGTERM, SIGINT and SIGHUP; nohup; a normal return; two concurrent `OnExit` calls; and SIGTERM with a
+    pinned SCHED_FIFO main. Every exit code and order was as above.

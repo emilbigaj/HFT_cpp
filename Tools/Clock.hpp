@@ -73,7 +73,6 @@ namespace Tools
 		static inline Tools::Timestamp s_end = Tools::Timestamp::MaxValue;
 
 		static inline std::mutex s_lock;
-		static inline std::atomic<std::thread::id> s_runningThreadId{};
 
 		static inline std::atomic<double> s_simulationSpeed{ std::numeric_limits<double>::max() };
 		static inline int64_t s_anchorWallTicks = 0;
@@ -95,9 +94,6 @@ namespace Tools
 			Application::AddExitAction("Stop Clock", INT_MAX, []()
 			{
 				Stop();
-				// A signal handled on the clock's own thread would otherwise wait on itself forever.
-				if (s_runningThreadId.load() == std::this_thread::get_id())
-					return;
 				while (IsRunning())
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			});
@@ -133,7 +129,7 @@ namespace Tools
 			Reminder reminder;
 			while (s_reminders.TryPeek(priority, reminder) && reminder.Timestamp <= now)
 			{
-				// C# TryDequeue: a TryRemoveReminder between the peek and here could pop a reminder not yet due.
+				// Peek and pop under one lock: a TryRemoveReminder between them must not make the next, not-yet-due reminder run early.
 				if (s_reminders.TryDequeueIfAtMost(now, priority, reminder))
 				{
 					try
@@ -312,8 +308,6 @@ namespace Tools
 				if (s_isRunning)
 					throw std::logic_error("Clock already running.");
 
-				// Before s_isRunning, so a signal handled on this thread never sees a running clock with a stale id.
-				s_runningThreadId = std::this_thread::get_id();
 				s_isRunning = true;
 			}
 
@@ -337,7 +331,8 @@ namespace Tools
 			}
 			catch (...)
 			{
-				// C# leaves IsRunning set when a throw skips the Run* epilogue; the "Stop Clock" exit action would then wait forever.
+				// C#'s finally: however Start exits (a Started or Exception handler that throws skips the Run* epilogue), or the
+				// "Stop Clock" exit action waits forever.
 				s_isRunning = false;
 				Stopped.Invoke(UtcNow());
 				throw;

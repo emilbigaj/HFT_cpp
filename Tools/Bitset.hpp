@@ -81,13 +81,13 @@ namespace Tools
         void AtomicSet(int32_t index)
         {
             uint64_t mask = Bit(index);
-            std::atomic_ref<uint64_t>(_bits).fetch_or(mask, std::memory_order_release);
+            std::atomic_ref<uint64_t>(_bits).fetch_or(mask, std::memory_order_seq_cst);   // C# Interlocked.Or: a full fence
         }
 
         void AtomicClear(int32_t index)
         {
             uint64_t mask = ~Bit(index);
-            std::atomic_ref<uint64_t>(_bits).fetch_and(mask, std::memory_order_release);
+            std::atomic_ref<uint64_t>(_bits).fetch_and(mask, std::memory_order_seq_cst);   // C# Interlocked.And: a full fence
         }
 
         void Set(int32_t index)

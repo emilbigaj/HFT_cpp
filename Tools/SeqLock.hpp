@@ -4,7 +4,6 @@
 #include <cstdint>
 #include <cassert>
 #include <immintrin.h> // _mm_pause
-#include <concepts>
 
 // CRITICAL: This optimized implementation relies on the x86-64 TSO memory model.
 #if !defined(__x86_64__) && !defined(_M_X64)
@@ -81,18 +80,10 @@ namespace Tools
 	};
 
 	// ===============================================================
-	// Concepts & RAII
+	// RAII: LockType's static AcquireLock and ReleaseLock on a sequence
 	// ===============================================================
 
-	template<typename T>
-	concept SeqLockStrategy = requires(T t, std::atomic<uint64_t>* ptr)
-	{
-		// Enforce static methods matching the signature
-		{ T::AcquireLock(ptr) } -> std::same_as<void>;
-		{ T::ReleaseLock(ptr) } -> std::same_as<void>;
-	};
-
-	template <SeqLockStrategy LockType>
+	template <typename LockType>
 	class RAIILock final
 	{
 		std::atomic<uint64_t>* _seqPtr;
@@ -116,62 +107,6 @@ namespace Tools
 	};
 
 	// ===============================================================
-	// Single Writer (Fastest, No CAS)
-	// Removed inheritance to eliminate vtable overhead.
-	// ===============================================================
-	class SingleSeqLockWriter final
-	{
-		// Padded to prevent False Sharing. 
-		alignas(64) std::atomic<uint64_t> _sequence{ 0 };
-
-	public:
-		[[nodiscard]] const std::atomic<uint64_t>& SeqRef() const
-		{
-			return _sequence;
-		}
-		
-		[[nodiscard]] std::atomic<uint64_t>* SeqPtr()
-		{
-			return &_sequence;
-		}
-
-		// Instance wrappers for ease of use
-		void AcquireLock() { AcquireLock(&_sequence); }
-		void ReleaseLock() { ReleaseLock(&_sequence); }
-		void Reset() { Reset(&_sequence); }
-
-		// ---------- Static Implementation (Used by RAII) ----------
-
-        ALWAYS_INLINE static void AcquireLock(std::atomic<uint64_t>* seqPtr)
-        {
-            // 1. Read relaxed (we own the lock, no contention expected).
-            uint64_t currentSeq = seqPtr->load(std::memory_order_relaxed);
-
-            // 2. Write Odd (Relaxed).
-            seqPtr->store(currentSeq + 1UL, std::memory_order_relaxed);
-
-            // 3. Acquire-Release Fence.
-            // Enforces a strict bidirectional Store-Store barrier for the compiler.
-            // On x86-64, this compiles to nothing but prevents compiler reordering.
-            std::atomic_thread_fence(std::memory_order_acq_rel);
-        }
-
-		ALWAYS_INLINE static void ReleaseLock(std::atomic<uint64_t>* seqPtr)
-		{
-			uint64_t currentSeq = seqPtr->load(std::memory_order_relaxed);
-			
-			// Store Even (Release).
-			// Ensures all payload writes are committed before we mark as valid.
-			seqPtr->store(currentSeq + 1UL, std::memory_order_release);
-		}
-
-		ALWAYS_INLINE static void Reset(std::atomic<uint64_t>* sequencePtr)
-		{
-			sequencePtr->store(0UL, std::memory_order_release);
-		}
-	};
-
-	// ===============================================================
 	// Multi Writer (CAS-protected)
 	// ===============================================================
 	class MultiSeqLockWriter final
@@ -179,11 +114,9 @@ namespace Tools
 		alignas(64) std::atomic<uint64_t> _sequence{ 0 };
 
 	public:
-		[[nodiscard]] const std::atomic<uint64_t>& SeqRef() const { return _sequence; }
-		[[nodiscard]] std::atomic<uint64_t>* SeqPtr() { return &_sequence; }
-
-		void AcquireLock() { AcquireLock(&_sequence); }
-		void ReleaseLock() { ReleaseLock(&_sequence); }
+		// Instance API, as C#'s ISeqLockWriter
+		void BeginWrite() { AcquireLock(&_sequence); }
+		void EndWrite() { ReleaseLock(&_sequence); }
 		void Reset() { Reset(&_sequence); }
 
 		// ---------- Static Implementation ----------

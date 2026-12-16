@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The full audit's Tools items; signals run the exit chain on an unpinned thread (report 2026-10-12 §41)
+
+- `Tools/Application.hpp`: a signal writes to a pipe. A thread started before main reads it, runs the exit chain unpinned at
+  SCHED_OTHER, then re-raises the signal: 130 on Ctrl+C, 143 on SIGTERM, as C#. A second OnExit caller waits for the chain;
+  a normal return from main runs it too (atexit).
+- `Tools/Latency.hpp`: the flush is clamped to MaxRecords; past 1024 nested probes it used to read past the buffer.
+- LowLatency, Logger, Json, Session (CME hours), Memory, String, SeqLock, Telegram, Tools, Timestamp: texts and behaviour as C#.
+- **Breaks:** CmeServer's exit code on Ctrl+C becomes 130 (was 2). `OnExit` returns void. CME's `Server/Main.cpp` must call
+  `OnExit()` after its wait loop (ILink3 has). Renamed: `MutexFLock` is `MutexFlock`, `BackgroundCores` is `HouseKeepingCores`.
+
+---
+
 ## A refused allocation is answered, and the client throws (C# `2af2b39`, P89; report 2026-10-12 §40)
 
 - `Provider/Server.hpp`: a failed AllocateInstrument or AllocatePosition gets the request back with InstrumentId -1, then the

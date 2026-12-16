@@ -11,42 +11,6 @@
 
 namespace Tools
 {
-	enum class ClientCallStack : int32_t
-	{
-		ClientRead = 0,
-		ClientPublish = 1,
-		AlgoExecute = 2,
-		AlgoTarget = 3,
-		ClientSend = 4,
-		ClientCreate = 5,
-		ClientAmend = 6,
-		ClientValidate = 7,
-		ClientWrite = 8,
-		Count = 9
-	};
-
-    enum class ServerCallStack : int32_t
-	{
-		ServerReadSocket = 0,
-        ServerParseMBP = 1,
-		ServerWriteMBP = 2,
-		ServerParseMBO = 3,
-		ServerWriteMBO = 4,
-		ServerParseTrade = 5,
-		ServerWriteTrade = 6,
-		ServerParseOrderTarget = 7,
-		ServerWriteOrderTarget = 8,
-		ServerParseOrderState = 9,
-        ServerWriteOrderState = 10,
-		ServerLog = 11,
-		ExchangeToNicMBP = 12,
-		ExchangeToNicOrderState = 12,
-		ExchangeToExchange = 13,
-		NicToSend = 14,
-		NicToNic = 15,
-		Count = 16
-	};
-
 	struct LatencyRecord
 	{
 		int32_t CallId;
@@ -93,21 +57,11 @@ namespace Tools
 		{
 			if (OnFlush && s_count > 0)
 			{
-				OnFlush(std::span<const LatencyRecord>(s_records.data(), static_cast<size_t>(s_count)));
+				OnFlush(std::span<const LatencyRecord>(s_records.data(), static_cast<size_t>(std::min(s_count, MaxRecords))));   // Why min: probes past MaxRecords were counted but not stored
 			}
 
 			s_count = 0;
 			s_currentParentIndex = -1;
-		}
-
-		// Write a single record straight to OnFlush as its own span, independent of the thread-local
-		// buffer and its parent/child accounting. Used by RecordDuration for standalone timings.
-		static void Flush(const LatencyRecord& record)
-		{
-			if (OnFlush)
-			{
-				OnFlush(std::span<const LatencyRecord>(&record, 1));
-			}
 		}
 
 	public:
@@ -164,7 +118,7 @@ namespace Tools
 			record.StartTicks = GetTimestamp();
 			record.ChildrenTicks = 0;
 			record.TotalTicks = duration.TotalNanoseconds;
-			Flush(record);
+			OnFlush(std::span<const LatencyRecord>(&record, 1));
 		}
 
 		void Cancel() noexcept

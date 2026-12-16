@@ -8,6 +8,11 @@
 #include "TelegramTests.hpp"
 #include "DateTime.hpp"
 #include "Tools.hpp"
+#include "Application.hpp"
+#include "AtomicEnum.hpp"
+#include "LowLatency.hpp"
+#include "Session.hpp"
+#include "Telegram.hpp"
 
 #include <bit>
 #include <cmath>
@@ -22,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <sched.h>
 
 // Clock is process-global and Stop() is permanent (C# never clears IsStopping), so the cases run as one
 // sequence with the handlers registered once and the Stop() case last.
@@ -453,6 +459,223 @@ static bool TestCSharpAlignment()
     return ok;
 }
 
+template <typename F>
+static std::string ThrownMessage(F&& f)
+{
+    try { f(); }
+    catch (const std::exception& exception) { return exception.what(); }
+    return "(no throw)";
+}
+
+// A write-only member whose getter throws, as Data's Symbology on a header that names no instrument.
+struct ThrowingGetterRow
+{
+    int32_t Id = 1;
+    bool IsBad = true;
+    int32_t Value() const
+    {
+        if (IsBad)
+            throw std::runtime_error("bad getter");
+        return 2;
+    }
+
+    struct glaze
+    {
+        using T = ThrowingGetterRow;
+        static constexpr auto value = glz::object("Id", &T::Id, "Value", glz::custom<glz::skip{}, Tools::NullIfThrows<&T::Value>>);
+    };
+};
+
+enum class SignedState : int8_t { Negative = -1, Zero = 0, Positive = 1 };
+
+// The Tools alignment of 2026-12-16 (C# e2f1753). The exit chain runs here, once for the process: call it last.
+static bool TestToolsAlignment()
+{
+    bool ok = true;
+    auto check = [&](bool condition, const std::string& what) { if (!condition) { std::cout << "FAIL: " << what << std::endl; ok = false; } };
+
+    // 2: every core is checked before any is applied
+    {
+        cpu_set_t before, after;
+        sched_getaffinity(0, sizeof(before), &before);
+        check(ThrownMessage([] { Tools::LowLatency::PinCurrentThreadToCoreRange({ -1 }); }) == "Invalid core index: -1 (Parameter 'cores')", "core -1 refused");
+        const int32_t past = Tools::LowLatency::CoreCount;
+        check(ThrownMessage([past] { Tools::LowLatency::PinCurrentThreadToCoreRange({ 0, past }); }) == "Invalid core index: " + std::to_string(past) + " (Parameter 'cores')", "core past CoreCount refused");
+        sched_getaffinity(0, sizeof(after), &after);
+        check(CPU_EQUAL(&before, &after), "a refused core list changes no affinity");
+        check(ThrownMessage([] { Tools::LowLatency::PinCurrentThreadToCoreRange({}); }) == "Cores array cannot be null or empty. (Parameter 'cores')", "empty core list refused");
+    }
+
+    // 3: AtomicSet / AtomicClear from several threads
+    {
+        Tools::Bitset64 bits;
+        std::vector<std::thread> threads;
+        for (int32_t t = 0; t < 4; t++)
+            threads.emplace_back([&bits, t] { for (int32_t i = t; i < 64; i += 4) bits.AtomicSet(i); });
+        for (std::thread& thread : threads)
+            thread.join();
+        check(bits.Raw() == ~0ULL, "AtomicSet from four threads sets every bit");
+        threads.clear();
+        for (int32_t t = 0; t < 4; t++)
+            threads.emplace_back([&bits, t] { for (int32_t i = t; i < 64; i += 8) bits.AtomicClear(i); });
+        for (std::thread& thread : threads)
+            thread.join();
+        check(bits.Raw() == 0xF0F0F0F0F0F0F0F0ULL, "AtomicClear from four threads clears its bits only");
+    }
+
+    // 4: a negative int8 state stays in the low byte
+    {
+        Tools::AtomicEnum<SignedState> state(SignedState::Negative);
+        check(state.State() == SignedState::Negative && state.Epoch() == 0 && state.Load().Word == 0xFF, "AtomicEnum packs -1 as 0xFF");
+        state.Store(SignedState::Negative);
+        check(state.State() == SignedState::Negative && state.Epoch() == 1, "AtomicEnum Store keeps a negative state");
+    }
+
+    // 8: C#'s token kinds, and a comma with no value before it is an error
+    check(ThrownMessage([] { Tools::Json::Deserialize<CaseRow>("{\"Price\":true}"); }).find("Unexpected token True when parsing double.") != std::string::npos, "double from true");
+    check(ThrownMessage([] { Tools::Json::Deserialize<CaseRow>("{\"Price\":[]}"); }).find("Unexpected token StartArray when parsing double.") != std::string::npos, "double from []");
+    check(ThrownMessage([] { Tools::Json::Deserialize<CaseRow>("{\"Price\":{}}"); }).find("Unexpected token StartObject when parsing double.") != std::string::npos, "double from {}");
+    check(Throws([] { Tools::Json::Deserialize<std::vector<int>>("[,]"); }), "[,] throws");
+    check(Throws([] { Tools::Json::Deserialize<CaseRow>("{,}"); }), "{,} throws");
+    check(Throws([] { Tools::Json::Deserialize<std::vector<int>>("[1,,]"); }), "[1,,] throws");
+    check(Tools::Json::Deserialize<std::vector<int>>("[1 , /* c */ ]") == std::vector<int>{ 1 }, "a trailing comma after a value is dropped");
+    check(Tools::Json::Deserialize<CaseRow>("{\"Price\":1.5,}").Price == 1.5, "a trailing comma in an object is dropped");
+    // C (checked against .NET 10): a JSON number past double's range reads as an infinity, as Utf8JsonReader.GetDouble gives it; no throw
+    check(Tools::Json::Deserialize<CaseRow>("{\"Price\":1e400}").Price == std::numeric_limits<double>::infinity(), "1e400 reads as Infinity, as C#");
+    check(Tools::Json::Deserialize<CaseRow>("{\"Price\":-1e400}").Price == -std::numeric_limits<double>::infinity(), "-1e400 reads as -Infinity, as C#");
+    check(Tools::Json::Deserialize<CaseRow>("{\"Price\":1e-400}").Price == 0.0, "1e-400 reads as 0, as C#");
+
+    // C: a getter that throws makes Serialize throw, as C#'s
+    check(ThrownMessage([] { Tools::Json::Serialize(ThrowingGetterRow{}); }) == "Serialization failed: bad getter", "Serialize throws a getter's exception");
+    check(ThrownMessage([] { Tools::Json::SerializeToLine(ThrowingGetterRow{}); }) == "Serialization failed: bad getter", "SerializeToLine throws a getter's exception");
+    check(Tools::Json::SerializeToLine(ThrowingGetterRow{ .Id = 1, .IsBad = false }) == "{\"Id\":1,\"Value\":2}", "a getter that does not throw is written");
+
+    // 9: CME's hours: Sunday 17:00 to Friday 16:00 Chicago, closed 16:00-17:00 each day
+    check(Tools::Session::CME().Contains(Tools::Timestamp(2026, 12, 15, 15, 0, 0)), "CME open on Tuesday 2026-12-15 15:00 UTC");
+    check(!Tools::Session::CME().Contains(Tools::Timestamp(2026, 12, 19, 15, 0, 0)), "CME closed on Saturday 2026-12-19 15:00 UTC");
+    check(!Tools::Session::CME().Contains(Tools::Timestamp(2026, 12, 15, 22, 30, 0)), "CME closed on Tuesday 16:30 Chicago");
+
+    // 11: a string too long throws C#'s text and leaves the content
+    {
+        Tools::String4 s("abc");
+        check(ThrownMessage([&s] { s.Set(std::string("abcde")); }) == "FixedString<4>.Set can not fit abcde", "Set(std::string) text");
+        check(ThrownMessage([&s] { s.Set("vwxyz"); }) == "FixedString<4>.Set can not fit vwxyz", "Set(const char*) text");
+        check(s.ToString() == "abc", "a failed Set leaves the content");
+        s.Set(static_cast<const char*>(nullptr));
+        check(s.ToString().empty(), "Set(nullptr) clears");
+        s.Set("wxyz");
+        check(s.ToString() == "wxyz", "Set of exactly N characters");
+    }
+
+    // 13: 4000 UTF-16 code units a message, never inside a UTF-8 sequence
+    {
+        const std::string euro = "\xE2\x82\xAC";   // U+20AC: 3 bytes, 1 code unit
+        const std::string grin = "\xF0\x9F\x98\x80";   // U+1F600: 4 bytes, 2 code units
+        std::string euros;
+        for (int32_t i = 0; i < 4001; i++)
+            euros += euro;
+        check(Tools::Telegram::Utf16Length(euros) == 4001 && Tools::Telegram::Utf16Length(grin) == 2, "Utf16Length");
+        std::vector<std::string> pieces = Tools::Telegram::Split(euros);
+        check(pieces.size() == 2 && pieces[0].size() == 4000 * 3 && pieces[1] == euro, "4001 euros split as 4000 + 1");
+        std::string straddle = std::string(3999, 'a') + grin + "b";
+        pieces = Tools::Telegram::Split(straddle);
+        check(pieces.size() == 2 && pieces[0] == std::string(3999, 'a') && pieces[1] == grin + "b", "a surrogate pair at the limit opens the next piece");
+        check(Tools::Telegram::Split(std::string(4000, 'x')).size() == 1 && Tools::Telegram::Split(std::string(8001, 'x')).size() == 3, "ASCII pieces");
+        check(Tools::Telegram::ToText(true) == "True" && Tools::Telegram::ToText(false) == "False", "bool as C#");
+        check(Tools::Telegram::ToText(42) == "42" && Tools::Telegram::ToText(int64_t(-7)) == "-7" && Tools::Telegram::ToText('x') == "x", "integers as C#");
+        // Expected: C# (.NET 10, en-US) double.ToString() and float.ToString() of the same values
+        const std::vector<std::pair<double, std::string>> doubles = {
+            { 1.5, "1.5" }, { 0.1, "0.1" }, { 1e14, "100000000000000" }, { 1e16, "10000000000000000" }, { 1e17, "1E+17" },
+            { 123456789012345680.0, "1.2345678901234568E+17" }, { 1234567890123456.7, "1234567890123456.8" }, { 0.0001, "0.0001" },
+            { 0.00001, "1E-05" }, { 1.25e-5, "1.25E-05" }, { -1.5e-7, "-1.5E-07" }, { -0.0, "-0" }, { 3.0, "3" }, { 1.0 / 3, "0.3333333333333333" },
+            { 2.5e-300, "2.5E-300" }, { 5e-324, "5E-324" }, { std::numeric_limits<double>::max(), "1.7976931348623157E+308" },
+            { std::nan(""), "NaN" }, { std::numeric_limits<double>::infinity(), "\xE2\x88\x9E" }, { -std::numeric_limits<double>::infinity(), "-\xE2\x88\x9E" } };
+        for (const auto& [value, expected] : doubles)
+            check(Tools::Telegram::ToText(value) == expected, "double " + expected + " gave " + Tools::Telegram::ToText(value));
+        const std::vector<std::pair<float, std::string>> floats = {
+            { 1.5f, "1.5" }, { 1e7f, "10000000" }, { 123456789.0f, "123456790" }, { 1e9f, "1E+09" }, { 0.1f, "0.1" }, { 1e-5f, "1E-05" },
+            { 0.00012f, "0.00012" }, { std::numeric_limits<float>::max(), "3.4028235E+38" } };
+        for (const auto& [value, expected] : floats)
+            check(Tools::Telegram::ToText(value) == expected, "float " + expected + " gave " + Tools::Telegram::ToText(value));
+    }
+
+    // 14: NextPowerOfTwo as C#; ReadAllText drops a BOM
+    {
+        const std::vector<std::pair<int32_t, int32_t>> powers = { { std::numeric_limits<int32_t>::min(), 1 }, { -5, 1 }, { 0, 1 }, { 1, 1 }, { 2, 2 }, { 3, 4 }, { 5, 8 },
+            { 1024, 1024 }, { 1025, 2048 }, { 0x40000000, 0x40000000 }, { 0x40000001, 0x40000000 }, { std::numeric_limits<int32_t>::max(), 0x40000000 } };
+        for (const auto& [value, expected] : powers)
+            check(Tools::NextPowerOfTwo(value) == expected, "NextPowerOfTwo(" + std::to_string(value) + ") gave " + std::to_string(Tools::NextPowerOfTwo(value)));
+
+        std::filesystem::path directory = std::filesystem::temp_directory_path() / ("ToolsTests.Alignment." + std::to_string(::getpid()));
+        std::filesystem::create_directories(directory);
+        auto write = [&](const std::string& name, const std::string& content)
+        {
+            std::ofstream(directory / name, std::ios::binary) << content;
+            return directory / name;
+        };
+        check(Tools::ReadAllText(write("bom", "\xEF\xBB\xBF{}")) == "{}", "ReadAllText drops a BOM");
+        check(Tools::ReadAllText(write("plain", "{}")) == "{}", "ReadAllText without a BOM");
+        check(Tools::ReadAllText(write("inner", "a\xEF\xBB\xBF")) == "a\xEF\xBB\xBF", "ReadAllText keeps a BOM that is not first");
+
+        // A: ReadLastLine: null for a missing file or a folder; an existing file it cannot open throws
+        check(!Tools::ReadLastLine(directory.string()).has_value(), "ReadLastLine of a folder");
+        std::filesystem::path locked = write("locked", "a\n");
+        std::filesystem::permissions(locked, std::filesystem::perms::none);
+        check(ThrownMessage([&locked] { Tools::ReadLastLine(locked.string()); }) == "Access to the path '" + locked.string() + "' is denied.", "ReadLastLine of an unreadable file throws");
+        std::filesystem::permissions(locked, std::filesystem::perms::owner_all);
+        std::filesystem::remove_all(directory);
+    }
+
+    // D: Duration.FromString as C#'s (expected: C# Duration.FromString of the same text, .NET 10)
+    {
+        const std::vector<std::pair<std::string, int64_t>> valid = {
+            { "0.00:00:00", 0 }, { "1.02:03:04", 93784000000000 }, { "1.02:03:04.5", 93784500000000 }, { "1.02:03:04.123_456_789", 93784123456789 },
+            { "-1.02:03:04.000_000_001", -93784000000001 }, { "1.23:59:59", 172799000000000 }, { "01.00:00:01", 86401000000000 },
+            { " 1.00:00:01 ", 86401000000000 }, { "\xC2\xA0" "1.00:00:01", 86401000000000 }, { "1.00:00:01.", 86401000000000 },
+            { "1.00:00:01.1234567891", 86401123456789 }, { "1_0.00:00:01", 864001000000000 }, { "00000001.00:00:00", 86400000000000 },
+            { "10675199.02:48:05", -477580800 }, { "10675199.02:48:05.999999999", 522419199 }, { "1.00:00:01.99999999999", 86401999999999 } };
+        for (const auto& [text, nanoseconds] : valid)
+        {
+            std::string got;
+            try { got = std::to_string(Tools::Duration::FromString(text).TotalNanoseconds); } catch (const std::exception& e) { got = e.what(); }
+            check(got == std::to_string(nanoseconds), "Duration.FromString(" + text + ") gave " + got);
+        }
+        const std::vector<std::string> mismatched = { "0.1:2:3", "1x.00:00:01", "1.00:00:01x", "00:00:01", "1.24:00:00", "1.00:60:00", "1.00:00:60",
+            "12345678.00:00:00", "123456789.00:00:00", "10675200.00:00:00", "+1.00:00:00", "1. 00:00:01", "--1.00:00:01", "-", "1.0:00:01",
+            "1.000:00:01", "1.00:00:1", "1.00:00", "5.3", "1.00:00:01:02", "000000001.00:00:00", "10675199.02:48:06", "\xEF\xBC\x91.00:00:00" };
+        for (const std::string& text : mismatched)
+            check(ThrownMessage([&text] { Tools::Duration::FromString(text); }) == "Duration '" + text + "' does not match format '-d.hh:mm:ss.fff_fff_fff'", "Duration.FromString(" + text + ") refused");
+        for (const std::string text : { "1.00:00:01.12a", "1.00:00:01.-1", "1.00:00:01.+5" })
+            check(ThrownMessage([&text] { Tools::Duration::FromString(text); }) == "Invalid fractional nanoseconds", "Duration.FromString(" + text + ") fraction refused");
+        check(ThrownMessage([] { Tools::Duration::FromString(""); }) == "Invalid duration string", "Duration.FromString empty");
+        Tools::Duration duration = Tools::Duration::FromSeconds(int64_t(93784)) + Tools::Duration::FromNanoseconds(123456789);
+        check(Tools::Duration::FromString(duration.ToString()) == duration, "Duration round trip");
+    }
+
+    // 1: the name check; equal priorities run in registration order; a cancelled action is released and skipped
+    {
+        check(ThrownMessage([] { Tools::Application::AddExitAction(" \t", [] {}); }) == "Name cannot be null or whitespace. (Parameter 'name')", "white space name refused");
+        check(Throws([] { Tools::Application::AddExitAction("\xC2\xA0", [] {}); }), "a no-break space name refused (IsNullOrWhiteSpace)");
+        std::vector<std::string> ran;
+        std::shared_ptr<int> captured = std::make_shared<int>(0);
+        for (const char* name : { "a", "b", "c", "d", "e" })
+            Tools::Application::AddExitAction(name, 5, [&ran, name] { ran.push_back(name); });
+        Tools::Application::AddExitAction("first", 6, [&ran] { ran.push_back("first"); });
+        std::shared_ptr<Tools::Application::ExitAction> cancelled = Tools::Application::AddExitAction("cancelled", 5, [&ran, captured] { ran.push_back("cancelled"); });
+        Tools::Application::AddExitAction("last", -1, [&ran] { ran.push_back("last"); });
+        cancelled->Cancel();
+        check(cancelled->IsCancelled() && captured.use_count() == 1, "Cancel releases the action");
+        check(!Tools::Application::IsExiting(), "not exiting before OnExit");
+        Tools::Application::OnExit();
+        check(Tools::Application::IsExiting(), "exiting after OnExit");
+        check(ran == std::vector<std::string>{ "first", "a", "b", "c", "d", "e", "last" }, "exit actions by priority, then registration order");
+        Tools::Application::OnExit();
+        check(ran.size() == 7, "a second OnExit runs nothing");
+    }
+
+    return ok;
+}
+
 int main()
 {
     auto now = Tools::Timestamp::UtcNow();
@@ -524,6 +747,9 @@ int main()
         return 1;
 
     if (!TestClock())
+        return 1;
+
+    if (!TestToolsAlignment())
         return 1;
 
     std::cout << "ToolsTests passed." << std::endl;

@@ -8,8 +8,9 @@
 
 namespace Tools
 {
-    // The part of C# Tools/Session.cs that C++ uses: a session's time zone, to turn a UTC timestamp into the
-    // session's local time. C# names the CME zone by its Windows id "Central Standard Time"; it is America/Chicago.
+    // The part of C# Tools/Session.cs that C++ uses: a session's time zone, hours and weekend close, to turn a UTC timestamp
+    // into the session's local time and tell whether the session is open. C# names the CME zone by its Windows id
+    // "Central Standard Time"; it is America/Chicago.
     struct Session
     {
         std::string Name;
@@ -20,7 +21,7 @@ namespace Tools
 
         static const Session& CME()
         {
-            static const Session s_cme{ "CME", std::chrono::locate_zone("America/Chicago") };
+            static const Session s_cme{ "CME", std::chrono::locate_zone("America/Chicago"), TimeSpan::FromHours(17), TimeSpan::FromHours(16), true };
             return s_cme;
         }
 

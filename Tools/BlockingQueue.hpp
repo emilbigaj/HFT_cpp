@@ -19,8 +19,9 @@ namespace Tools
 		bool _completed = false;
 
 	public:
-		// Returns false if adding has been completed (mirrors BlockingCollection throwing on Add).
-		bool Add(T item)
+		// Returns false if adding has been completed (mirrors BlockingCollection throwing on Add); the item is then
+		// left untouched, so the caller can still report it (C# Logger.Log prints the entry it failed to add).
+		bool Add(T&& item)
 		{
 			{
 				std::lock_guard<std::mutex> lock(_mutex);
@@ -30,6 +31,12 @@ namespace Tools
 			}
 			_cv.notify_one();
 			return true;
+		}
+
+		bool Add(const T& item)
+		{
+			T copy(item);
+			return Add(std::move(copy));
 		}
 
 		void CompleteAdding()

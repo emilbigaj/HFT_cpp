@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <format>
+#include <limits>
+#include <string_view>
 
 #include <cstdio>
 #include <stdexcept>
@@ -43,8 +45,12 @@ namespace Tools
 
         // Constructors
         Duration() : TotalNanoseconds(0) { }
+
+    private:
+        // As C#'s private Duration(long): from outside, a count of nanoseconds becomes a Duration through FromNanoseconds.
         explicit Duration(int64_t nanoseconds) : TotalNanoseconds(nanoseconds) { }
 
+    public:
         // Factories (Integer)
         [[nodiscard]] static Duration FromNanoseconds(int64_t ns) { return Duration(ns); }
         [[nodiscard]] static Duration FromMicroseconds(int64_t us) { return Duration(us * Nanoseconds::PerMicrosecond); }
@@ -154,50 +160,90 @@ namespace Tools
                 sub % 1'000);
         }
 
-        // Parse a duration. Format uses chrono specifiers plus a `%d` days-prefix extension:
-        //   %d  days  (only valid as "%d." prefix; consumes digits up to the first '.')
-        //   %H  hours, %M  minutes, %S  seconds (fractional auto-handled to target precision)
-        // A leading '-' in the format is the optional-sign placeholder; a leading '-' in the
-        // input is a literal sign that negates the result. Underscores in input are stripped
-        // (canonical grouping); leading/trailing whitespace is trimmed.
-        static Duration FromString(const std::string& input, const std::string& format = "-%d.%H:%M:%S")
+        // C# Duration.FromString: "[-]d.hh:mm:ss[.fffffffff]", as C#'s TimeSpan.TryParseExact(@"d\.hh\:mm\:ss") reads it, then
+        // the fraction. Underscores are dropped first (the canonical form groups the nanoseconds), and white space trimmed off
+        // both ends. Days take 1 to 8 digits; hours, minutes and seconds exactly two, at most 23, 59 and 59; the whole input
+        // must match, and the time may not pass TimeSpan.MaxValue. The fraction is the text after a '.' that follows the
+        // last ':': its first 9 characters must be digits, read as nanoseconds; any more are ignored. As C#, ticks become
+        // nanoseconds unchecked. Only C#'s default format is ported: any other throws std::invalid_argument.
+        static Duration FromString(const std::string& input, const std::string& format = "-d.hh:mm:ss.fff_fff_fff")
         {
-            using namespace std::chrono;
+            if (format != "-d.hh:mm:ss.fff_fff_fff")
+                throw std::invalid_argument("Duration.FromString: only the format '-d.hh:mm:ss.fff_fff_fff' is ported, not '" + format + "'");
 
-            std::string s = input;
-            std::string f = format;
-            s.erase(std::remove(s.begin(), s.end(), '_'), s.end());
+            std::string cleaned = input;
+            cleaned.erase(std::remove(cleaned.begin(), cleaned.end(), '_'), cleaned.end());
+            std::string_view s = Tools::Text::Trim(cleaned);
+            if (s.empty())
+                throw std::runtime_error("Invalid duration string");
 
-            constexpr const char* ws = " \t\n\r\f\v";
-            s.erase(0, s.find_first_not_of(ws));
-            if (size_t p = s.find_last_not_of(ws); p != std::string::npos) s.erase(p + 1);
+            const bool negative = s.front() == '-';
+            if (negative)
+                s.remove_prefix(1);
 
-            bool negative = !s.empty() && s.front() == '-';
-            if (negative) s.erase(0, 1);
-            if (!f.empty() && f.front() == '-') f.erase(0, 1);
-
-            int64_t totalDays = 0;
-            if (f.starts_with("%d."))
+            // C#'s SplitOffFraction: the fraction follows the last '.', when that '.' comes after the last ':'
+            std::string_view timePart = s;
+            std::string_view fraction;
+            const size_t lastColon = s.rfind(':');
+            const size_t lastDot = s.rfind('.');
+            if (lastDot != std::string_view::npos && (lastColon == std::string_view::npos || lastDot > lastColon))
             {
-                size_t dot = s.find('.');
-                if (dot == std::string::npos)
-                    throw std::runtime_error("Duration parse error: '" + input + "' missing days prefix");
-                totalDays = std::stoll(s.substr(0, dot));
-                s.erase(0, dot + 1);
-                f.erase(0, 3);
+                fraction = s.substr(lastDot + 1);
+                timePart = s.substr(0, lastDot);
             }
 
-            nanoseconds time{0};
-            if (!f.empty())
+            const std::runtime_error mismatch("Duration '" + input + "' does not match format '" + format + "'");
+            size_t at = 0;
+            auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+            auto readTwoDigits = [&](int64_t maximum, int64_t& value)
             {
-                std::istringstream iss(s);
-                iss >> parse(f, time);
-                if (iss.fail())
-                    throw std::runtime_error("Duration parse error: '" + input + "' does not match format '" + format + "'");
+                if (at + 2 > timePart.size() || !isDigit(timePart[at]) || !isDigit(timePart[at + 1]))
+                    return false;
+                value = (timePart[at] - '0') * 10 + (timePart[at + 1] - '0');
+                at += 2;
+                return value <= maximum;
+            };
+            auto readSeparator = [&](char separator)
+            {
+                if (at >= timePart.size() || timePart[at] != separator)
+                    return false;
+                at++;
+                return true;
+            };
+
+            int64_t days = 0;
+            while (at < timePart.size() && isDigit(timePart[at]) && at < 8)
+                days = days * 10 + (timePart[at++] - '0');
+            int64_t hours = 0, minutes = 0, seconds = 0;
+            if (at == 0 || !readSeparator('.') || !readTwoDigits(23, hours) || !readSeparator(':') || !readTwoDigits(59, minutes)
+                || !readSeparator(':') || !readTwoDigits(59, seconds) || at != timePart.size())
+                throw mismatch;
+
+            constexpr int64_t ticksPerSecond = 10'000'000;
+            const int64_t totalSeconds = ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+            if (totalSeconds > std::numeric_limits<int64_t>::max() / ticksPerSecond)   // past TimeSpan.MaxValue
+                throw mismatch;
+            const int64_t ticks = totalSeconds * ticksPerSecond;
+
+            uint64_t totalNanoseconds = static_cast<uint64_t>(ticks) * static_cast<uint64_t>(Nanoseconds::PerTick);   // C#'s unchecked long
+
+            if (!fraction.empty())
+            {
+                if (fraction.size() > 9)
+                    fraction = fraction.substr(0, 9);
+                uint64_t nanoseconds = 0;
+                for (char c : fraction)
+                {
+                    if (!isDigit(c))
+                        throw std::runtime_error("Invalid fractional nanoseconds");
+                    nanoseconds = nanoseconds * 10 + static_cast<uint64_t>(c - '0');
+                }
+                for (size_t i = fraction.size(); i < 9; i++)
+                    nanoseconds *= 10;
+                totalNanoseconds += nanoseconds;
             }
 
-            int64_t total = totalDays * Nanoseconds::PerDay + time.count();
-            return Duration(negative ? -total : total);
+            return Duration(static_cast<int64_t>(negative ? 0 - totalNanoseconds : totalNanoseconds));
         }
 
         void Set(const std::string& input) { *this = FromString(input); }
@@ -264,7 +310,7 @@ namespace Tools
         // Date Parts Logic
         [[nodiscard]] Timestamp Date() const
         {
-            int64_t r = NanosSinceEpoch % Nanoseconds::PerDay;
+            int64_t r = PositiveMod(NanosSinceEpoch, Nanoseconds::PerDay);
             return Timestamp(NanosSinceEpoch - r);
         }
 
@@ -301,7 +347,7 @@ namespace Tools
         [[nodiscard]] Timestamp RoundUp(int64_t quantumNanos) const
         {
             if (quantumNanos <= 0) return *this;
-            int64_t r = NanosSinceEpoch % quantumNanos;
+            int64_t r = PositiveMod(NanosSinceEpoch, quantumNanos);
             return r == 0 ? *this : Timestamp(NanosSinceEpoch + (quantumNanos - r));
         }
 

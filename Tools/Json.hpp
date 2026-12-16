@@ -14,6 +14,7 @@
 #include <string_view>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <glaze/glaze.hpp>
 #include <magic_enum.hpp>
@@ -26,56 +27,9 @@ namespace Tools
 	// error code, and Json::Deserialize and Serialize throw it as a std::runtime_error the caller can catch, as C# throws.
 	inline thread_local std::string JsonError;
 
-	// Text as C# sees it (UTF-8 here, UTF-16 there).
+	// Text as C# sees it (UTF-8 here, UTF-16 there); its white space helpers are in Tools.hpp.
 	namespace Text
 	{
-		// Length of the character C#'s char.IsWhiteSpace calls white space at s[i] (0x09-0x0D, space, U+0085, U+00A0, U+1680,
-		// U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000), or 0.
-		inline size_t WhiteSpaceAt(std::string_view s, size_t i)
-		{
-			auto byte = [&](size_t k) { return i + k < s.size() ? static_cast<unsigned char>(s[i + k]) : 0u; };
-			unsigned b0 = byte(0);
-			if (b0 == ' ' || (b0 >= 0x09 && b0 <= 0x0D))
-				return 1;
-			if (b0 == 0xC2 && (byte(1) == 0x85 || byte(1) == 0xA0))
-				return 2;
-			if (b0 == 0xE1 && byte(1) == 0x9A && byte(2) == 0x80)
-				return 3;
-			if (b0 == 0xE2 && byte(1) == 0x80 && ((byte(2) >= 0x80 && byte(2) <= 0x8A) || byte(2) == 0xA8 || byte(2) == 0xA9 || byte(2) == 0xAF))
-				return 3;
-			if (b0 == 0xE2 && byte(1) == 0x81 && byte(2) == 0x9F)
-				return 3;
-			if (b0 == 0xE3 && byte(1) == 0x80 && byte(2) == 0x80)
-				return 3;
-			return 0;
-		}
-
-		// C#'s string.Trim(): white space off both ends
-		inline std::string_view Trim(std::string_view s)
-		{
-			size_t start = 0;
-			while (size_t n = WhiteSpaceAt(s, start))
-				start += n;
-			s.remove_prefix(start);
-			while (!s.empty())
-			{
-				size_t n = 0;
-				for (size_t k = 1; k <= 3 && k <= s.size() && n == 0; k++)
-					if (WhiteSpaceAt(s, s.size() - k) == k)
-						n = k;
-				if (n == 0)
-					break;
-				s.remove_suffix(n);
-			}
-			return s;
-		}
-
-		// C#'s string.IsNullOrWhiteSpace
-		inline bool IsWhiteSpace(std::string_view s)
-		{
-			return Trim(s).empty();
-		}
-
 		// Ordinal equality, or OrdinalIgnoreCase's for the ASCII letters (no other character folds to one)
 		inline bool EqualsIgnoreCase(std::string_view a, std::string_view b)
 		{
@@ -689,8 +643,9 @@ namespace Tools
 	template <auto Member>
 	inline constexpr auto OmitEmpty = [](auto&& self) { return JsonOmitEmpty<std::remove_reference_t<decltype(self.*Member)>>{self.*Member}; };
 
-	// A getter for a write-only member that may throw. glaze's write ops are noexcept, so the exception
-	// would terminate; it writes null instead (C# would throw out of Serialize).
+	// A getter for a write-only member that may throw. glaze's write ops are noexcept, so the exception would terminate; it
+	// writes null in its place and leaves the message in JsonError, so Json::Serialize throws, as C#'s Serialize throws the
+	// getter's exception.
 	template <auto Getter>
 	inline constexpr auto NullIfThrows = [](const auto& self)
 	{
@@ -699,8 +654,15 @@ namespace Tools
 		{
 			result = std::invoke(Getter, self);
 		}
+		catch (const std::exception& exception)
+		{
+			if (JsonError.empty())
+				JsonError = exception.what();
+		}
 		catch (...)
 		{
+			if (JsonError.empty())
+				JsonError = "unknown exception";
 		}
 		return result;
 	};
@@ -1187,7 +1149,12 @@ namespace glz
 				}
 				else [[unlikely]]
 				{
-					Tools::JsonError = std::string("Unexpected token when parsing ") + (std::same_as<F, float> ? "float." : "double.");
+					// The C# reader's JsonTokenType at a value that is neither a number nor a string; anything else is not JSON.
+					const char* token = *it == 'n' ? "Null" : *it == 't' ? "True" : *it == 'f' ? "False" : *it == '{' ? "StartObject" : *it == '[' ? "StartArray" : nullptr;
+					if (token == nullptr)
+						Tools::JsonError = std::string("'") + *it + "' is an invalid start of a value.";
+					else
+						Tools::JsonError = std::string("Unexpected token ") + token + " when parsing " + (std::same_as<F, float> ? "float." : "double.");
 					ctx.error = error_code::parse_number_failure;
 				}
 			}
@@ -1395,12 +1362,15 @@ namespace Tools
 			};
 
 			std::string buffer;
-			JsonError.clear();
+			// The caller's JsonError is kept: a getter may serialize something itself in the middle of an outer write.
+			std::string outerError = std::exchange(JsonError, std::string());
 			glz::error_ctx ec = glz::write<writerOpts>(obj, buffer);
+			std::string error = std::exchange(JsonError, std::move(outerError));
 
-			if (ec)
+			// A getter that threw (NullIfThrows) leaves its message without failing glaze's write.
+			if (ec || !error.empty())
 			{
-				throw std::runtime_error("Serialization failed" + (JsonError.empty() ? std::string() : ": " + JsonError));
+				throw std::runtime_error("Serialization failed" + (error.empty() ? std::string() : ": " + error));
 			}
 
 			return buffer;
@@ -1414,12 +1384,15 @@ namespace Tools
 			};
 
 			std::string buffer;
-			JsonError.clear();
+			// The caller's JsonError is kept: a getter may serialize something itself in the middle of an outer write.
+			std::string outerError = std::exchange(JsonError, std::string());
 			glz::error_ctx ec = glz::write<writerOpts>(obj, buffer);
+			std::string error = std::exchange(JsonError, std::move(outerError));
 
-			if (ec)
+			// A getter that threw (NullIfThrows) leaves its message without failing glaze's write.
+			if (ec || !error.empty())
 			{
-				throw std::runtime_error("Serialization failed" + (JsonError.empty() ? std::string() : ": " + JsonError));
+				throw std::runtime_error("Serialization failed" + (error.empty() ? std::string() : ": " + error));
 			}
 
 			return buffer;
@@ -1454,10 +1427,13 @@ namespace Tools
 		}
 
 	private:
+		// Drops a comma that follows a value and closes an object or array, as C#'s AllowTrailingCommas accepts; a comma with no
+		// value before it ("[,]", "{,}", "[1,,]") stays, so the read fails as C#'s does.
 		static std::string RemoveTrailingCommas(std::string_view json)
 		{
 			std::string result;
 			result.reserve(json.size());
+			char lastSignificant = '\0';   // the last character kept that is neither white space nor part of a comment
 			size_t i = 0;
 			while (i < json.size())
 			{
@@ -1469,6 +1445,7 @@ namespace Tools
 						i += json[i] == '\\' ? 2 : 1;
 					i = std::min(i + 1, json.size());
 					result.append(json.substr(start, i - start));
+					lastSignificant = '"';
 				}
 				else if (c == '/' && i + 1 < json.size() && (json[i + 1] == '/' || json[i + 1] == '*'))
 				{
@@ -1478,7 +1455,7 @@ namespace Tools
 				}
 				else
 				{
-					if (c == ',')
+					if (c == ',' && lastSignificant != '\0' && lastSignificant != '[' && lastSignificant != '{' && lastSignificant != ',' && lastSignificant != ':')
 					{
 						size_t next = JsonText::SkipSpace(json, i + 1);
 						if (next < json.size() && (json[next] == '}' || json[next] == ']'))
@@ -1488,6 +1465,8 @@ namespace Tools
 						}
 					}
 					result.push_back(c);
+					if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
+						lastSignificant = c;
 					i++;
 				}
 			}

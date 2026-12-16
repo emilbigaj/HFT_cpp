@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <iostream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -26,16 +27,16 @@ namespace Tools
 	// General-purpose flock-based named mutex. The lock file is /dev/shm/HFT_Lock_<name>;
 	// flock(LOCK_EX) gives cross-process mutual exclusion for the life of the object. The
 	// constructor is defined out-of-line below so it can reference Memory::Namespace /
-	// Memory::LockInfix (Memory is declared after this class but uses MutexFLock).
-	class MutexFLock
+	// Memory::LockInfix (Memory is declared after this class but uses MutexFlock).
+	class MutexFlock
 	{
 		int _fd;
 		std::string _path;
 
 	public:
-		explicit MutexFLock(const std::string& name);
+		explicit MutexFlock(const std::string& name);
 
-		~MutexFLock()
+		~MutexFlock()
 		{
 			if (_fd != -1)
 			{
@@ -44,8 +45,8 @@ namespace Tools
 			}
 		}
 
-		MutexFLock(const MutexFLock&) = delete;
-		MutexFLock& operator=(const MutexFLock&) = delete;
+		MutexFlock(const MutexFlock&) = delete;
+		MutexFlock& operator=(const MutexFlock&) = delete;
 	};
 
 	// Page-backed memory region. Two flavours:
@@ -57,7 +58,7 @@ namespace Tools
 	class Memory
 	{
 	public:
-		// ---- constants (referenced as Tools::Memory::X; mirrors a C# static class) ----
+		// ---- constants (referenced as Tools::Memory::X, as C#'s Memory.X) ----
 
 		// App-owned tag on every NAMED file we create — region files (HFT_<name>) and lock
 		// files (HFT_Lock_<name>) — so a startup sweep can tell our segments apart from any
@@ -80,14 +81,17 @@ namespace Tools
 			return static_cast<int32_t>(rounded);
 		}
 
-		int32_t FileDescriptor;   // -1 for anonymous
+	private:
+		int32_t FileDescriptor;   // -1 for anonymous; holds the LOCK_SH of a named region (C#'s _backingFs)
+
+	public:
 		uint8_t* Ptr;
 		int32_t Length;
 		bool Huge;
 
 		// Backing-file identity, kept so Dispose() can reclaim the file (named only).
 		std::string Path;   // full path, e.g. /dev/hugepages/HFT_<name>; empty if anonymous
-		std::string Name;   // sanitised logical name; keys the MutexFLock (HFT_Lock_<Name>)
+		std::string Name;   // sanitised logical name; keys the MutexFlock (HFT_Lock_<Name>)
 
 		Memory() : FileDescriptor(-1), Ptr(nullptr), Length(0), Huge(false) {}
 
@@ -95,7 +99,7 @@ namespace Tools
 
 		static Memory CreateAnonymous(int32_t length)
 		{
-			MLock();
+			EnsureMLocked();
 			bool useHugePages = length >= HugePageLength;
 			length = AlignLength(length, useHugePages);
 
@@ -104,7 +108,7 @@ namespace Tools
 
 			void* ptr = mmap(nullptr, static_cast<size_t>(length), PROT_READ | PROT_WRITE, flags, -1, 0);
 			if (ptr == MAP_FAILED)
-				throw std::runtime_error("Memory::CreateAnonymous: mmap failed: " + std::string(std::strerror(errno)) + ". Ensure hugepages are available for large regions.");
+				throw std::runtime_error("Memory.CreateAnonymous: mmap failed (errno=" + std::to_string(errno) + "). Hugepage region size=" + std::to_string(length) + " bytes.");
 
 			Memory memory;
 			memory.Ptr = static_cast<uint8_t*>(ptr);
@@ -116,16 +120,16 @@ namespace Tools
 
 		static Memory CreateOrOpenShared(const std::string& name, int32_t length)
 		{
-			MLock();
-			bool useHugePages = length >= HugePageLength;
-			length = AlignLength(length, useHugePages);
-
 			std::string lockName = Tools::Sanitize(name);
 			// Region files are HFT_<lockName>; lock files are HFT_Lock_<lockName>. A region
 			// whose sanitised name began with the lock infix would collide with a lock-file
-			// path (and be skipped forever by the reclaim sweep), so reject it.
+			// path (and be skipped forever by the reclaim sweep), so reject it, before any mlock or alignment, as C#.
 			if (lockName.rfind(std::string(LockInfix), 0) == 0)
-				throw std::invalid_argument("Memory::CreateOrOpenShared: region name must not start with '" + std::string(LockInfix) + "' (reserved): " + name);
+				throw std::invalid_argument("Memory.CreateOrOpenShared: region name must not start with '" + std::string(LockInfix) + "' (reserved): " + name + " (Parameter 'name')");
+
+			EnsureMLocked();
+			bool useHugePages = length >= HugePageLength;
+			length = AlignLength(length, useHugePages);
 
 			std::string fileName = std::string(Namespace) + lockName;
 			std::string fullPath = std::string(useHugePages ? "/dev/hugepages/" : "/dev/shm/") + fileName;
@@ -138,24 +142,24 @@ namespace Tools
 			// Hold the region lock across open -> LOCK_SH -> mmap so a concurrent reclaim
 			// cannot unlink the file between our create and our shared lock (which is what
 			// would split two openers onto different inodes).
-			MutexFLock regionLock(lockName);
+			MutexFlock regionLock(lockName);
 
 			int fileDescriptor = open(fullPath.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
 			if (fileDescriptor == -1)
-				throw std::runtime_error("Memory::CreateOrOpenShared: open failed: " + fullPath + ": " + std::strerror(errno));
+				throw std::runtime_error("Memory.CreateOrOpenShared: open " + fullPath + " failed (errno=" + std::to_string(errno) + ")");
 
 			struct stat fileStatus{};
 			if (fstat(fileDescriptor, &fileStatus) == -1)
 			{
 				int error = errno; close(fileDescriptor);
-				throw std::runtime_error("Memory::CreateOrOpenShared: fstat failed: " + fullPath + ": " + std::strerror(error));
+				throw std::runtime_error("Memory.CreateOrOpenShared: fstat " + fullPath + " failed (errno=" + std::to_string(error) + ")");
 			}
 			// Why only a new file grows: an existing region of another length is another build's layout, and a mapping over it would
 			// read every ring and row one offset off, silently (see Spec.md "The ring's channel layout is constant")
 			if (fileStatus.st_size != 0 && fileStatus.st_size != static_cast<off_t>(length))
 			{
 				close(fileDescriptor);
-				throw std::runtime_error("Memory::CreateOrOpenShared: " + fullPath + " is " + std::to_string(fileStatus.st_size) + " bytes, this build maps " + std::to_string(length)
+				throw std::runtime_error("Memory.CreateOrOpenShared: " + fullPath + " is " + std::to_string(fileStatus.st_size) + " bytes, this build maps " + std::to_string(length)
 					+ "; a region of another build holds the name: stop every process that maps it, delete the file, start again");
 			}
 			if (fileStatus.st_size == 0)
@@ -163,7 +167,7 @@ namespace Tools
 				if (ftruncate(fileDescriptor, static_cast<off_t>(length)) == -1)
 				{
 					int error = errno; close(fileDescriptor);
-					throw std::runtime_error("Memory::CreateOrOpenShared: ftruncate failed: " + fullPath + ": " + std::strerror(error));
+					throw std::runtime_error("Memory.CreateOrOpenShared: ftruncate " + fullPath + " failed (errno=" + std::to_string(error) + ")");
 				}
 			}
 
@@ -174,7 +178,7 @@ namespace Tools
 			if (sharedLockResult == -1)
 			{
 				int error = errno; close(fileDescriptor);
-				throw std::runtime_error("Memory::CreateOrOpenShared: LOCK_SH failed: " + fullPath + ": " + std::strerror(error));
+				throw std::runtime_error("Memory.CreateOrOpenShared: LOCK_SH on " + fullPath + " failed (errno=" + std::to_string(error) + ")");
 			}
 
 			int flags = MAP_SHARED | MAP_POPULATE;
@@ -186,7 +190,7 @@ namespace Tools
 				// Close the fd, which drops our LOCK_SH, as C#'s catch disposes the FileStream: a leaked shared lock would keep the
 				// orphan sweep from ever reclaiming the file
 				int error = errno; close(fileDescriptor);
-				throw std::runtime_error("Memory::CreateOrOpenShared: mmap failed: " + fullPath + ": " + std::strerror(error));
+				throw std::runtime_error("Memory.CreateOrOpenShared: mmap " + fullPath + " failed (errno=" + std::to_string(error) + ")");
 			}
 
 			Memory memory;
@@ -253,7 +257,7 @@ namespace Tools
 
 			if (path.empty()) return;   // anonymous -> nothing to reclaim
 
-			// Best-effort: TryUnlinkIfOrphan takes the region lock (can throw via MutexFLock)
+			// Best-effort: TryUnlinkIfOrphan takes the region lock (can throw via MutexFlock)
 			// and only the last user wins the probe. Dispose() runs from the destructor, so
 			// it must never throw.
 			try
@@ -306,27 +310,41 @@ namespace Tools
 
 		// ---- naming + reclaim ----
 
+		// Crash backstop. A process that dies without running Dispose() leaves its backing
+		// file in place; the inode pins its pages out of the pool indefinitely. Call this
+		// ONCE on startup, BEFORE opening any shared memory, to unlink every orphan no live
+		// process still holds, across both the huge-page and small-page mounts. `prefix`
+		// restricts the sweep to this app's region files (defaults to the HFT_ namespace).
+		static void ReclaimOrphans(std::string_view prefix = Namespace)
+		{
+			ReclaimOrphansIn("/dev/hugepages", prefix);
+			ReclaimOrphansIn("/dev/shm", prefix);
+		}
+
+	private:
 		// Pins all current + future pages once per process. std::call_once makes the first
-		// call win race-free and re-runs only if it threw (mlockall is idempotent otherwise).
-		static void MLock()
+		// call win race-free and re-runs only if it threw, as C#'s run-once guard.
+		// An unpinned process takes page faults of several ms on its hot path: a misconfigured memlock limit must stop it.
+		static void EnsureMLocked()
 		{
 			static std::once_flag s_mlockOnce;
 			std::call_once(s_mlockOnce, []()
 			{
 				if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0)
-					throw std::runtime_error("mlockall failed: " + std::string(std::strerror(errno)));
+					throw std::logic_error("mlockall failed (errno=" + std::to_string(errno) + "). Check ulimits.");
+				std::cout << "Tools.Memory: mlockall success." << std::endl;
 			});
 		}
 
 		// Unlink `path` iff no process still maps the region — the inode is what pins the
 		// pages, so unlink is what returns them to the pool. A file is an orphan iff we can
 		// take LOCK_EX on it: every live mapper holds LOCK_SH for the life of its mapping,
-		// so an exclusive lock proves there are no mappers. The MutexFLock serialises us
+		// so an exclusive lock proves there are no mappers. The MutexFlock serialises us
 		// against a concurrent CreateOrOpenShared of the same name. Returns true iff this
 		// call unlinked the file.
 		static bool TryUnlinkIfOrphan(const std::string& path, const std::string& lockName)
 		{
-			MutexFLock regionLock(lockName);
+			MutexFlock regionLock(lockName);
 
 			int fileDescriptor = open(path.c_str(), O_RDWR | O_CLOEXEC);
 			if (fileDescriptor == -1)
@@ -343,26 +361,14 @@ namespace Tools
 			return unlinked;
 		}
 
-		// Crash backstop. A process that dies without running Dispose() leaves its backing
-		// file in place; the inode pins its pages out of the pool indefinitely. Call this
-		// ONCE on startup, BEFORE opening any shared memory, to unlink every orphan no live
-		// process still holds, across both the huge-page and small-page mounts. `prefix`
-		// restricts the sweep to this app's region files (defaults to the HFT_ namespace).
-		static void ReclaimOrphans(std::string_view prefix = Namespace)
-		{
-			ReclaimOrphansIn("/dev/hugepages", prefix);
-			ReclaimOrphansIn("/dev/shm", prefix);
-		}
-
-	private:
+		// C#'s AlignLengthForPage. Cold path (region allocation): validate the caller-supplied length here — once —
+		// so the rounded result always fits int32 and GetAlignedLength stays branchless.
+		// Huge regions round to a whole 2 MB page, small regions to a cache line.
 		static int32_t AlignLength(int32_t length, bool useHugePages)
 		{
-			// Cold path (region allocation): validate the caller-supplied length here — once —
-			// so the rounded result always fits int32 and GetAlignedLength stays branchless.
-			// Huge regions round to a whole 2 MB page, small regions to a cache line.
 			int32_t alignment = useHugePages ? HugePageLength : CacheLine;
 			if (length <= 0 || length > INT32_MAX - alignment)
-				throw std::invalid_argument("Memory::AlignLength: length out of range (must be > 0 and leave room to round up within int32)");
+				throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'length')");
 			return GetAlignedLength(length, alignment);
 		}
 
@@ -405,13 +411,13 @@ namespace Tools
 	};
 
 	// Defined out-of-line so it can reference Memory::Namespace / Memory::LockInfix (Memory
-	// is declared after MutexFLock but depends on it). Lock file: /dev/shm/HFT_Lock_<name>.
-	inline MutexFLock::MutexFLock(const std::string& name) : _fd(-1)
+	// is declared after MutexFlock but depends on it). Lock file: /dev/shm/HFT_Lock_<name>.
+	inline MutexFlock::MutexFlock(const std::string& name) : _fd(-1)
 	{
 		_path = std::string("/dev/shm/") + std::string(Memory::Namespace) + std::string(Memory::LockInfix) + name;
 		_fd = open(_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
 		if (_fd == -1)
-			throw std::runtime_error("MutexFLock: failed to open lock file " + _path + ": " + std::strerror(errno));
+			throw std::runtime_error("MutexFlock: open " + _path + " failed (errno=" + std::to_string(errno) + ")");
 
 		int lockResult;
 		do { lockResult = flock(_fd, LOCK_EX); } while (lockResult == -1 && errno == EINTR);
@@ -419,7 +425,7 @@ namespace Tools
 		{
 			int error = errno;
 			close(_fd);
-			throw std::runtime_error("MutexFLock: failed to acquire lock on " + _path + ": " + std::strerror(error));
+			throw std::runtime_error("MutexFlock: LOCK_EX on " + _path + " failed (errno=" + std::to_string(error) + ")");
 		}
 	}
 }

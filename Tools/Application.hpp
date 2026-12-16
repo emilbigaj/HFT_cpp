@@ -5,12 +5,21 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <algorithm>
 #include <iostream>
 #include <atomic>
+#include <thread>
 #include <csignal>
 #include <cstdlib>
 #include <stdexcept>
+#include <cerrno>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+
+#include "Tools.hpp"
 
 namespace Tools
 {
@@ -20,65 +29,155 @@ namespace Tools
 		class ExitAction final
 		{
 		public:
-			std::string Name;
-			std::function<void()> Action;
-			int Priority;
+			const std::string Name;
+			const int Priority;
 
-			ExitAction(const std::string& name, int priority, const std::function<void()>& action) : Name(name), Action(action), Priority(priority) {}
+			ExitAction(const std::string& name, int priority, const std::function<void()>& action)
+				: Name(name), Priority(priority), _action(std::make_shared<const std::function<void()>>(action)) {}
 
-			// The owner already released what the action would close: OnExit skips it.
-			void Cancel() { _isCancelled.store(true, std::memory_order_release); }
-			bool IsCancelled() const { return _isCancelled.load(std::memory_order_acquire); }
+			// C#'s Action: null once cancelled.
+			std::shared_ptr<const std::function<void()>> Action() const { return _action.load(std::memory_order_acquire); }
+			bool IsCancelled() const { return Action() == nullptr; }
+
+			// The owner already cleaned up: drop the action so this entry no longer keeps what it captured alive.
+			// A short-lived owner (a writer per file per day) would otherwise be retained, with everything it holds,
+			// for the life of the process.
+			void Cancel() { _action.store(nullptr, std::memory_order_release); }
 
 		private:
-			std::atomic<bool> _isCancelled{ false };
+			std::atomic<std::shared_ptr<const std::function<void()>>> _action;
 		};
 
 	private:
-		static inline std::vector<std::shared_ptr<ExitAction>> s_actions;
-		static inline std::mutex s_mutex;
-		static inline std::atomic<int> s_exiting{ 0 };
-
-		static void SignalHandler(int signal)
+		// Never destroyed: the signal thread and the atexit handler may use it while the statics are being destroyed.
+		struct State
 		{
-			// A signal during a shutdown already running (a second Ctrl+C, or one also sent to the process group) is
-			// ignored: exiting here would kill the cleanup mid-way, and waiting here could deadlock against a thread it joins.
-			if (IsExiting())
-				return;
-			if (signal == SIGHUP)
-				std::cout << "Hang-up Signal (SIGHUP) Captured. Shutting down...\n";
-			else
-				std::cout << "Terminal Signal (Ctrl+C) Captured. Shutting down...\n";
-			if (OnExit())
-				std::exit(signal);
+			std::mutex Mutex;
+			std::vector<std::shared_ptr<ExitAction>> Actions;   // in registration order (C#'s ConcurrentQueue)
+			std::atomic<int> Exiting{ 0 };
+
+			// C#'s s_exited: set when the first caller's chain has finished.
+			std::mutex ExitedMutex;
+			std::condition_variable ExitedCondition;
+			bool IsExited = false;
+		};
+
+		// The self-pipe: a handler writes the signal's number, the signal thread reads it. Constant-initialised ints, so the
+		// handler touches nothing else.
+		static inline int s_signalWriteFd = -1;
+		static inline int s_signalReadFd = -1;
+		static inline bool s_isHangUpHandled = false;
+
+		static State& GetState()
+		{
+			static State* s_state = new State();
+			return *s_state;
 		}
 
-        struct AutoInit
-        {
-            AutoInit() { Application::Init(); }
-        };
-	    static inline AutoInit s_autoInit;
-
-        static void Init()
+		// A process started under nohup inherits SIGHUP ignored and must keep running when the session drops.
+		static bool IsHangUpIgnored()
 		{
-			std::signal(SIGINT, SignalHandler);
-			std::signal(SIGTERM, SignalHandler);
-			// A process started under nohup inherits SIGHUP ignored and must keep running when the session drops.
 			struct sigaction hangUp{};
-			sigaction(SIGHUP, nullptr, &hangUp);
-			if (hangUp.sa_handler != SIG_IGN)
-				std::signal(SIGHUP, SignalHandler);
+			return sigaction(SIGHUP, nullptr, &hangUp) == 0 && hangUp.sa_handler == SIG_IGN;
 		}
+
+		// Async-signal-safe: only a write of the signal's number to the pipe, errno kept for the code it interrupted.
+		static void OnSignal(int signal)
+		{
+			const int savedErrno = errno;
+			const unsigned char number = static_cast<unsigned char>(signal);
+			[[maybe_unused]] ssize_t written = write(s_signalWriteFd, &number, 1);
+			errno = savedErrno;
+		}
+
+		// C#'s CancelKeyPress and SIGHUP handlers, and the ProcessExit SIGTERM ran through before .NET 10. On its own thread,
+		// never in signal context: the handler only wakes this thread through the pipe.
+		static void WaitForSignal(cpu_set_t startupCores)
+		{
+			// The exit chain runs here (CmeServer.Stop among it): never on a pinned core or at SCHED_FIFO. Started during
+			// static initialisation, before main can pin anything; set again as a defence. Errors are ignored.
+			sched_param normal{};
+			normal.sched_priority = 0;
+			sched_setscheduler(0, SCHED_OTHER, &normal);
+			sched_setaffinity(0, sizeof(startupCores), &startupCores);
+
+			unsigned char number = 0;
+			while (read(s_signalReadFd, &number, 1) != 1)
+				continue;   // EINTR
+			const int signal = number;
+
+			if (signal == SIGHUP)
+				std::cout << "Hang-up Signal (SIGHUP) Captured. Shutting down..." << std::endl;
+			else if (signal == SIGINT)
+				std::cout << "Terminal Signal (Ctrl+C) Captured. Shutting down..." << std::endl;
+			OnExit();
+
+			// As C#'s handlers leaving Cancel false: the signal's default action ends the process (status 128 + signal).
+			std::signal(signal, SIG_DFL);
+			raise(signal);
+			_exit(128 + signal);
+		}
+
+		static void Handle(int signal)
+		{
+			struct sigaction action{};
+			action.sa_handler = &OnSignal;
+			sigemptyset(&action.sa_mask);
+			action.sa_flags = SA_RESTART;
+			sigaction(signal, &action, nullptr);
+		}
+
+		static void Init()
+		{
+			GetState();
+
+			// C#'s ProcessExit: a normal exit, or a return from main, runs the exit actions once.
+			std::atexit([]() { OnExit(); });
+
+			// The self-pipe; close-on-exec, so a spawned child never holds it. The signal mask is left alone, so a child
+			// started with posix_spawn or std::system blocks nothing, and exec resets these handlers to the default.
+			int fds[2];
+			if (pipe2(fds, O_CLOEXEC) != 0)
+				return;   // no handlers: the signals keep their default action
+			s_signalReadFd = fds[0];
+			s_signalWriteFd = fds[1];
+			fcntl(s_signalWriteFd, F_SETFL, fcntl(s_signalWriteFd, F_GETFL) | O_NONBLOCK);   // a handler never blocks on a full pipe
+
+			cpu_set_t startupCores;
+			CPU_ZERO(&startupCores);
+			sched_getaffinity(0, sizeof(startupCores), &startupCores);   // every CPU the process may use at startup
+			std::thread(&WaitForSignal, startupCores).detach();
+
+			Handle(SIGINT);
+			Handle(SIGTERM);
+			s_isHangUpHandled = !IsHangUpIgnored();
+			if (s_isHangUpHandled)
+				Handle(SIGHUP);
+
+			// A forked child keeps the handlers and the pipe but has no signal thread: a signal to it would end up in the
+			// parent's pipe and shut the parent down. It gets the default actions back (exec would reset them anyway).
+			pthread_atfork(nullptr, nullptr, []()
+			{
+				std::signal(SIGINT, SIG_DFL);
+				std::signal(SIGTERM, SIG_DFL);
+				if (s_isHangUpHandled)
+					std::signal(SIGHUP, SIG_DFL);
+			});
+		}
+
+		struct AutoInit
+		{
+			AutoInit() { Application::Init(); }
+		};
+		static inline AutoInit s_autoInit;
 
 	public:
 		Application() = delete;
 
 		static bool IsExiting()
 		{
-			return s_exiting.load(std::memory_order_acquire) == 1;
+			return GetState().Exiting.load(std::memory_order_acquire) == 1;
 		}
-
-		
 
 		// Adds an action that runs once on application exit. Cancel the returned action once it is no longer needed.
 		static std::shared_ptr<ExitAction> AddExitAction(const std::string& name, const std::function<void()>& action)
@@ -86,49 +185,57 @@ namespace Tools
 			return AddExitAction(name, 0, action);
 		}
 
-		// Higher priority runs earlier.
+		// Higher priority runs earlier; equal priorities run in the order they were added.
 		static std::shared_ptr<ExitAction> AddExitAction(const std::string& name, int priority, const std::function<void()>& action)
 		{
-			if (name.empty() || name.find_first_not_of(" \t\n\r") == std::string::npos)
-				throw std::invalid_argument("Name cannot be null or whitespace.");
+			if (Tools::Text::IsWhiteSpace(name))
+				throw std::invalid_argument("Name cannot be null or whitespace. (Parameter 'name')");
 
 			if (!action)
-				throw std::invalid_argument("Action cannot be null.");
+				throw std::invalid_argument("Value cannot be null. (Parameter 'action')");
 
 			std::shared_ptr<ExitAction> exitAction = std::make_shared<ExitAction>(name, priority, action);
-			std::lock_guard<std::mutex> lock(s_mutex);
-			s_actions.push_back(exitAction);
+			State& state = GetState();
+			std::lock_guard<std::mutex> lock(state.Mutex);
+			state.Actions.push_back(exitAction);
 			return exitAction;
 		}
 
-		// Runs the exit actions once; false when another caller already started the shutdown.
-		static bool OnExit()
+		// Runs all exit actions exactly once. A later caller (the atexit handler after the main loop saw IsExiting and
+		// returned, or a signal during the chain) blocks until the first caller's chain has finished.
+		static void OnExit()
 		{
-			if (s_exiting.exchange(1, std::memory_order_acq_rel) == 1)
-				return false;
-
-			std::cout << "Application shutdown initiated. Running cleanup actions...\n";
-
-			std::vector<std::shared_ptr<ExitAction>> snapshot;
-
+			State& state = GetState();
+			if (state.Exiting.exchange(1, std::memory_order_acq_rel) == 1)
 			{
-				std::lock_guard<std::mutex> lock(s_mutex);
-				snapshot = s_actions;
+				std::unique_lock<std::mutex> lock(state.ExitedMutex);
+				state.ExitedCondition.wait(lock, [&state] { return state.IsExited; });
+				return;
 			}
 
-			std::sort(snapshot.begin(), snapshot.end(), [](const std::shared_ptr<ExitAction>& a, const std::shared_ptr<ExitAction>& b)
+			std::cout << "Application::OnExit() - Running cleanup actions..." << std::endl;
+
+			std::vector<std::shared_ptr<ExitAction>> ordered;
+			{
+				std::lock_guard<std::mutex> lock(state.Mutex);
+				ordered = state.Actions;
+			}
+
+			// C#'s OrderByDescending is stable: equal priorities keep their registration order.
+			std::stable_sort(ordered.begin(), ordered.end(), [](const std::shared_ptr<ExitAction>& a, const std::shared_ptr<ExitAction>& b)
 			{
 				return a->Priority > b->Priority;
 			});
 
-			for (const std::shared_ptr<ExitAction>& act : snapshot)
+			for (const std::shared_ptr<ExitAction>& act : ordered)
 			{
-				if (act->IsCancelled())
-					continue;
+				std::shared_ptr<const std::function<void()>> action = act->Action();
+				if (action == nullptr)
+					continue;   // cancelled: its owner already cleaned up
 				try
 				{
-					if (act->Action)
-						act->Action();
+					std::cout << "Application::Executing exit action '" << act->Name << "' with priority " << act->Priority << "..." << std::endl;
+					(*action)();
 				}
 				catch (const std::exception& ex)
 				{
@@ -136,10 +243,15 @@ namespace Tools
 				}
 				catch (...)
 				{
-					std::cerr << "Exit action '" << act->Name << "' failed with unknown error." << std::endl;
+					std::cerr << "Exit action '" << act->Name << "' failed: Unknown exception" << std::endl;
 				}
 			}
-			return true;
+
+			{
+				std::lock_guard<std::mutex> lock(state.ExitedMutex);
+				state.IsExited = true;
+			}
+			state.ExitedCondition.notify_all();
 		}
 	};
 }
