@@ -63,11 +63,6 @@ namespace Data
 			return _quantity;
 		}
 
-		void Clear()
-		{
-			*this = SideByPrice64(_side);
-		}
-
         Level operator[](int32_t index) const
         {
             if (index < 0 || index >= Count())
@@ -85,6 +80,13 @@ namespace Data
             return Level(ticks, quantity);
         }
         
+        int32_t WorstTicks() const
+        {
+            if (_bitset.IsEmpty()) return 0;
+            int32_t worstOffset = _bitset.RotateRight(_bestIndex).HighestSet();
+            return MapBestOffsetToTicks(worstOffset);
+        }
+
         int32_t BestTicks() const
         {
             return _bestTicks;
@@ -164,9 +166,10 @@ namespace Data
 
 		bool TrySetQuantity(int32_t ticks, int32_t quantity, int32_t& delta)
 		{
+			// first touch: anchor best; keep logical head = 0 (simple math)
 			if (_bitset.Raw() == 0ULL)
 			{
-				_bestIndex = 0;
+				_bestIndex = 0;              // unbounded logical head
 				_bestTicks = ticks;
 			}
 
@@ -174,34 +177,42 @@ namespace Data
 			bool isNewZero = quantity == 0;
 			bool isBetter = bestOffset < 0;
 
-			// Why: nothing is better than the best, so deleting it changes nothing; within the window its slot holds a worse level
+			// Why: nothing is better than the best, so deleting it changes nothing; within the window its slot holds a worse level (see Spec.md)
 			if (isBetter && isNewZero)
 			{
 				delta = 0;
 				return false;
 			}
 
+			// far-worse (>= capacity): ignore
 			if (!isBetter && bestOffset >= Capacity)
 			{
 				delta = 0;
 				return false;
 			}
 
+			// far-better (>= capacity): accept, re-anchor without aliasing
+			// remeber negative bestOffset means the price is better
 			if (isBetter && bestOffset <= -Capacity)
 			{
+				// clear active mask (O(1)); quantities can remain stale if reads gate on bitset
 				_bitset.ClearAll();
+
+				// keep head location; just re-anchor price
 				_bestTicks = ticks;
+
+				// write qty first, then set bit (consistent with hot path)
 				_quantities[_bestIndex] = quantity;
 				delta = quantity;
 				_bitset.Set(_bestIndex);
-				_quantity = quantity;
-				
+				_quantity = quantity;   // every other level was cleared
+
 				return true;
 			}
 
 			int32_t ringIndex = MapBestOffsetToRingIndex(bestOffset);
 			int32_t isOldNonZero = (!isBetter && _bitset[ringIndex]) ? 1 : 0;
-			// on a better price an active slot is an aliased worse level that gets overwritten
+			// Quantity follows the slot's active quantity, not delta: on a better price an active slot is an aliased worse level that is overwritten.
 			int32_t isSlotActive = _bitset[ringIndex] ? 1 : 0;
 
 			delta = quantity - _quantities[ringIndex] * isOldNonZero;
@@ -241,6 +252,7 @@ namespace Data
 				_bitset.ClearOutside(_bestIndex, ringIndex);
 				_bestIndex = ringIndex;
 
+				// levels that fell outside the new window drop out of Quantity; their stored quantities are still intact
 				uint64_t cleared = bitsBefore & ~_bitset.Raw();
 
 				while (cleared != 0ULL)
@@ -591,9 +603,7 @@ namespace Data
 
 			// Step 3: those totals as one book message, applied as every level total is
 			MarketByPrice& mbp = *reinterpret_cast<MarketByPrice*>(deltaSpan.data());
-			mbp.TickHeader = { .TickType = TickType::MarketByPriceUpdate, .InstrumentId = trade.TickHeader.InstrumentId, .ExchangeTimestamp = trade.TickHeader.ExchangeTimestamp, .SendingTimestamp = trade.TickHeader.SendingTimestamp, .NicTimestamp = trade.TickHeader.NicTimestamp };
-			mbp.BidsCount = restingSide == Side::Buy ? levelsCount : 0;
-			mbp.AsksCount = restingSide == Side::Sell ? levelsCount : 0;
+			mbp = MarketByPrice(TickType::MarketByPriceUpdate, trade.TickHeader.InstrumentId, trade.TickHeader.ExchangeTimestamp, trade.TickHeader.SendingTimestamp, trade.TickHeader.NicTimestamp, restingSide == Side::Buy ? levelsCount : 0, restingSide == Side::Sell ? levelsCount : 0);
 			return TrySetAsDeltas(deltaSpan.subspan(0, static_cast<size_t>(mbp.SizeOf())));
 		}
 

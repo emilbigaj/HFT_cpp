@@ -10,6 +10,7 @@
 #include "Tick.hpp"
 #include "GenericTick.hpp"
 #include "Tools.hpp"
+#include "Series.hpp"
 #include "Symbology.hpp"
 #include <algorithm>
 #include <charconv>
@@ -50,29 +51,27 @@ namespace Data
 	// published in the CoreGroups shared array (see Provider::CoreGroup). InstrumentState.CoreGroupId
 	// stays the numeric key.
 
-	// TradingStatus lives in GenericTick.hpp now (it rides the instrument data ring as a generic tick).
-
-	// What a contract trades in: CME's product complex (MDP3 tag 462 UnderlyingProduct), whose numbers these are, so a CME
-	// definition's value is cast. CME files its crypto futures under Equity; write Unknown for CME's 255 or a missing tag. A wire
-	// value: never renumber (see Spec.md "Asset class").
-	enum class AssetClass : uint8_t
-	{
-		Unknown = 0,
-		Agriculture = 2,      // grains, oilseeds, livestock, dairy, lumber
-		Forex = 4,
-		Equity = 5,           // equity indices, and CME's crypto futures
-		Other = 12,           // freight, fertiliser, what CME has no complex for
-		InterestRate = 14,
-		Energy = 16,
-		Metal = 17,
-	};
-
 	// How a contract settles at expiry. A wire value: never renumber.
 	enum class SettlementType : uint8_t
 	{
 		Unknown = 0,
 		Cash = 1,
 		Physical = 2,
+	};
+
+	// What a contract trades in: CME's product complex (MDP3 tag 462 UnderlyingProduct, Databento's underlying_product), whose
+	// numbers these are, so a CME definition's value is cast. CME files its crypto futures under Equity. A wire value: never
+	// renumber (see Spec.md "Asset class").
+	enum class AssetClass : uint8_t
+	{
+		Unknown = 0,          // not stamped: a catalog record from before 2026-12-08, or CME's 255 with no underlying to take it from
+		Agriculture = 2,      // grains, oilseeds, livestock, dairy, lumber
+		Forex = 4,            // currencies
+		Equity = 5,           // equity indices, and CME's crypto futures
+		Other = 12,           // freight, fertiliser, what CME has no complex for
+		InterestRate = 14,
+		Energy = 16,
+		Metal = 17,
 	};
 
 	// When an option can be exercised; CME's tag 1194 numbers. A wire value: never renumber.
@@ -623,11 +622,6 @@ namespace Data
 			return Future.NewSymbology(Definition);
 		}
 
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
-		}
-
 		struct glaze
 		{
 			using T = FutureHeader;
@@ -662,11 +656,6 @@ namespace Data
 			return Option.NewSymbology(Definition);
 		}
 
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
-		}
-
 		struct glaze
 		{
 			using T = OptionHeader;
@@ -699,11 +688,6 @@ namespace Data
 		std::unique_ptr<Data::StockSymbology> Symbology() const
 		{
 			return Stock.NewSymbology(Definition);
-		}
-
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
 		}
 
 		struct glaze
@@ -741,11 +725,6 @@ namespace Data
 		std::unique_ptr<Data::PerpetualSymbology> Symbology() const
 		{
 			return Perpetual.NewSymbology(Definition);
-		}
-
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
 		}
 
 		struct glaze
@@ -809,11 +788,6 @@ namespace Data
 		static inline std::function<InstrumentHeader(int32_t)> GetLegHeader;
 
 		std::unique_ptr<Data::SpreadSymbology> Symbology() const;
-
-		std::string ToString() const
-		{
-			return Tools::Json::Serialize(*this);
-		}
 
 		struct glaze
 		{
@@ -897,7 +871,7 @@ namespace Data
 				case Data::InstrumentType::Index:
 					return Definition.NewIndexSymbology();
 				default:
-					throw std::invalid_argument("InstrumentHeader.Symbology: type " + Tools::EnumName(instrumentType) + " has no name");
+					throw std::logic_error("InstrumentHeader.Symbology: type " + Tools::EnumName(instrumentType) + " has no name");
 			}
 		}
 
@@ -939,9 +913,6 @@ namespace Data
 	// Symbology built from the legs (signed-weight tokens), resolved through the GetLegHeader hook the context installs.
 	inline std::unique_ptr<Data::SpreadSymbology> LeggedHeader::Symbology() const
 	{
-		if (!GetLegHeader)
-			throw std::logic_error("LeggedHeader::Symbology: GetLegHeader hook is not installed.");
-
 		std::vector<std::unique_ptr<Data::Symbology>> symbologies;
 		std::vector<int32_t> weights;
 		for (const LegHeader& legHeader : Legs())
@@ -973,8 +944,7 @@ namespace Data
 		// This instrument's currency's row in the server's ExchangeRates, handed over at construction: one load, no lookup, per fill.
 		Socket::SharedArrayEntry<double> _exchangeRateEntry;
 
-		// Why id is unused: InstrumentId reads the header's, as C#'s, whose constructor takes no id; every caller passes the header's own
-		Instrument([[maybe_unused]] int32_t id, Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry)
+		Instrument(Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry)
 		: _headerEntry(headerEntry),
 		  _mbpEntry(mbpEntry),
 		  _exchangeRateEntry(exchangeRateEntry),
@@ -1007,16 +977,9 @@ namespace Data
 				TradeChanged(trade, bytes);
 		}
 
-		// Raised on TRANSITIONS only. The duplicate filter compares against this private mirror,
-		// NOT the header row: the server writes the row before the tick reaches the ring, so a
-		// row-based guard never fires. Header().State.TradingStatus stays the any-time read.
+		// One slot where C# has a multicast event: only RiskLayer::OnPosition sets it, so nothing else may.
 		std::function<void(const Data::TradingStatusUpdate&)> TradingStatusUpdateEvent;
 
-		// --- One strategy run per ReadSocket pass (see Spec.md / 2026-09-14 report) ---
-		// Phase 2 events: QuoteChanged fires on a NET change against the START of the pass (a
-		// quote that moves and moves back within one pass is not a change); MarketByPriceChanged
-		// fires once per pass for any touched book. Per-delta consumers stay in phase 1
-		// (MarketByPriceDelta, with the delta the book was folded with).
 		std::function<void()> QuoteChanged;
 		std::function<void()> MarketByPriceChanged;
 		std::function<void(const Data::MarketByPrice& delta, std::span<const uint8_t> bytes)> MarketByPriceDelta;
@@ -1039,7 +1002,7 @@ namespace Data
 				_quoteAtPassStart = _quote;
 				_isDirty = true;
 			}
-			const Data::MarketByPrice64& mbp64 = MarketByPriceRef();
+			const Data::MarketByPrice64& mbp64 = MarketByPrice();
 			_quote.Bid = mbp64.BidsCount() > 0 ? mbp64.BestBid() : Level{};
 			_quote.Ask = mbp64.AsksCount() > 0 ? mbp64.BestAsk() : Level{};
 			_isQuoteValid = mbp64.BidsCount() > 0 && mbp64.AsksCount() > 0;
@@ -1047,7 +1010,7 @@ namespace Data
 				MarketByPriceDelta(delta, bytes);
 		}
 
-		// Phase 2, once per pass.
+		// Phase 2, once per pass: QuoteChanged only if the quote differs from the start of the pass.
 		void RaiseChanged()
 		{
 			_isDirty = false;
@@ -1075,11 +1038,12 @@ namespace Data
 	private:
 		Data::TradingStatus _tradingStatus = Data::TradingStatus::Unknown;
 		Data::Quote _quote = {};
-		Data::Quote _quoteAtPassStart = {};
+		Data::Quote _quoteAtPassStart = {};                    // the quote when this ReadSocket pass first touched the book
 		bool _isDirty = false;
 		bool _isQuoteValid = false;
 
 	public:
+		const Data::Quote& Quote() const { return _quote; }
 
 		// Live from the header row, as C#'s Header.State.InstrumentId: a reference into the shared row, so every read sees the row
 		const int32_t& InstrumentId;
@@ -1112,7 +1076,7 @@ namespace Data
 			return Header().State.ProductGroupId;
 		}
 
-		const MarketByPrice64& MarketByPriceRef()
+		const MarketByPrice64& MarketByPrice()
 		{
 			return _mbpEntry.GetReadonlyRef();
 		}
@@ -1163,11 +1127,10 @@ namespace Data
 		}
 
 		// The exchange fee for a fill of this type: the maker's for a passive fill, the taker's for every other (an auction fill pays
-		// the taker's). Negative is a rebate. Why a template: FillType is Execution's, which includes this header.
-		template <typename TFillType>
-		const Fee& GetExchangeFee(TFillType fillType) const
+		// the taker's). Negative is a rebate.
+		const Fee& GetExchangeFee(Data::FillType fillType) const
 		{
-			return fillType == TFillType::Maker ? Header().State.ExchangeMakerFee : Header().State.ExchangeTakerFee;
+			return fillType == Data::FillType::Maker ? Header().State.ExchangeMakerFee : Header().State.ExchangeTakerFee;
 		}
 
 		// What CME's message-efficiency weight turns on: false for a spread and for a back month (see InstrumentHeader).
@@ -1216,71 +1179,24 @@ namespace Data
 			return CeilingToTicks(price) * TickSize();
 		}
 
-		// The quote this book shows (this process's own or a copy of the server's); false while the instrument is not open or either side is empty.
-		bool TryGetQuote(const MarketByPrice64& marketByPrice, Quote& quote)
+		// This process's own book's quote: the one its feed last set, else read from the book (before the first update after the
+		// snapshot). False while the instrument is not open or either side is empty. Feed thread only.
+		bool TryGetQuote(Data::Quote& quote)
 		{
-			bool isQuotable = Header().State.TradingStatus == TradingStatus::Open && marketByPrice.BidsCount() > 0 && marketByPrice.AsksCount() > 0;
-			quote = isQuotable ? Quote{ .TickSize = TickSize(), .Bid = marketByPrice.BestBid(), .Ask = marketByPrice.BestAsk() } : Quote{};
-			return isQuotable;
-		}
-
-		bool TryGetQuote(Quote& quote)
-		{
-			if (Header().State.TradingStatus != TradingStatus::Open)
-			{
-				quote = {};
-				return false;
-			}
-
-			if (_isQuoteValid)
+			if (_isQuoteValid && Header().State.TradingStatus == TradingStatus::Open)
 			{
 				quote = _quote;
 				return true;
 			}
+			return TryGetQuote(MarketByPrice(), quote);
+		}
 
-			while (true)
-			{
-				uint64_t seq0 = _mbpEntry.GetSeq();
-
-				if (Socket::Protocol::IsWriteInProgress(seq0))
-				{
-					_mm_pause();
-					continue;
-				}
-
-				const MarketByPrice64& mbp = MarketByPriceRef();
-
-                // Session state IS the exchange's TradingStatus; Unknown counts as closed, so an
-                // instrument whose status was never published has no quote (see Spec.md).
-                if (Header().State.TradingStatus != TradingStatus::Open)
-                {
-                    quote = {};
-                    return false;
-                }
-
-				if (mbp.BidsCount() == 0 || mbp.AsksCount() == 0)
-				{
-                    uint64_t seq1 = _mbpEntry.GetSeq();
-                    if (seq0 == seq1)
-                    {
-                        quote = {};
-                        return false;
-                    }
-					continue;
-				}
-
-				quote = Quote
-				{
-				   .TickSize = TickSize(),
-				   .Bid = mbp.BestBid(),
-				   .Ask = mbp.BestAsk(),
-				};
-
-				uint64_t seq1 = _mbpEntry.GetSeq();
-
-				if (seq0 == seq1)
-					return true;
-			}
+		// The quote this book shows (this process's own or a copy of the server's); false while the instrument is not open or either side is empty.
+		bool TryGetQuote(const MarketByPrice64& marketByPrice, Data::Quote& quote)
+		{
+			bool isQuotable = Header().State.TradingStatus == TradingStatus::Open && marketByPrice.BidsCount() > 0 && marketByPrice.AsksCount() > 0;
+			quote = isQuotable ? Data::Quote(marketByPrice.BestBid(), marketByPrice.BestAsk(), TickSize()) : Data::Quote{};
+			return isQuotable;
 		}
 
 		std::string ToString() const
@@ -1295,7 +1211,7 @@ namespace Data
 	class Future final : public Instrument
 	{
 	public:
-		Future(int32_t id, Socket::SharedArrayEntry<Data::FutureHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
+		Future(Socket::SharedArrayEntry<Data::FutureHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
 		{
 		}
 
@@ -1316,7 +1232,7 @@ namespace Data
 	class Option final : public Instrument
 	{
 	public:
-		Option(int32_t id, Socket::SharedArrayEntry<Data::OptionHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
+		Option(Socket::SharedArrayEntry<Data::OptionHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
 		{
 		}
 
@@ -1336,7 +1252,7 @@ namespace Data
 	class Stock final : public Instrument
 	{
 	public:
-		Stock(int32_t id, Socket::SharedArrayEntry<Data::StockHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
+		Stock(Socket::SharedArrayEntry<Data::StockHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
 		{
 		}
 
@@ -1351,7 +1267,7 @@ namespace Data
 	class Index final : public Instrument
 	{
 	public:
-		Index(int32_t id, Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry, mbpEntry, exchangeRateEntry)
+		Index(Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(headerEntry, mbpEntry, exchangeRateEntry)
 		{
 		}
 	};
@@ -1361,7 +1277,7 @@ namespace Data
 	class Forex final : public Instrument
 	{
 	public:
-		Forex(int32_t id, Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry, mbpEntry, exchangeRateEntry)
+		Forex(Socket::SharedArrayEntry<InstrumentHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(headerEntry, mbpEntry, exchangeRateEntry)
 		{
 		}
 	};
@@ -1371,7 +1287,7 @@ namespace Data
 	class Perpetual final : public Instrument
 	{
 	public:
-		Perpetual(int32_t id, Socket::SharedArrayEntry<Data::PerpetualHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(id, headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
+		Perpetual(Socket::SharedArrayEntry<Data::PerpetualHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry) : Instrument(headerEntry.Cast<InstrumentHeader>(), mbpEntry, exchangeRateEntry)
 		{
 		}
 
@@ -1398,7 +1314,7 @@ namespace Data
 		}
 
 	public:
-		Spread(int32_t id, Socket::SharedArrayEntry<Data::LeggedHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry, std::vector<const Instrument*> legInstruments) : Instrument(id, headerEntry.Cast<Data::InstrumentHeader>(), mbpEntry, exchangeRateEntry), _legInstruments(std::move(legInstruments))
+		Spread(Socket::SharedArrayEntry<Data::LeggedHeader> headerEntry, Socket::SharedArrayEntry<MarketByPrice64> mbpEntry, Socket::SharedArrayEntry<double> exchangeRateEntry, std::vector<const Instrument*> legInstruments) : Instrument(headerEntry.Cast<Data::InstrumentHeader>(), mbpEntry, exchangeRateEntry), _legInstruments(std::move(legInstruments))
 		{
 			// Step 1: the legs as the risk loops read them, with the header's own weights
 			std::span<const LegHeader> legHeaders = Legged().Legs();

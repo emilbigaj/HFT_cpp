@@ -6,6 +6,7 @@
 #include <string>
 
 #include <cmath>
+#include <limits>
 
 #include "Clock.hpp"
 #include "DateTime.hpp"
@@ -30,6 +31,15 @@ namespace Execution
 		// Within this tier: not applied, or the score per lot below its benchmark.
 		bool IsWithin(int32_t rawMessages, double efficiency) const { return !IsApplied(rawMessages) || efficiency < Benchmark; }
 
+		// How near this tier is to a breach, for display (1 = breached): once applied, the score's share of the benchmark; before that,
+		// the raw messages' share of the threshold if the score is already at or over the benchmark, else 0. 0 for a tier of 0.
+		double GetWarningRatio(int32_t rawMessages, double efficiency) const
+		{
+			if (DailyRawMessages <= 0) return 0;
+			if (IsApplied(rawMessages)) return Benchmark <= 0 ? std::numeric_limits<double>::infinity() : efficiency / Benchmark;
+			return efficiency >= Benchmark ? static_cast<double>(rawMessages) / DailyRawMessages : 0;
+		}
+
 		std::string ToString() const
 		{
 			return Tools::Json::Serialize(*this);
@@ -48,8 +58,8 @@ namespace Execution
 
 	// CME's message weights (C# CMEGetWeightedMessage). C#'s IsRegularTradingHours is its SessionManager's IsInSession: false
 	// until Clock.Started runs Init (at construction, if the clock already runs), then set by Init and flipped only when the
-	// open or close reminder Init scheduled fires. C++ has no SessionManager: it asks the session at the clock's now at each
-	// call. The two differ before the clock starts (C# false) and between a session edge and the firing of its reminder.
+	// open or close reminder Init scheduled fires. C++ has no SessionManager: false until the clock runs, as C#'s, then it asks
+	// the session at the clock's now at each call. The two differ only between a session edge and the firing of its reminder.
 	class CMEGetWeightedMessage final
 	{
 	public:
@@ -57,7 +67,7 @@ namespace Execution
 
 		bool IsRegularTradingHours() const
 		{
-			return RegularTradingHours.Contains(Tools::Clock::UtcNow());
+			return Tools::Clock::IsRunning() && RegularTradingHours.Contains(Tools::Clock::UtcNow());
 		}
 
 		// The MEP's weight, and in emtWeightedMessage the EMT's (Excessive Messaging Threshold's): a new order 0, a cancel 3, an
@@ -144,6 +154,12 @@ namespace Execution
 			return rawMessages > Tier1.DailyRawMessages ? Tier1 : rawMessages > Tier2.DailyRawMessages ? Tier2 : Tier3;
 		}
 
+		// How near the day is to an MEP breach, for display: the highest of Tier1-3's warning ratios.
+		double GetMEPWarningRatio() const
+		{
+			return std::max(Tier1.GetWarningRatio(RawMessages, Efficiency()), std::max(Tier2.GetWarningRatio(RawMessages, Efficiency()), Tier3.GetWarningRatio(RawMessages, Efficiency())));
+		}
+
 		// Always sends, regardless of efficiency.
 		bool Send(OrderTargetAction orderTargetAction, bool isFrontMonthOutright, const CMEGetWeightedMessage& messageWeighter)
 		{
@@ -214,17 +230,29 @@ namespace Execution
 	{
 		Tools::Duration Duration = Tools::Duration::FromNanoseconds(0); //  0, 8
 		int32_t Limit = 0;                                              //  8, 4
-		int32_t RateLimitId = 0;                                        // 12, 4   0 as C#'s new RateLimit(); GetMaxLimits/GetMinLimits and the loader set it
+		int32_t RateLimitId = 0;                                        // 12, 4   0 as C#'s new RateLimit(); -1 from the (Duration, Limit) constructor, as C#'s
+
+		RateLimit() = default;
+
+		RateLimit(Tools::Duration duration, int32_t limit) : Duration(duration), Limit(limit), RateLimitId(-1)
+		{
+		}
+
+		bool operator==(const RateLimit&) const = default;   // C#'s record struct
 
 		// Unlimited in a 1 second window: only the 255-per-bucket burst cap remains (see Spec.md).
 		static RateLimit GetMaxLimits(int32_t rateLimitId)
 		{
-			return RateLimit{ Tools::Duration::FromSeconds(static_cast<int64_t>(1)), std::numeric_limits<int32_t>::max(), rateLimitId };
+			RateLimit rateLimit(Tools::Duration::FromSeconds(static_cast<int64_t>(1)), std::numeric_limits<int32_t>::max());
+			rateLimit.RateLimitId = rateLimitId;
+			return rateLimit;
 		}
 
 		static RateLimit GetMinLimits(int32_t rateLimitId)
 		{
-			return RateLimit{ Tools::Duration::FromSeconds(static_cast<int64_t>(1)), 0, rateLimitId };
+			RateLimit rateLimit(Tools::Duration::FromSeconds(static_cast<int64_t>(1)), 0);
+			rateLimit.RateLimitId = rateLimitId;
+			return rateLimit;
 		}
 
 		std::string ToString() const
@@ -266,13 +294,6 @@ namespace Execution
 		{
 			RateLimit = rateLimit;
 			BucketTimestamp = Tools::Timestamp(0); // nanos 0: the first send rolls the whole ring forward
-		}
-
-		// BucketCount-1, not BucketCount: the buckets then span Duration + one bucket, which is
-		// what keeps the count conservative.
-		ALWAYS_INLINE int64_t BucketNanoseconds() const
-		{
-			return RateLimit.Duration.TotalNanoseconds / (BucketCount - 1);
 		}
 
 		// Messages sent in the window ending at timestamp, rounded UP to a bucket boundary. Safe
@@ -355,6 +376,12 @@ namespace Execution
 		};
 
 	private:
+		// BucketCount-1, not BucketCount: the buckets then span Duration + one bucket, which is what keeps the count conservative.
+		ALWAYS_INLINE int64_t BucketNanoseconds() const
+		{
+			return RateLimit.Duration.TotalNanoseconds / (BucketCount - 1);
+		}
+
 		// Rolls the newest bucket forward to timestamp, zeroing every bucket it passes.
 		void Advance(Tools::Timestamp timestamp)
 		{

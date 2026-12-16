@@ -23,6 +23,14 @@ static int32_t s_failures = 0;
         }                                                                                        \
     } while (0)
 
+// OrderRisk's count is private, as C#'s: read from its first word (the layout ExecutionTests checks word by word)
+static size_t ActiveTargetsCount(const Execution::OrderRisk& orderRisk)
+{
+    uint16_t activeTargetsCount = 0;
+    std::memcpy(&activeTargetsCount, &orderRisk, sizeof(activeTargetsCount));
+    return activeTargetsCount;
+}
+
 int main()
 {
     using Execution::OrderId;
@@ -106,7 +114,7 @@ int main()
                 for (int32_t q : inFlight)
                     worst = std::max(worst, q);
                 CHECK(orderRisk.GetAbsWorstOrderQuantity() == worst);
-                CHECK(orderRisk.ActiveTargetsCount == inFlight.size());
+                CHECK(ActiveTargetsCount(orderRisk) == inFlight.size());
                 CHECK(orderRisk.IsFull() == (inFlight.size() == static_cast<size_t>(OrderRisk::MaxActiveTargets)));
             }
         }
@@ -129,7 +137,7 @@ int main()
             OrderRejectedReason reason = OrderRejectedReason::Unknown;
             CHECK(!orderRisk.TryAdd(quantity, reason));
             CHECK(reason == OrderRejectedReason::QuantityNotValid);
-            CHECK(orderRisk.ActiveTargetsCount == 0);
+            CHECK(ActiveTargetsCount(orderRisk) == 0);
         }
 
         // A zeroed row reserves nothing.
@@ -391,9 +399,9 @@ int main()
             header.Future.Contract = Data::ContractPeriod::FromString("2026-12");
             *reinterpret_cast<double*>(rateRow.Bytes + 64) = usdRate;
             new (bookRow.Bytes + 64) Data::MarketByPrice64();
-            return Data::Future(0, Socket::SharedArrayEntry<Data::FutureHeader>(headerRow.Bytes, Tools::Access::Write), Socket::SharedArrayEntry<Data::MarketByPrice64>(bookRow.Bytes, Tools::Access::Write), Socket::SharedArrayEntry<double>(rateRow.Bytes, Tools::Access::Write));
+            return Data::Future(Socket::SharedArrayEntry<Data::FutureHeader>(headerRow.Bytes, Tools::Access::Write), Socket::SharedArrayEntry<Data::MarketByPrice64>(bookRow.Bytes, Tools::Access::Write), Socket::SharedArrayEntry<double>(rateRow.Bytes, Tools::Access::Write));
         };
-        auto fill = [](double price, int32_t quantity, Execution::FillType fillType)
+        auto fill = [](double price, int32_t quantity, Data::FillType fillType)
         {
             Execution::Fill result;
             result.Price = price;
@@ -407,27 +415,27 @@ int main()
         Data::Future es = newFuture(headerRow, bookRow, rateRow, 50, 1, Data::Fee{ 0.40, Data::FeeType::PerContract }, Data::Fee{ 1.38, Data::FeeType::PerContract }, Data::Fee{ 0.25, Data::FeeType::PerContract });
         CHECK(es.Symbol() == "Future XCME ES 2026-12");
         Execution::PositionHeader position;
-        position.OnFill(fill(6000, 2, Execution::FillType::Maker), es);
+        position.OnFill(fill(6000, 2, Data::FillType::Maker), es);
         CHECK(near(position.ExchangeFees, 0.80) && near(position.ClearingFees, 0.50) && near(position.RealizedProfit, -1.30));
-        position.OnFill(fill(6001, -2, Execution::FillType::Taker), es);
+        position.OnFill(fill(6001, -2, Data::FillType::Taker), es);
         CHECK(near(position.ExchangeFees, 3.56) && near(position.ClearingFees, 1.00) && near(position.RealizedProfit, 95.44));
-        position.OnFill(fill(6001, 3, Execution::FillType::Transfer), es);
+        position.OnFill(fill(6001, 3, Data::FillType::Transfer), es);
         CHECK(near(position.ExchangeFees, 3.56) && near(position.ClearingFees, 1.00) && near(position.RealizedProfit, 95.44) && position.Quantity == 3);
-        position.OnFill(fill(6001, -3, Execution::FillType::Auction), es);
+        position.OnFill(fill(6001, -3, Data::FillType::Auction), es);
         CHECK(near(position.ExchangeFees, 7.70) && near(position.ClearingFees, 1.75) && near(position.RealizedProfit, 90.55));
 
         Row yenHeaderRow, yenBookRow, yenRateRow;
         Data::Future yen = newFuture(yenHeaderRow, yenBookRow, yenRateRow, 500, 0.0064, Data::Fee{ -0.30, Data::FeeType::PerContract }, Data::Fee{ 0.95, Data::FeeType::PerContract }, Data::Fee{ 0.20, Data::FeeType::PerContract });
         Execution::PositionHeader yenPosition;
-        yenPosition.OnFill(fill(50000, 1, Execution::FillType::Maker), yen);
+        yenPosition.OnFill(fill(50000, 1, Data::FillType::Maker), yen);
         CHECK(near(yenPosition.ExchangeFees, -0.30) && near(yenPosition.ClearingFees, 0.20) && near(yenPosition.RealizedProfit, 0.10));
-        yenPosition.OnFill(fill(50010, -1, Execution::FillType::Taker), yen);
+        yenPosition.OnFill(fill(50010, -1, Data::FillType::Taker), yen);
         CHECK(near(yenPosition.ExchangeFees, 0.65) && near(yenPosition.ClearingFees, 0.40) && near(yenPosition.RealizedProfit, 30.95));
 
         Row eurHeaderRow, eurBookRow, eurRateRow;
         Data::Future eur = newFuture(eurHeaderRow, eurBookRow, eurRateRow, 125000, 1, Data::Fee{ 0.2, Data::FeeType::BasisPoints }, Data::Fee{ 0, Data::FeeType::PerContract }, Data::Fee{ 0, Data::FeeType::PerContract });
         Execution::PositionHeader eurPosition;
-        eurPosition.OnFill(fill(1.0850, 3, Execution::FillType::Maker), eur);
+        eurPosition.OnFill(fill(1.0850, 3, Data::FillType::Maker), eur);
         CHECK(near(eurPosition.ExchangeFees, 8.1375) && near(eurPosition.RealizedProfit, -8.1375));
 
         // The fee totals survive a position line; a line without them reads 0
@@ -569,6 +577,38 @@ int main()
 
         CHECK(Provider::GetFullTypeName(typeid(Provider::ServerContext)) == "Provider.ServerContext");
         CHECK(Provider::GetFullTypeName(typeid(Provider::ClientContext)) == "Provider.ClientContext");
+    }
+
+    // ---------------------------------------------------------------------
+    // The C# audit of 2026-12-16, its Execution items as C# has them
+    // ---------------------------------------------------------------------
+    {
+        // RL-3: C#'s record struct: (Duration, Limit) gives RateLimitId -1, new RateLimit() 0, and value equality
+        Execution::RateLimit rateLimit(Tools::Duration::FromSeconds(static_cast<int64_t>(2)), 7);
+        CHECK(rateLimit.RateLimitId == -1 && rateLimit.Limit == 7);
+        CHECK(Execution::RateLimit().RateLimitId == 0);
+        CHECK(Execution::RateLimit::GetMaxLimits(3).RateLimitId == 3 && Execution::RateLimit::GetMinLimits(4).Limit == 0);
+        CHECK(rateLimit == Execution::RateLimit(Tools::Duration::FromSeconds(static_cast<int64_t>(2)), 7));
+        CHECK(rateLimit != Execution::RateLimit::GetMinLimits(-1));
+
+        // RL-2: the warning ratios, as C#'s
+        Execution::MessageEfficiencyTier tier{ .DailyRawMessages = 100, .Benchmark = 4 };
+        CHECK(Execution::MessageEfficiencyTier{}.GetWarningRatio(500, 9) == 0);
+        CHECK(tier.GetWarningRatio(101, 2) == 0.5);
+        CHECK(tier.GetWarningRatio(50, 4) == 0.5 && tier.GetWarningRatio(50, 3) == 0);
+        CHECK(std::isinf(Execution::MessageEfficiencyTier{ .DailyRawMessages = 1, .Benchmark = 0 }.GetWarningRatio(2, 1)));
+        Execution::MessageEfficiency messageEfficiency;
+        messageEfficiency.Tier2 = tier;
+        messageEfficiency.RawMessages = 101;
+        messageEfficiency.WeightedMessages = 3;
+        CHECK(messageEfficiency.GetMEPWarningRatio() == 0.75);
+
+        // RL-1: no regular trading hours before the clock runs, as C#'s SessionManager before Clock.Started
+        Execution::CMEGetWeightedMessage weighter;
+        CHECK(Tools::Clock::IsRunning() || !weighter.IsRegularTradingHours());
+
+        // OR-3: FillType is Data's, as C#'s
+        static_assert(std::is_same_v<decltype(Execution::Fill{}.FillType), Data::FillType>);
     }
 
     if (s_failures == 0)

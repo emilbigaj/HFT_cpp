@@ -59,10 +59,14 @@ namespace Provider
 
 		std::string Message;
 
-		// C#'s Object holding the Exception. Held outside the wire/JSON layout: the producer captures the live
-		// exception via std::current_exception() — a refcount bump, no copy or slicing — and ToBytes renders it on
-		// the alert thread, as C# renders exception.ToString() there. Null on other alerts.
+		// C#'s Object holding the Exception. Held outside the wire/JSON layout, and rendered by ToBytes on the alert thread, as
+		// C# renders exception.ToString() there. From inside the handler that caught it the live exception is held
+		// (std::current_exception(): a refcount bump, no copy or slicing); from anywhere else its type, its what() and what it
+		// nests are held, since a reference cannot be kept. Null and empty on other alerts.
 		std::exception_ptr Exception;
+		const std::type_info* ExceptionType = nullptr;
+		std::string ExceptionWhat;
+		std::exception_ptr InnerException;
 		std::source_location Location;
 
 		Alert() = default;
@@ -81,8 +85,17 @@ namespace Provider
 			: Header(AlertType::Exception), Timestamp(Tools::Clock::UtcNow()), Object(std::monostate{}),
 			  Exception(std::move(exception)), Location(location) {}
 
-		// ToString()/JSON includes Object (glaze writes the active alternative). An empty Symbol and a
-		// monostate Object are C#'s nulls, so they are left out. On the wire it's the raw struct bytes
+		// Deferred-exception alert from outside the handler: its text is rendered by ToBytes from what is copied here.
+		Alert(const std::exception& exception, std::source_location location)
+			: Header(AlertType::Exception), Timestamp(Tools::Clock::UtcNow()), Object(std::monostate{}),
+			  ExceptionType(&typeid(exception)), ExceptionWhat(exception.what()), Location(location)
+		{
+			if (const std::nested_exception* nested = dynamic_cast<const std::nested_exception*>(&exception))
+				InnerException = nested->nested_ptr();
+		}
+
+		// ToString()/JSON includes Object (glaze writes the active alternative). An empty Symbol, a monostate Object and an
+		// empty Message are C#'s nulls, so they are left out (an exception alert's Message is null in C#). On the wire it's the raw struct bytes
 		// instead — the two representations are independent.
 		struct glaze
 		{
@@ -92,7 +105,7 @@ namespace Provider
 				"Timestamp", &T::Timestamp,
 				"Symbol", Tools::OmitEmpty<&T::Symbol>,
 				"Object", Tools::OmitEmpty<&T::Object>,
-				"Message", &T::Message
+				"Message", Tools::OmitEmpty<&T::Message>
 			);
 		};
 
@@ -147,6 +160,8 @@ namespace Provider
 				case AlertType::Exception:
 					if (Exception)
 						message = FormatException(Exception, Location); // rendered here, on the alert thread, not at OnException on the caller's
+					else if (ExceptionType != nullptr)
+						message = FormatException(*ExceptionType, ExceptionWhat, InnerException, Location);
 					break;
 				default:
 					break;
@@ -154,22 +169,6 @@ namespace Provider
 			if (!message.empty())
 				dst = dst.subspan(AsciiGetBytes(message, dst));
 			return static_cast<int32_t>(capacity - dst.size());
-		}
-
-		// Rich text for an exception: "<file>:<line> in <function>\n<Type>: <what>"
-		// with "\nCaused by: <Type>: <what>" appended for each level of std::throw_with_nested.
-		static std::string FormatException(std::exception_ptr exception, const std::source_location& location)
-		{
-			std::string out = FormatLocation(location);
-			AppendException(out, std::move(exception));
-			return out;
-		}
-
-		static std::string FormatException(const std::exception& exception, const std::source_location& location)
-		{
-			std::string out = FormatLocation(location);
-			AppendException(out, exception);
-			return out;
 		}
 
 	private:
@@ -240,17 +239,33 @@ namespace Provider
 			return written;
 		}
 
-		static std::string FormatLocation(const std::source_location& location)
+		// C#'s exception.ToString() as near as C++ has it: "<Type>: <what>", each nested exception after "\n ---> " and closed by
+		// "\n   --- End of inner exception stack trace ---", then the one frame C++ knows, the caller's, as a .NET stack line.
+		// The type is C++'s (std::runtime_error is "runtime_error"), and there is no stack trace beyond that frame.
+		static std::string FormatException(std::exception_ptr exception, const std::source_location& location)
 		{
 			std::string out;
-			out.reserve(256);
-			out += location.file_name();
-			out += ':';
-			out += std::to_string(location.line());
-			out += " in ";
-			out += location.function_name();
-			out += '\n';
+			AppendException(out, std::move(exception));
+			AppendLocation(out, location);
 			return out;
+		}
+
+		static std::string FormatException(const std::type_info& type, std::string_view what, std::exception_ptr innerException, const std::source_location& location)
+		{
+			std::string out;
+			AppendException(out, type, what, std::move(innerException));
+			AppendLocation(out, location);
+			return out;
+		}
+
+		static void AppendLocation(std::string& out, const std::source_location& location)
+		{
+			out += "\n   at ";
+			out += location.function_name();
+			out += " in ";
+			out += location.file_name();
+			out += ":line ";
+			out += std::to_string(location.line());
 		}
 
 		static void AppendException(std::string& out, std::exception_ptr exception)
@@ -261,7 +276,8 @@ namespace Provider
 			}
 			catch (const std::exception& e)
 			{
-				AppendException(out, e);
+				const std::nested_exception* nested = dynamic_cast<const std::nested_exception*>(&e);
+				AppendException(out, typeid(e), e.what(), nested != nullptr ? nested->nested_ptr() : nullptr);
 			}
 			catch (...)
 			{
@@ -269,20 +285,19 @@ namespace Provider
 			}
 		}
 
-		static void AppendException(std::string& out, const std::exception& e)
+		static void AppendException(std::string& out, const std::type_info& type, std::string_view what, std::exception_ptr innerException)
 		{
-			out += Tools::GetTypeName(typeid(e));
-			out += ": ";
-			out += e.what();
-
-			try
+			out += Tools::GetTypeName(type);
+			if (!what.empty())
 			{
-				std::rethrow_if_nested(e);
+				out += ": ";
+				out += what;
 			}
-			catch (...)
+			if (innerException)
 			{
-				out += "\nCaused by: ";
-				AppendException(out, std::current_exception());
+				out += "\n ---> ";
+				AppendException(out, std::move(innerException));
+				out += "\n   --- End of inner exception stack trace ---";
 			}
 		}
 	};
@@ -363,7 +378,7 @@ namespace Provider
 		AlertManager& operator=(AlertManager&&) = delete;
 
 		// Queues the exception for the alert thread, which renders its text. Called from the catch handler that caught
-		// it, the exception is held (a refcount bump) and rendered there; otherwise its text is rendered here, since a
+		// it, the exception is held (a refcount bump); otherwise its type, what() and nested exception are copied, since a
 		// reference cannot be kept. Never throws.
 		void OnException(const std::exception& exception, std::source_location location = std::source_location::current())
 		{
@@ -375,7 +390,7 @@ namespace Provider
 				if (IsSameException(current, exception))
 					_state->Queue.Add(Alert(std::move(current), location));
 				else
-					_state->Queue.Add(Alert(AlertType::Exception, Alert::FormatException(exception, location)));
+					_state->Queue.Add(Alert(exception, location));
 			}
 			catch (...)
 			{
@@ -464,11 +479,20 @@ namespace Provider
 						std::cout << "AlertManager.WriteToSocket() failed. Payload:\n"
 								  << alert.Message << "\nCause:\n" << exception.what() << std::endl;
 					}
+					catch (...)   // C#'s catch (Exception) takes every throw; one from a foreign library must not end the thread
+					{
+						std::cout << "AlertManager.WriteToSocket() failed. Payload:\n"
+								  << alert.Message << "\nCause:\nunknown exception" << std::endl;
+					}
 				}
 			}
 			catch (const std::exception& exception)
 			{
 				std::cout << "AlertManager.ConsumeLoop() crashed: " << exception.what() << std::endl;
+			}
+			catch (...)
+			{
+				std::cout << "AlertManager.ConsumeLoop() crashed: unknown exception" << std::endl;
 			}
 		}
 

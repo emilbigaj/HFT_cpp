@@ -58,12 +58,19 @@ namespace Provider
         const int32_t _clientId;
 
     public:
+        Execution::AlgoStatus AlgoStatus() const { return _headerEntry.GetReadonlyRef().AlgoStatus; }
+
+        // True while this strategy's algo may trade the instrument: neither its own switch nor the server's master is Stopped. Hot path: two byte reads.
+        bool CanAlgoTrade() const;   // Implemented inline in Context.hpp: it asks the context
+
         Data::Instrument& Instrument;
 
-        Position(Data::Instrument& instrument, Socket::SharedArrayEntry<Execution::PositionHeader> headerEntry, Context& context, int32_t clientId)
-            : _context(context), _headerEntry(headerEntry), _isOrderActive(0), _clientId(clientId), Instrument(instrument)
-        {
-        }
+        static constexpr std::string_view s_profitSeriesName = "Profit";       // a book's profit series; a root's and a contract's put their own name after it
+        static constexpr std::string_view s_positionSeriesName = "Position";   // a root's and a contract's quantity series, followed by its name
+        std::string ProfitSeriesName() const { return std::string(s_profitSeriesName) + " " + Instrument.ShortSymbol(); }       // its profit series, "Profit ES Dec26": its equity curve
+        std::string PositionSeriesName() const { return std::string(s_positionSeriesName) + " " + Instrument.ShortSymbol(); }   // its quantity series, "Position ES Dec26"
+
+        Position(Data::Instrument& instrument, Context& context, int32_t clientId);   // Implemented inline in Context.hpp: it looks up its header there
 
     private:
         // Context keys order rows by OrderId; build one whose GlobalIndex is (clientId, localIndex).
@@ -73,7 +80,7 @@ namespace Provider
         }
 
     public:
-        const Execution::PositionHeader& Header() { return _headerEntry.GetReadonlyRef(); }
+        const Socket::SharedArrayEntry<Execution::PositionHeader>& PositionHeader() const { return _headerEntry; }
 
         Profit GetProfit(); // Implemented inline in Context.hpp: it stamps with Clock, declared there
 
@@ -94,8 +101,16 @@ namespace Provider
                 PositionChanged(_lastPositionHeader);
         }
 
+        std::function<void(const Execution::Fill&)> Fill;
+
+        void OnFill(const Execution::Fill& fill)
+        {
+            if (Fill)
+                Fill(fill);
+        }
+
     private:
-        Execution::PositionHeader _lastPositionHeader = {};
+        Execution::PositionHeader _lastPositionHeader;   // all zeros, as C#'s default(PositionHeader): set in the constructor
 
     public:
         void OnOrderDone(int32_t localOrderIndex)

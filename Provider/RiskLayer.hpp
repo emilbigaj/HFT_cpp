@@ -87,9 +87,7 @@ public:
     ALWAYS_INLINE Tools::Bitset64 ValidateInstrument(int32_t strategyId, int32_t instrumentId, Data::Venue venue)
     {
         Tools::Bitset64 orderRejectedReasons;
-        const ServerHeader& serverHeader = _context.ServerHeader().GetReadonlyRef();
-
-        bool isValidInstrumentId = instrumentId >= 0 && instrumentId < serverHeader.InstrumentIds.Length();
+        bool isValidInstrumentId = instrumentId >= 0 && instrumentId < _context.InstrumentIds().Length();
         if (!isValidInstrumentId)
         {
             orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::InstrumentIdNotValid));
@@ -117,7 +115,7 @@ public:
     // Whether this venue in this status takes this action: its row of TradingRules (see Spec.md "Trading status").
     ALWAYS_INLINE static bool MaySend(Data::TradingStatus tradingStatus, Data::Venue venue, Execution::OrderTargetAction orderTargetAction)
     {
-        const Data::TradingRules& tradingRules = Data::s_tradingRulesByVenue[static_cast<uint8_t>(venue)];
+        const Data::TradingRules& tradingRules = Data::TradingRules::s_tradingRulesByVenue[static_cast<uint8_t>(venue)];
         switch (orderTargetAction)
         {
             case Execution::OrderTargetAction::Create:
@@ -209,7 +207,7 @@ private:
         {
             int32_t legSide = orderSideSign * ((leg.Weight > 0) - (leg.Weight < 0));
             int32_t legMagnitudeDelta = magnitudeDelta * std::abs(leg.Weight);
-            // Seq-bumped (single writer: two plain seq stores) so a reader sees an untorn row and the TCP mirror ships the change.
+            // Seq-bumped (single writer: two release stores) so Read() sees an untorn row and the TCP mirror ships the change.
             Socket::SharedArrayEntry<Execution::WorkingRisk>& workingRiskEntry = _context.GetWorkingRisk(leg.InstrumentId);
             Execution::WorkingRisk& workingRisk = workingRiskEntry.GetRef();
             workingRiskEntry.AcquireLock();
@@ -351,7 +349,8 @@ public:
         int32_t instrumentId = position.Instrument.InstrumentId;
         _context.GetWorkingRisk(instrumentId).Write(Execution::WorkingRisk{ .Position = _context.GetPositionHeader(instrumentId).GetReadonlyRef().Quantity });
 
-        // As C#'s event: the instrument raises it only when its status changes (Instrument::OnTradingStatusUpdate)
+        // The instrument raises it only when its status changes (Instrument::OnTradingStatusUpdate). One slot, not C#'s multicast
+        // event: only RiskLayer sets it (C# strategies add their own handlers; C++ has none), and Client clears it on Dispose
         if (isAlgoClient)
             position.Instrument.TradingStatusUpdateEvent = [this](const Data::TradingStatusUpdate& tradingStatusUpdate) { OnTradingStatusUpdate(tradingStatusUpdate); };
     }

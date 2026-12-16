@@ -135,6 +135,23 @@ namespace Provider
 		int32_t StrategyId = -1;
 		int32_t InstrumentId = -1;
 		Execution::AlgoStatus AlgoStatus = Execution::AlgoStatus::Stopped;
+
+		std::string ToString() const
+		{
+			return Tools::Json::Serialize(*this);
+		}
+
+		struct glaze
+		{
+			using T = ControlAlgoStatus;
+			static constexpr auto value = glz::object(
+				"Header", &T::Header,
+				"ClientId", &T::ClientId,
+				"StrategyId", &T::StrategyId,
+				"InstrumentId", &T::InstrumentId,
+				"AlgoStatus", &T::AlgoStatus
+			);
+		};
 	};
 	static_assert(Tools::PlainOldData<ControlAlgoStatus>);
 	static_assert(sizeof(ControlAlgoStatus) == 17, "ControlAlgoStatus must be 17 bytes");
@@ -161,6 +178,9 @@ namespace Provider
 			riskLimit.MaxFillsPerSession = MaxFillsPerSession;
 			return riskLimit;
 		}
+
+		// The same limits on the same row as a request, left waiting for an answer instead of applied.
+		struct RiskLimitRequest NewRiskLimitRequest() const;   // defined below RiskLimitRequest
 
 		std::string ToString() const
 		{
@@ -201,7 +221,16 @@ namespace Provider
 		int32_t ClientId = -1;     // the GUI that sent it
 		int32_t StrategyId = -1;   // the limit asked for: 0 the firm's, otherwise that strategy's
 		RiskLimitRequestState State = RiskLimitRequestState::None;
-		Execution::RiskLimit RiskLimit = Execution::RiskLimit(-1);   // the limits asked for: Timestamp MinValue until the server stamps it on arrival; an answer echoes that stamp
+		Execution::RiskLimit RiskLimit = Execution::RiskLimit(-1);   // the limits asked for: 0s and Timestamp MinValue until the server stamps it on arrival; an answer echoes that stamp
+
+		// This GUI's answer to the request: a copy of it in the given state.
+		RiskLimitRequest NewAnswer(RiskLimitRequestState state, int32_t clientId) const
+		{
+			RiskLimitRequest answer = *this;
+			answer.State = state;
+			answer.ClientId = clientId;
+			return answer;
+		}
 
 		std::string ToString() const
 		{
@@ -221,6 +250,16 @@ namespace Provider
 		};
 	};
 	static_assert(Tools::PlainOldData<RiskLimitRequest>);
+
+	inline RiskLimitRequest ControlRiskLimit::NewRiskLimitRequest() const
+	{
+		RiskLimitRequest riskLimitRequest;
+		riskLimitRequest.ClientId = ClientId;
+		riskLimitRequest.StrategyId = StrategyId;
+		riskLimitRequest.State = RiskLimitRequestState::Requested;
+		riskLimitRequest.RiskLimit = NewRiskLimit();
+		return riskLimitRequest;
+	}
 	static_assert(sizeof(Execution::RiskLimit) == 28);
 	static_assert(sizeof(RiskLimitRequest) == 41 && offsetof(RiskLimitRequest, ClientId) == 4 && offsetof(RiskLimitRequest, StrategyId) == 8
 		&& offsetof(RiskLimitRequest, State) == 12 && offsetof(RiskLimitRequest, RiskLimit) == 13);
@@ -247,7 +286,7 @@ namespace Provider
 			fill.FillId = static_cast<uint64_t>(timestamp.NanosSinceEpoch);
 			fill.Price = Price;
 			fill.Quantity = quantity;
-			fill.FillType = Execution::FillType::Transfer;
+			fill.FillType = Data::FillType::Transfer;
 			return fill;
 		}
 
@@ -311,6 +350,14 @@ namespace Provider
 	static_assert(offsetof(CoreGroup, CoreGroupId) == 16);
 	static_assert(offsetof(CoreGroup, ReservedCoreId) == 32);
 
+	// The live calendar's process, posted by CalendarPublisher in the letterbox <server>/CalendarHeader; a server that requires a
+	// calendar refuses to start unless it names a live process (see Spec.md "Production calendar processes"). WIRE: 4 bytes, mirrored by the C++ server.
+	struct CalendarHeader final
+	{
+		int32_t CalendarProcessId = 0;   // @0: CalendarPublisher's process id; 0 none
+	};
+	static_assert(Tools::PlainOldData<CalendarHeader> && sizeof(CalendarHeader) == 4);
+
 	struct ServerHeader final
 	{
 		Tools::String256 ServerName;   // 256 bytes since 2026-10-20 (was 128): names are full folder paths
@@ -368,13 +415,6 @@ namespace Provider
 	// ServerProcessId is the newest wire field; C# asserts the same size at type-init.
 	static_assert(sizeof(ServerHeader) == 305 && offsetof(ServerHeader, Persistance) == 300 && offsetof(ServerHeader, ServerProcessId) == 301);
 
-	// The live calendar's process, posted by CalendarPublisher in the letterbox <server>/CalendarHeader; a server that requires a
-	// calendar refuses to start unless it names a live process (see Spec.md "Production calendar processes"; C#'s CalendarHeader). 4 bytes.
-	struct CalendarHeader final
-	{
-		int32_t CalendarProcessId = 0;   // @0: CalendarPublisher's process id; 0 none
-	};
-	static_assert(Tools::PlainOldData<CalendarHeader> && sizeof(CalendarHeader) == 4);
 	static_assert(offsetof(AllocateInstrument, ClientId) == 4
 		&& offsetof(AllocateInstrument, InstrumentHeaderId) == 8
 		&& offsetof(AllocateInstrument, InstrumentId) == 12

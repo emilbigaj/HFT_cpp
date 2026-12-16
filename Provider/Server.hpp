@@ -38,6 +38,17 @@
 namespace Provider
 {
 
+// Server owns no latency: everything here happens the moment it is called. ServerSimulator
+// wraps it and supplies the timing -
+//
+//   exchange -> latency queue -> ServerSimulator -> Server -> socket -> client
+//   client   -> socket -> Server -> ServerSimulator -> latency queue -> exchange
+//
+// so the inbound exchange-facing methods (OnFill/OnOrderState/OnOrderRejected/OnMarketByPrice/
+// OnTrade) are called on release from the queue, and the outbound callbacks (OrderTarget, Fill, ...)
+// are where the simulator re-applies delay on the way out. In realtime the same methods are driven
+// by the vendor session on the CoreGroup thread itself - one loop per segment runs ReadFromIlink()
+// then ReadFromClients() - with no queue at either end and no separate RX thread.
 class Server
 {
 public:
@@ -198,6 +209,40 @@ public:
 
     }
 
+private:
+    static inline const std::array<const char*, 7> s_subDirectories =
+        { "Alerts", "Audit", "Fills", "Positions", "Series", "Clients", "Instruments" };
+
+    void ThrowIfCalendarRequiredAndNotRunning() const
+    {
+        if (IsCalendarRequired && Tools::Clock::Mode() == Tools::ClockMode::Realtime)
+            ServerContext::ThrowIfCalendarNotRunning(ServerName.string());
+    }
+
+    // Outside Realtime the server's own output directories are emptied, so a backtest starts from a
+    // clean slate rather than replaying yesterday's clients, instruments, fills and positions.
+    void InitDirectories()
+    {
+        // Before anything is deleted: a simulation run against a live server's name must throw here, not after wiping its files.
+        ServerContext::ThrowIfInvalidServerName(ServerName);
+        for (const char* subDirectory : s_subDirectories)
+        {
+            std::filesystem::path subDirectoryPath = ServerName / subDirectory;
+            std::filesystem::create_directories(subDirectoryPath);
+
+            if (Tools::Clock::Mode() == Tools::ClockMode::Realtime)
+                continue;
+
+            std::error_code error;
+            for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(subDirectoryPath, error))
+            {
+                if (entry.is_regular_file(error))
+                    std::filesystem::remove(entry.path(), error);
+            }
+        }
+    }
+
+public:
     // Starts the listen thread. Call after LoadClients()/LoadInstruments() so the poll thread
     // cannot race them for the same clientId. Persistance comes from the ServerHeader, not here.
     void Connect()
@@ -235,8 +280,9 @@ public:
         _orderTargetSockets[static_cast<size_t>(instrument.Header().State.CoreGroupId)]->Write(orderTarget);
     }
 
-    // Per-CoreGroup hot poll: ONE thread per CoreGroup busy-polls this with its own coreGroupId,
-    // reading every connected client's channel for THIS segment and dispatching its OrderTargets.
+    // Per-CoreGroup hot loop: ONE thread per CoreGroup runs ReadFromIlink() then this with its own
+    // coreGroupId, so exchange fills/states/rejects and every connected client's targets and controls
+    // for THIS segment apply on the same thread - every row the segment owns has exactly one writer.
     // One reader thread per (client, channel) => SPSC-safe; different segments touch different
     // ReadOnlySockets. It also drains the injection socket first (off-thread cancels).
     // Realtime: the caller wraps each call in try/catch -> AlertManager::OnException and keeps polling; an exception must never end the process.
@@ -269,13 +315,13 @@ public:
                 {
                     case static_cast<uint8_t>(Execution::OrderType::OrderTarget):
                     {
-                        const Execution::OrderTarget& orderTarget = *reinterpret_cast<const Execution::OrderTarget*>(rdst.data());
+                        const Execution::OrderTarget& orderTarget = AsRef<Execution::OrderTarget>(rdst);
                         OnOrderTarget(orderTarget);
                         break;
                     }
                     case static_cast<uint8_t>(Execution::OrderType::OrderRejected):
                     {
-                        const Execution::OrderRejected& orderRejected = *reinterpret_cast<const Execution::OrderRejected*>(rdst.data());
+                        const Execution::OrderRejected& orderRejected = AsRef<Execution::OrderRejected>(rdst);
                         // A manual order is not the algo's: its refusal never stops the strategy it books to (see Spec.md).
                         if (orderRejected.OrderHeader.OrderId.IsAlgoOrder())
                             OnControlAlgoStatus(orderRejected.OrderHeader.OrderId.StrategyId(), orderRejected.OrderHeader.OrderId.InstrumentId(), Execution::AlgoStatus::Stopped);
@@ -283,19 +329,19 @@ public:
                     }
                     case static_cast<uint8_t>(Provider::ControlType::RiskLimit):
                     {
-                        const Provider::ControlRiskLimit& controlRiskLimit = *reinterpret_cast<const Provider::ControlRiskLimit*>(rdst.data());
+                        const Provider::ControlRiskLimit& controlRiskLimit = AsRef<Provider::ControlRiskLimit>(rdst);
                         OnControlRiskLimit(controlRiskLimit);
                         break;
                     }
                     case static_cast<uint8_t>(Provider::ControlType::RiskLimitRequest):
                     {
-                        const Provider::RiskLimitRequest& riskLimitRequest = *reinterpret_cast<const Provider::RiskLimitRequest*>(rdst.data());
+                        const Provider::RiskLimitRequest& riskLimitRequest = AsRef<Provider::RiskLimitRequest>(rdst);
                         OnRiskLimitRequest(riskLimitRequest);
                         break;
                     }
                     case static_cast<uint8_t>(Provider::ControlType::AlgoStatus):
                     {
-                        const Provider::ControlAlgoStatus& controlAlgoStatus = *reinterpret_cast<const Provider::ControlAlgoStatus*>(rdst.data());
+                        const Provider::ControlAlgoStatus& controlAlgoStatus = AsRef<Provider::ControlAlgoStatus>(rdst);
                         OnControlAlgoStatus(controlAlgoStatus.StrategyId, controlAlgoStatus.InstrumentId, controlAlgoStatus.AlgoStatus);
                         // Why: a user's stop or reduce-only ends the algo's orders now, not on its next tick (a working order could still grow
                         // the position); the algo sends again what reduce-only allows; a reject's stop (above) leaves them to the algo
@@ -305,13 +351,13 @@ public:
                     }
                     case static_cast<uint8_t>(Provider::ControlType::TransferPosition):
                     {
-                        const Provider::ControlTransferPosition& controlTransferPosition = *reinterpret_cast<const Provider::ControlTransferPosition*>(rdst.data());
+                        const Provider::ControlTransferPosition& controlTransferPosition = AsRef<Provider::ControlTransferPosition>(rdst);
                         OnControlTransferPosition(controlTransferPosition);
                         break;
                     }
                     case static_cast<uint8_t>(Execution::OrderType::PositionOrderTarget):
                     {
-                        const Execution::PositionOrderTarget& positionOrderTarget = *reinterpret_cast<const Execution::PositionOrderTarget*>(rdst.data());
+                        const Execution::PositionOrderTarget& positionOrderTarget = AsRef<Execution::PositionOrderTarget>(rdst);
                         OnPositionOrderTarget(positionOrderTarget);
                         break;
                     }
@@ -326,6 +372,41 @@ public:
         if (drainRequest != _drainAcknowledgedByCoreGroupId[coreGroupId].Value.load(std::memory_order_relaxed))
             _drainAcknowledgedByCoreGroupId[coreGroupId].Value.store(drainRequest, std::memory_order_release);
         return isRead;
+    }
+
+    // Realtime: the caller wraps each call in try/catch -> AlertManager::OnException and keeps polling; an exception must never end the process.
+    void ReadAdmin()
+    {
+        std::span<const uint8_t> rdst;
+        for(int32_t clientId : _serverSocket.ClientIds())
+        {
+            while (_serverSocket.TryRead(clientId, Socket::SocketChannel::Admin, rdst) == Socket::ReadStatus::New)
+            {
+                if (rdst.empty())
+                    continue;
+                uint8_t msgType = rdst[0];
+                switch (msgType)
+                {
+                    case static_cast<uint8_t>(AllocateType::Instrument):
+                    {
+                        Provider::AllocateInstrument allocateInstrument = AsRef<Provider::AllocateInstrument>(rdst);
+                        // Why the catch: the client blocks on the reply, so a failed allocation still answers it, refused (see Spec.md "Refused allocation")
+                        try { OnAllocateInstrument(clientId, allocateInstrument); }
+                        catch (...) { WriteToAdmin(clientId, AsRef<Provider::AllocateInstrument>(rdst).NewRefused()); throw; }
+                        break;
+                    }
+                    case static_cast<uint8_t>(AllocateType::Position):
+                    {
+                        Provider::AllocatePosition allocatePosition = AsRef<Provider::AllocatePosition>(rdst);
+                        try { OnAllocatePosition(clientId, allocatePosition); }
+                        catch (...) { WriteToAdmin(clientId, AsRef<Provider::AllocatePosition>(rdst).NewRefused()); throw; }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        }
     }
 
     // CoreGroup thread only - the row's sole writer. Config fields in place under the seq bump; the working quantities live on
@@ -585,41 +666,6 @@ private:
 
 public:
 
-    // Realtime: the caller wraps each call in try/catch -> AlertManager::OnException and keeps polling; an exception must never end the process.
-    void ReadAdmin()
-    {
-        std::span<const uint8_t> rdst;
-        for(int32_t clientId : _serverSocket.ClientIds())
-        {
-            while (_serverSocket.TryRead(clientId, Socket::SocketChannel::Admin, rdst) == Socket::ReadStatus::New)
-            {
-                if (rdst.empty())
-                    continue;
-                uint8_t msgType = rdst[0];
-                switch (msgType)
-                {
-                    case static_cast<uint8_t>(AllocateType::Instrument):
-                    {
-                        Provider::AllocateInstrument allocateInstrument = *reinterpret_cast<const Provider::AllocateInstrument*>(rdst.data());
-                        // Why the catch: the client blocks on the reply, so a failed allocation still answers it, refused (see Spec.md "Refused allocation")
-                        try { OnAllocateInstrument(clientId, allocateInstrument); }
-                        catch (...) { WriteToAdmin(clientId, reinterpret_cast<const Provider::AllocateInstrument*>(rdst.data())->NewRefused()); throw; }
-                        break;
-                    }
-                    case static_cast<uint8_t>(AllocateType::Position):
-                    {
-                        Provider::AllocatePosition allocatePosition = *reinterpret_cast<const Provider::AllocatePosition*>(rdst.data());
-                        try { OnAllocatePosition(clientId, allocatePosition); }
-                        catch (...) { WriteToAdmin(clientId, reinterpret_cast<const Provider::AllocatePosition*>(rdst.data())->NewRefused()); throw; }
-                        break;
-                    }
-                    default:
-                        break;
-                }
-            }
-        }
-    }
-
     void OnInstrumentHeader(const Data::InstrumentHeader& instrumentHeader)
     {
         _serverContext.OnInstrumentHeader(instrumentHeader);
@@ -770,7 +816,7 @@ public:
         ServerHeader& serverHeader = _serverContext.ServerHeader().GetRef();
         if (allocateInstrument.InstrumentHeaderId >= serverHeader.InstrumentsCount)
         {
-            throw std::out_of_range("Server.AllocateInstrument: instrumentHeaderId out of range");
+            throw std::out_of_range("Server.AllocateInstrument: instrumentHeaderId out of range (Parameter 'allocateInstrument')");
         }
 
         int32_t instrumentId = _serverContext.AllocateInstrument(allocateInstrument.InstrumentHeaderId);
@@ -798,7 +844,7 @@ public:
         ServerHeader& serverHeader = _serverContext.ServerHeader().GetRef();
         if (clientId >= serverHeader.ClientIds.Length())
         {
-            throw std::out_of_range("Server.OnInstrumentAllocated: clientId out of range");
+            throw std::out_of_range("Server.OnInstrumentAllocated: clientId out of range (Parameter 'clientId')");
         }
 
         // Spread => legs: a spread's legs must exist BEFORE the spread - CreateInstrument resolves
@@ -827,9 +873,7 @@ private:
 
         _serverContext.AllocateInstrument(clientId, instrumentId);
 
-        // Strategy 0 is the ServerStrategy: it holds the union of every client's allocations, which is what
-        // lets a server workspace trade anything anyone can see without a validator special-case. It gets
-        // no core-group poll bit (no socket) and no admin echo (nobody listening). See Spec.md.
+        // Strategy 0 is the ServerStrategy: it holds the union of every client's allocations (see Spec.md).
         if (clientId != Execution::OrderIdAllocator::ServerStrategyId)
             _serverContext.AllocateInstrument(Execution::OrderIdAllocator::ServerStrategyId, instrumentId);
 
@@ -842,21 +886,6 @@ private:
         // Why last: a step that throws after the reply would make ReadAdmin send a refusal as well, a second reply the client never reads
         if (writeAdminReply)
             WriteToAdmin(clientId, allocateInstrument);
-    }
-
-    void OnAllocatePosition(int32_t clientId, int32_t instrumentId)
-    {
-        // The server's own position rows first: the instrument's first position makes them
-        _serverContext.AllocatePosition(instrumentId);
-        _serverContext.AllocatePosition(clientId, instrumentId);
-
-        // Strategy 0 is the ServerStrategy: it holds the union of every client's positions (see Spec.md).
-        if (clientId != Execution::OrderIdAllocator::ServerStrategyId)
-            _serverContext.AllocatePosition(Execution::OrderIdAllocator::ServerStrategyId, instrumentId);
-
-        // Remember this client now trades the instrument's CoreGroup, so ReadExecution polls that channel.
-        int32_t coreGroupId = _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId;
-        _clientIdsByCoreGroupId[static_cast<size_t>(coreGroupId)].AtomicSet(clientId);
     }
 
 public:
@@ -880,6 +909,23 @@ public:
         std::cout << ServerName.string() << "::OnAllocatePosition()\n" << allocatePosition.ToString() << std::endl;
     }
 
+private:
+    void OnAllocatePosition(int32_t clientId, int32_t instrumentId)
+    {
+        // The server's own position rows first: the instrument's first position makes them
+        _serverContext.AllocatePosition(instrumentId);
+        _serverContext.AllocatePosition(clientId, instrumentId);
+
+        // Strategy 0 is the ServerStrategy: it holds the union of every client's positions (see Spec.md).
+        if (clientId != Execution::OrderIdAllocator::ServerStrategyId)
+            _serverContext.AllocatePosition(Execution::OrderIdAllocator::ServerStrategyId, instrumentId);
+
+        // Remember this client now trades the instrument's CoreGroup, so ReadExecution polls that channel.
+        int32_t coreGroupId = _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId;
+        _clientIdsByCoreGroupId[static_cast<size_t>(coreGroupId)].AtomicSet(clientId);
+    }
+
+public:
 
     // One fill event is ONE atomic call: the OrderState plus a span of fills, in this order -
     // fills[0] = the order's own instrument (for a spread: spread id/units/price, volume
@@ -893,7 +939,7 @@ public:
 
         if (existingOrderState.OrderHeader.OrderId != orderState.OrderHeader.OrderId)
         {
-            throw std::out_of_range("Server.OnFill: unknown clientOrderId");
+            throw std::out_of_range("Server.OnFill: unknown clientOrderId (Parameter 'orderState')");
         }
 
         // A resent fill (iLink PossRetransFlag) repeats a cumulative filled quantity the row already holds: drop it whole.
@@ -907,7 +953,7 @@ public:
             // local slot) is the belongs-to-this-order check plain id equality can no longer be.
             if (fill.OrderHeader.OrderId.GlobalIndex() != orderState.OrderHeader.OrderId.GlobalIndex())
             {
-                throw std::out_of_range("Server.OnFill: fill does not belong to the order");
+                throw std::out_of_range("Server.OnFill: fill does not belong to the order (Parameter 'fills')");
             }
         }
 
@@ -982,40 +1028,23 @@ public:
         entry.ReleaseLock();
     }
 
-    /// Publishes a generic tick; one that changes the instrument's header changes it first, so a reader that sees the tick sees
-    /// its header (see Spec.md "Generic ticks"). The lib primitive for CME SecurityStatus / secdef tag 1682 / snapshot status
-    /// and every statistic: the vendor layer folds its sources to this one call. The header stores are their fields' only
-    /// writers after load (no seq bump needed); the ring write is NOT thread-safe - call this on the thread that already
-    /// writes this instrument's ring.
-    void OnGenericTick(const Data::Tick& tick)
+    // Opens (once) the per-instrument broadcast ring this server writes market data to.
+    void OpenInstrumentData(int32_t instrumentId, const std::string& symbol)
     {
-        // Step 1: the instrument's header
-        Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeaderByInstrumentId(tick.TickHeader.InstrumentId).GetRef();
+        if (_instrumentData[static_cast<size_t>(instrumentId)])
+            return;
+        std::string name = Socket::SocketChannel::GetInstrumentDataName(ServerName.string(), symbol);
+        _instrumentData[static_cast<size_t>(instrumentId)] = std::make_unique<Socket::WriteOnlySocket>(name, Socket::SharedMemory::CreateOrOpen(name, Socket::SocketChannel::InstrumentDataChannelLength));
+        _instrumentData[static_cast<size_t>(instrumentId)]->Recover();
+    }
 
-        // Step 2: what the tick changes in it
-        switch (tick.TickHeader.GenericTickType)
-        {
-            case Data::GenericTickType::TradingStatus:
-                OnTradingStatusUpdate(instrumentHeader.State, tick.As<Data::TradingStatusUpdate>());
-                break;
-            case Data::GenericTickType::PriceLimit:
-                OnPriceLimitUpdate(instrumentHeader.State, tick.As<Data::PriceLimitUpdate>());
-                break;
-            case Data::GenericTickType::ImpliedMatchingStatus:
-                std::atomic_ref<bool>(instrumentHeader.State.IsImpliedMatching).store(tick.As<Data::ImpliedMatchingStatusUpdate>().IsImpliedMatching, std::memory_order_release);
-                break;
-            case Data::GenericTickType::ShortSaleStatus:
-                std::atomic_ref<Data::ShortSaleStatus>(instrumentHeader.AsStock().ShortSaleStatus).store(tick.As<Data::ShortSaleStatusUpdate>().ShortSaleStatus, std::memory_order_release);
-                break;
-            case Data::GenericTickType::TickSize:
-                OnTickSizeUpdate(instrumentHeader, tick.As<Data::TickSizeUpdate>());
-                break;
-            default:
-                break;
-        }
-
-        // Step 3: to the instrument's subscribers
-        WriteToInstrumentData(tick);
+    // Broadcast a trade or a generic tick verbatim to the instrument's ring.
+    template <typename T> requires Tools::PlainOldData<T>
+    void WriteToInstrumentData(const T& tick)
+    {
+        int32_t instrumentId = tick.TickHeader.InstrumentId;
+        if (_instrumentData[static_cast<size_t>(instrumentId)])
+            _instrumentData[static_cast<size_t>(instrumentId)]->Write(tick);
     }
 
 private:
@@ -1055,6 +1084,44 @@ private:
         instrumentHeader.State.SetTickSize(tickSizeUpdate.TickSize);
     }
 
+public:
+    /// Publishes a generic tick; one that changes the instrument's header changes it first, so a reader that sees the tick sees
+    /// its header (see Spec.md "Generic ticks"). The lib primitive for CME SecurityStatus / secdef tag 1682 / snapshot status
+    /// and every statistic: the vendor layer folds its sources to this one call. The header stores are their fields' only
+    /// writers after load (no seq bump needed); the ring write is NOT thread-safe - call this on the thread that already
+    /// writes this instrument's ring.
+    void OnGenericTick(const Data::Tick& tick)
+    {
+        // Step 1: the instrument's header
+        Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeaderByInstrumentId(tick.TickHeader.InstrumentId).GetRef();
+
+        // Step 2: what the tick changes in it
+        switch (tick.TickHeader.GenericTickType)
+        {
+            case Data::GenericTickType::TradingStatus:
+                OnTradingStatusUpdate(instrumentHeader.State, tick.As<Data::TradingStatusUpdate>());
+                break;
+            case Data::GenericTickType::PriceLimit:
+                OnPriceLimitUpdate(instrumentHeader.State, tick.As<Data::PriceLimitUpdate>());
+                break;
+            case Data::GenericTickType::ImpliedMatchingStatus:
+                std::atomic_ref<bool>(instrumentHeader.State.IsImpliedMatching).store(tick.As<Data::ImpliedMatchingStatusUpdate>().IsImpliedMatching, std::memory_order_release);
+                break;
+            case Data::GenericTickType::ShortSaleStatus:
+                std::atomic_ref<Data::ShortSaleStatus>(instrumentHeader.AsStock().ShortSaleStatus).store(tick.As<Data::ShortSaleStatusUpdate>().ShortSaleStatus, std::memory_order_release);
+                break;
+            case Data::GenericTickType::TickSize:
+                OnTickSizeUpdate(instrumentHeader, tick.As<Data::TickSizeUpdate>());
+                break;
+            default:
+                break;
+        }
+
+        // Step 3: to the instrument's subscribers
+        WriteToInstrumentData(tick);
+    }
+
+private:
     // Starts the next message-efficiency day of this instrument's product group; in Realtime the day that ended is posted on the
     // audit channel and Logging appends it to the group's file. CoreGroup thread: no I/O.
     void EndMessageEfficiencyDay(const Data::InstrumentState& instrumentState, const Data::TradingStatusUpdate& tradingStatusUpdate)
@@ -1083,26 +1150,6 @@ private:
     }
 
 public:
-
-    // Opens (once) the per-instrument broadcast ring this server writes market data to.
-    void OpenInstrumentData(int32_t instrumentId, const std::string& symbol)
-    {
-        if (_instrumentData[static_cast<size_t>(instrumentId)])
-            return;
-        std::string name = Socket::SocketChannel::GetInstrumentDataName(ServerName.string(), symbol);
-        _instrumentData[static_cast<size_t>(instrumentId)] = std::make_unique<Socket::WriteOnlySocket>(name, Socket::SharedMemory::CreateOrOpen(name, Socket::SocketChannel::InstrumentDataChannelLength));
-        _instrumentData[static_cast<size_t>(instrumentId)]->Recover();
-    }
-
-    // Broadcast a trade or a generic tick verbatim to the instrument's ring.
-    template <typename T> requires Tools::PlainOldData<T>
-    void WriteToInstrumentData(const T& tick)
-    {
-        int32_t instrumentId = tick.TickHeader.InstrumentId;
-        if (_instrumentData[static_cast<size_t>(instrumentId)])
-            _instrumentData[static_cast<size_t>(instrumentId)]->Write(tick);
-    }
-
     void OnMarketByPrice(const Data::MarketByPrice& marketByPrice, std::span<uint8_t> src)
     {
         int32_t instrumentId = marketByPrice.TickHeader.InstrumentId;
@@ -1122,10 +1169,8 @@ public:
             std::span<uint8_t> pastSpan(pastBuffer, sizeof(pastBuffer));
             mbp64.CopyToSnapshot(instrumentId, pastSpan);
 
-            std::span<uint8_t> futureSpan = src;
-
-            deltaSpan = std::span<uint8_t>(updateBuffer, sizeof(updateBuffer));
-            Data::MarketByPrice::SnapshotAsUpdate(pastSpan, futureSpan, deltaSpan); // shrinks deltaSpan to the update
+            Data::MarketByPrice& update = Data::MarketByPrice::SnapshotAsUpdate(pastSpan, src, std::span<uint8_t>(updateBuffer, sizeof(updateBuffer)));
+            deltaSpan = std::span<uint8_t>(updateBuffer, static_cast<size_t>(update.SizeOf()));
 
             entry.AcquireLock();
             isDeltas = mbp64.TrySetAsDeltas(deltaSpan);
@@ -1237,7 +1282,7 @@ public:
         std::string line;
         while (std::getline(clientsFile, line))
         {
-            if (line.find_first_not_of(" \t\r\n") == std::string::npos)
+            if (Tools::Text::IsWhiteSpace(line))
                 continue;
 
             Socket::SocketHeader socketHeader = Tools::Json::Deserialize<Socket::SocketHeader>(line);
@@ -1266,7 +1311,7 @@ public:
         std::string line;
         while (std::getline(instrumentsFile, line))
         {
-            if (line.find_first_not_of(" \t\r\n") == std::string::npos)
+            if (Tools::Text::IsWhiteSpace(line))
                 continue;
 
             Provider::AllocateInstrument allocateInstrument = Tools::Json::Deserialize<Provider::AllocateInstrument>(line);
@@ -1317,7 +1362,7 @@ public:
                 continue;
             const std::filesystem::path& clientName = clientEntry.path();
             std::filesystem::path positionsDirectoryPath = ServerContext::GetPositionsDirectoryPath(clientName);
-            bool isStrategy = clientName != _serverContext.ServerStrategyName && !IsGuiName(clientName.string()) && std::filesystem::exists(positionsDirectoryPath);
+            bool isStrategy = clientName.string() != _serverContext.ServerStrategyName.string() && !IsGuiName(clientName.string()) && std::filesystem::is_directory(positionsDirectoryPath);
             if (!isStrategy)
                 continue;
             for (const std::filesystem::path& positionFilePath : GetPositionFilePaths(positionsDirectoryPath))
@@ -1344,7 +1389,9 @@ public:
         }
     }
 
+private:
     // True for any GUI's name, beside the server ("<principal>_GUI<n>") or on a remote desk ("<principal>_GUI<n>@<machine>").
+    // C#'s ManualClient.IsGuiName: C++ has no ManualClient, so it stays here, private.
     static bool IsGuiName(const std::string& clientName)
     {
         size_t machineIndex = clientName.rfind('@');
@@ -1352,7 +1399,6 @@ public:
         return GetGuiSuffixIndex(clientName, machineIndex != std::string::npos && machineIndex > 0 ? machineIndex : clientName.size(), guiNumber) > 0;
     }
 
-private:
     // Where the "_GUI<n>" that ends at nameEnd starts, with its n; -1 (n 0) when the name has none there (C# Client.GetGuiSuffixIndex).
     static int64_t GetGuiSuffixIndex(const std::string& name, size_t nameEnd, int32_t& guiNumber)
     {
@@ -1427,14 +1473,15 @@ private:
     // "OrderHeader"), or "" when the line names none.
     static std::string GetServerName(const std::string& positionLine)
     {
-        struct OrderHeaderServerName { std::string ServerName; };
+        // Why optional: C#'s GetString() gives null for a JSON null, and ?? "" makes it ""; glaze refuses null into a std::string
+        struct OrderHeaderServerName { std::optional<std::string> ServerName; };
         struct PositionLineServerName { OrderHeaderServerName OrderHeader; };
         PositionLineServerName positionLineServerName{};
         glz::error_ctx error = glz::read<glz::opts{ .error_on_unknown_keys = false }>(positionLineServerName, positionLine);
         // As C#'s JsonDocument.Parse / GetString: a line that does not parse this way throws
         if (error)
             throw std::runtime_error("Server.GetServerName: " + glz::format_error(error, positionLine));
-        return positionLineServerName.OrderHeader.ServerName;
+        return positionLineServerName.OrderHeader.ServerName.value_or("");
     }
 
     // The id of the client of this name; one the server has not seen is created Detached, with no process behind it, as LoadClients creates a persisted one.
@@ -1494,6 +1541,15 @@ private:
         ::close(fileDescriptor);
     }
 
+    // C#'s MemoryMarshal.AsRef<T>(span) / Read<T>(span): a message shorter than T throws, so it is never acted on with fields read past its end
+    template <typename T>
+    static const T& AsRef(std::span<const uint8_t> span)
+    {
+        if (span.size() < sizeof(T))
+            throw std::out_of_range("Specified argument was out of the range of valid values. (Parameter 'length')");
+        return *reinterpret_cast<const T*>(span.data());
+    }
+
     // The exception .NET raises for a failed file call with this errno (Interop.GetExceptionForIoErrno), with its message; isDirectory
     // blames a missing directory rather than a missing file, as .NET does when it creates the file or its directory is gone.
     [[noreturn]] static void ThrowIoException(int errorNumber, const std::filesystem::path& filePath, bool isDirectory)
@@ -1514,38 +1570,6 @@ private:
         }
     }
 
-    static inline const std::array<const char*, 7> SubDirectories =
-        { "Alerts", "Audit", "Fills", "Positions", "Series", "Clients", "Instruments" };
-
-    void ThrowIfCalendarRequiredAndNotRunning() const
-    {
-        if (IsCalendarRequired && Tools::Clock::Mode() == Tools::ClockMode::Realtime)
-            ServerContext::ThrowIfCalendarNotRunning(ServerName.string());
-    }
-
-    // Outside Realtime the server's own output directories are emptied, so a backtest starts from a
-    // clean slate rather than replaying yesterday's clients, instruments, fills and positions.
-    void InitDirectories()
-    {
-        // Before anything is deleted: a simulation run against a live server's name must throw here, not after wiping its files.
-        ServerContext::ThrowIfInvalidServerName(ServerName);
-        for (const char* subDirectory : SubDirectories)
-        {
-            std::filesystem::path subDirectoryPath = ServerName / subDirectory;
-            std::filesystem::create_directories(subDirectoryPath);
-
-            if (Tools::Clock::Mode() == Tools::ClockMode::Realtime)
-                continue;
-
-            std::error_code error;
-            for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(subDirectoryPath, error))
-            {
-                if (entry.is_regular_file(error))
-                    std::filesystem::remove(entry.path(), error);
-            }
-        }
-    }
-
     void OnClientAllocated(const Socket::SocketHeader& socketHeader)
     {
         std::cout << ServerName.string() << "::OnClientAllocated()\n" << socketHeader.ToString() << std::endl;
@@ -1556,6 +1580,9 @@ private:
             AllocateClient(socketHeader);
     }
 
+    // Fired by the listen thread only (exactly-once per close - see Spec.md "Socket close
+    // protocol"), which is what lets the cross-segment TryCloseOutOrders and bitset clearing live
+    // here instead of a hub-side PollDisconnects.
     void OnClientClosed(int32_t clientId)
     {
         // A full fence: a CoreGroup thread that reads the new request also sees the client Detached

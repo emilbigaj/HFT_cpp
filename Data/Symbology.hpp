@@ -484,6 +484,8 @@ public:
 	}
 };
 
+struct SymbolLeg { std::string Symbol; int32_t Weight; bool operator==(const SymbolLeg&) const = default; };   // C#'s record struct
+
 // Legged ticker: the root appears once, up front; a leg on it carries only its weight and contract ("+2026-12"), a leg on another
 // root its own ticker after a space ("- ZQ 2028-04"). This string names shared-memory rings and .risklimit files, so it must match
 // the C# LeggedSymbology byte-for-byte.
@@ -493,8 +495,6 @@ protected:
 	std::vector<std::unique_ptr<Symbology>> _symbologies;
 	std::vector<int32_t> _weights;
 
-	struct SymbolLeg { std::string Symbol; int32_t Weight; };
-
 public:
 	// Weight rendered as the leg-token sign: "+", "-", "+2"; negative weights carry their own '-'.
 	static std::string GetSignedWeight(int32_t weight)
@@ -502,7 +502,6 @@ public:
 		return weight == 1 ? "+" : weight == -1 ? "-" : weight > 1 ? "+" + std::to_string(weight) : std::to_string(weight);
 	}
 
-protected:
 	static std::string GetLegsTicker(const std::string& root, const std::vector<SymbolLeg>& legs)
 	{
 		std::string result = root + " ";
@@ -511,6 +510,7 @@ protected:
 		return result;
 	}
 
+private:
 	// A leg in its spread's name: its contract alone on the spread's own root ("2028-04"), after a space with its root on another (" ZQ 2028-04").
 	static std::string NewLegText(const std::string& root, const Symbology& legSymbology, std::string legText)
 	{
@@ -523,6 +523,7 @@ protected:
 		return legText;
 	}
 
+	// Why: C#'s Select(...).ToList() in the base-constructor call
 	static std::vector<SymbolLeg> ToLegs(const std::string& root, const std::vector<std::unique_ptr<Symbology>>& symbologies, const std::vector<int32_t>& weights, bool shortForm)
 	{
 		std::vector<SymbolLeg> legs;

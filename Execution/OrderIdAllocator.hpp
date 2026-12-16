@@ -28,18 +28,18 @@ namespace Execution
         static constexpr int32_t IndexBits = LocalIndexBits + ClientBits; // global order index
         static constexpr int32_t OrdersPerClient = 1 << LocalIndexBits;
         static constexpr int32_t OrdersPerClientBitShift = LocalIndexBits;
-        // The ServerStrategy. Reserved before any client can connect so the allocator can never hand it
-        // out, and so the slot stays addressable by the id/allocation guards. See Spec.md.
-        static constexpr int32_t ServerStrategyId = 0;
         static constexpr int32_t MaxClientId = (1 << ClientBits) - 1;         // 63
         static constexpr int32_t MaxStrategyId = (1 << StrategyBits) - 1;     // 63
-        // The instrument field's top value names no instrument, and is reserved at every size. An id that
-        // carries no instrument — a session-wide request, an unresolved reference — must not read as
-        // instrument 0, nor as whatever the highest real instrument becomes once the allocated space grows.
-        // Reserving the top of the field rather than the top of today's allocation is what makes that hold,
-        // and ThrowIfInstrumentIdOutOfRange below already refuses everything above MaxInstrumentId.
-        static constexpr int32_t NoInstrumentId = (1 << InstrumentBits) - 1;  // 16 383
+        static constexpr int32_t NoInstrumentId = (1 << InstrumentBits) - 1;  // 16 383, reserved: CME iLink 3's mass-cancel OrderRequestId sentinel (see Spec.md)
         static constexpr int32_t MaxInstrumentId = NoInstrumentId - 1;        // 16 382
+
+        // The ServerStrategy: the StrategyId every order originated from a server workspace is
+        // attributed to. It is a RESERVED clientId — ServerContext.Connect pre-sets bit 0 in
+        // ClientIds so AllocateClientId can never hand it to a connecting client, which is what
+        // makes ClientId != StrategyId (i.e. IsAlgoOrder() == false) for manual server orders.
+        // Reserving it also keeps the slot addressable: ThrowIfClientIdOutOfRange and the
+        // RiskLayer's StrategyIdNotAllocated check both test that bit.
+        static constexpr int32_t ServerStrategyId = 0;
 
     private:
 

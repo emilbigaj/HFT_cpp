@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## C#'s audit, Data, Execution and Provider sections (report 2026-10-12 §47)
+
+- Data, Execution, Provider: texts, member order, access levels, comments and small behaviours as C#. AlertManager formats
+  exceptions as .NET does; Client and Position carry C#'s Latency probes; `FillType` moves to Data; `Context::GetTelegramFilePath`
+  is back.
+- **Breaks:** `Instrument::MarketByPriceRef` is `MarketByPrice()`, `Position::Header` is `PositionHeader`; CME uses neither.
+  `Execution::FillType` stays as an alias until CME uses `Data::FillType`.
+
+---
+
 ## C#'s audit, Tools and Socket sections (report 2026-10-12 §46)
 
 - Tools and Socket: texts, member order, comments and small behaviours as C#. SIGQUIT and SIGTERM print C#'s lines; seqlock

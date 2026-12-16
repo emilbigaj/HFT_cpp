@@ -5,6 +5,7 @@
 #include "Bitset.hpp"
 #include "Context.hpp"
 #include "Instrument.hpp"
+#include "Latency.hpp"
 #include "Socket.hpp"
 #include "Order.hpp"
 #include "OrderIdAllocator.hpp"
@@ -35,13 +36,17 @@ public:
 private:
     Socket::ClientSocket _socket;
     Tools::Bitset64 _isOrderActive;
+public:
+    // A Create needs one of this client's 64 order slots; a slot frees only on its order's Done (a Create refused here never keeps one).
+    bool HasFreeOrderSlot() const { return !_isOrderActive.IsFull(); }
+private:
     // Per local slot: the last seq whose ack RiskLayer applied, so an echoed state is not applied twice.
     int32_t _ackedSeqs[64] = {};
     bool _isDisposed = false;
 
     // CoreGroupIds of the instruments this client has allocated => which execution channels ReadSocket drains.
     Tools::Bitset64 _coreGroupIds;
-    Tools::Bitset64 _positionIds;   // the positions this client got with GetPosition (C# Client._positionIds)
+    Tools::Bitset64 _positionIds;   // the positions GetPosition has set up in this process; a position id is its instrument's id
     Execution::CMEGetWeightedMessage _cmeGetWeightedMessage;
     // Instruments touched in phase 1 of the current ReadSocket pass; phase 2 pops them (ascending
     // id, books before positions) and raises once per changed object on the final state.
@@ -93,10 +98,12 @@ private:
     std::vector<std::unique_ptr<Socket::ReadOnlySocket>> _instrumentData;
 
 public:
-    std::function<void(const Execution::OrderState&)> OrderState;
     std::function<void(const Execution::OrderRejected&)> OrderRejected;
+    std::function<void(const Execution::OrderState&)> OrderState;
+    std::function<void(const Execution::OrderTarget&)> OrderTarget;
     std::function<void(const Execution::Fill&)> Fill;
     std::function<void(const Execution::PositionHeader&)> PositionHeader;
+    std::function<void(Data::Instrument&)> Instrument;
 
 private:
     // Why: an algo starts each simulation run with an empty audit; a GUI never touches audit files (it can restart within a run) and
@@ -162,8 +169,18 @@ public:
         int32_t coreGroupId = 0;
         while (coreGroupIds.TryPopLowest(coreGroupId))
         {
-            while (_socket.TryRead(coreGroupId, rdst) == Socket::ReadStatus::New)
+            while (true)
+            {
+                {
+                    Tools::Latency latency(Tools::CallId::ClientReadExecution);
+                    if (_socket.TryRead(coreGroupId, rdst) != Socket::ReadStatus::New)
+                    {
+                        latency.Cancel();
+                        break;
+                    }
+                }
                 OnSocketMessage(rdst);
+            }
         }
 
         Tools::Bitset64 instrumentIds = ClientContext.InstrumentIds();
@@ -230,6 +247,8 @@ private:
     {
         Data::Instrument& instrument = ClientContext.GetInstrument(instrumentId);
         OpenInstrumentDataSocket(instrumentId, instrument.Symbol());
+        if (Instrument)
+            Instrument(instrument);
         return instrument;
     }
 
@@ -422,10 +441,12 @@ public:
             alignas(Data::MarketByPrice) uint8_t pastBuffer[Data::MarketByPrice::SizeOf(64, 64)];
             alignas(Data::MarketByPrice) uint8_t updateBuffer[Data::MarketByPrice::SizeOf(128, 128)];
             std::span<uint8_t> pastSpan(pastBuffer, sizeof(pastBuffer));
-            std::span<uint8_t> deltaSpan(updateBuffer, sizeof(updateBuffer));
+            std::span<uint8_t> updateSpan(updateBuffer, sizeof(updateBuffer));
 
             mbp64.CopyToSnapshot(instrumentId, pastSpan);
-            Data::MarketByPrice::SnapshotAsUpdate(pastSpan, bytes, deltaSpan); // shrinks deltaSpan to the update
+            Data::MarketByPrice& update = Data::MarketByPrice::SnapshotAsUpdate(pastSpan, bytes, updateSpan);
+
+            std::span<uint8_t> deltaSpan = updateSpan.subspan(0, static_cast<size_t>(update.SizeOf()));
 
             entry.AcquireLock();
             bool isDeltas = mbp64.TrySetAsDeltas(deltaSpan);
@@ -463,6 +484,8 @@ public:
             // Strategies count into the server's row; the server never does (see Spec.md "The server owns message efficiency")
             Data::Instrument& instrument = ClientContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId());
             ClientContext.GetMessageEfficiency(instrument.ProductGroupId()).GetRef().Send(orderTarget.OrderTargetAction, instrument.IsFrontMonthOutright(), _cmeGetWeightedMessage);
+            if (OrderTarget)
+                OrderTarget(orderTarget);
         }
         return sent;
     }
@@ -616,9 +639,12 @@ private:
         ExchangeTimestamp = fill.OrderHeader.ExchangeTimestamp;
         // Every fill on this channel is this strategy's and moves its position; only this client's own orders were reserved here.
         _riskLayer.OnFill(fill, fill.OrderHeader.OrderId.ClientId() == ClientId);
+        Provider::Position& position = ClientContext.GetPosition(fill.OrderHeader.OrderId.InstrumentId());
+        int32_t productGroupId = position.Instrument.ProductGroupId();
         // Why not a transfer's: the server moved a position between books, the exchange traded nothing (see Spec.md "Position transfer")
-        if (fill.FillType != Execution::FillType::Transfer)
-            ClientContext.GetMessageEfficiency(ClientContext.GetInstrument(fill.OrderHeader.OrderId.InstrumentId()).ProductGroupId()).GetRef().OnFill(fill.Quantity);
+        if (fill.FillType != Data::FillType::Transfer)
+            ClientContext.GetMessageEfficiency(productGroupId).GetRef().OnFill(fill.Quantity);
+        position.OnFill(fill);
         if (Fill)
             Fill(fill);
     }

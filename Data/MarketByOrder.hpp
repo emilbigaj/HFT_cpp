@@ -71,9 +71,9 @@ namespace Data
 		std::function<void(Data::Side, int32_t, int64_t)> PriceLevelChanged;
 
 		explicit MarketByOrderBook(int32_t initialOrders = 1 << 16, int32_t initialLevels = 1 << 12)
-			: _orderNodes(std::bit_ceil(static_cast<uint32_t>(initialOrders))),
+			: _orderNodes(static_cast<size_t>(Tools::NextPowerOfTwo(initialOrders))),
 			  _byId(initialOrders),
-			  _priceLevels(std::bit_ceil(static_cast<uint32_t>(initialLevels))),
+			  _priceLevels(static_cast<size_t>(Tools::NextPowerOfTwo(initialLevels))),
 			  _bidLevels(initialLevels),
 			  _askLevels(initialLevels)
 		{
@@ -110,7 +110,7 @@ namespace Data
 			if (tickType == TickType::MarketByOrderSnapshot)
 				Clear();
 			else if (tickType != TickType::MarketByOrderUpdate)
-				throw std::runtime_error("MarketByOrderBook.Apply does not support TickType " + Tools::EnumName(tickType));
+				throw std::logic_error("MarketByOrderBook.Apply does not support TickType " + Tools::EnumName(tickType));
 
 			ExchangeTimestamp = mbo.TickHeader.ExchangeTimestamp;
 			SendingTimestamp = mbo.TickHeader.SendingTimestamp;
@@ -144,7 +144,7 @@ namespace Data
 					CancelOrder(side, order);
 					break;
 				default:
-					throw std::runtime_error("MarketByOrderBook.Apply unknown action " + Tools::EnumName(action));
+					throw std::logic_error("MarketByOrderBook.Apply unknown action " + Tools::EnumName(action));
 			}
 		}
 

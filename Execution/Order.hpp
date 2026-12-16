@@ -21,6 +21,7 @@
 #include "Tick.hpp"
 #include "Bitset.hpp"
 #include "Instrument.hpp"
+#include "Series.hpp"
 
 namespace Execution
 {
@@ -117,7 +118,7 @@ namespace Execution
 		Active = 1,
 	};
 
-	// Why are we publishing a new OrderState? Filled onwards is terminal.
+	// why are we pushing a new orderstate?
 	enum class OrderStateReason : uint8_t
 	{
 		Unknown = 0,
@@ -226,13 +227,8 @@ inline constexpr bool Tools::IsFlagsEnum<Execution::OrderFlags> = true;
 namespace Execution
 {
 
-	enum class FillType : uint8_t
-	{
-		Maker = 0,
-		Taker = 1,
-		Auction = 2,
-		Transfer = 3,   // no trade: the server moved a position between two books (see Spec.md "Position transfer")
-	};
+	// Why: FillType is Data's, as C#'s (Data/Series.cs); this name stays only until CME's InstrumentRouter.hpp says Data::FillType
+	using Data::FillType;
 
 #pragma pack(push, 1)
 	// What the RiskLayer has applied for an instrument: its fills and worst-case working reservations.
@@ -357,27 +353,30 @@ namespace Execution
 		static constexpr int32_t MaxOrderQuantity = 65535;
 		static constexpr int32_t MaxActiveTargets = 29;
 
-		uint16_t ActiveTargetsCount = 0;         // live entries, 0..29
-		uint16_t WorstOrderQuantity = 0;         // max over the live entries, 0 when none
-		uint16_t AbsAckedOrderQuantity = 0;      // the exchange's last acked |quantity|, 0 until the first ack
-		uint16_t AbsOrderQuantities[MaxActiveTargets] = {}; // live at [0, ActiveTargetsCount), zeros after; swap-remove reorders, never assume FIFO
+	private:
+		uint16_t _activeTargetsCount = 0;
+		uint16_t _worstOrderQuantity = 0;                    // max over the active targets, 0 when there are none
+		uint16_t _absAckedOrderQuantity = 0;                 // the exchange's acked quantity, 0 until the first ack
+		uint16_t _absOrderQuantities[MaxActiveTargets] = {}; // one abs quantity per active target, indices [0, _activeTargetsCount)
 
-		// Branchless abs. Returns INT32_MIN for INT32_MIN (no throw); callers range-check unsigned.
-		ALWAYS_INLINE static int32_t Abs(int32_t value)
+		// Branchless abs. Returns INT32_MIN for INT32_MIN (no throw);
+		// callers must range-check with an unsigned compare.
+		ALWAYS_INLINE static int32_t Abs(int32_t v)
 		{
-			uint32_t mask = static_cast<uint32_t>(value >> 31);
-			return static_cast<int32_t>((static_cast<uint32_t>(value) ^ mask) - mask);
+			uint32_t m = static_cast<uint32_t>(v >> 31);
+			return static_cast<int32_t>((static_cast<uint32_t>(v) ^ m) - m);
 		}
 
+	public:
 		[[nodiscard]] ALWAYS_INLINE int32_t GetAbsWorstOrderQuantity() const
 		{
-			return std::max(static_cast<int32_t>(AbsAckedOrderQuantity), static_cast<int32_t>(WorstOrderQuantity));
+			return std::max(static_cast<int32_t>(_absAckedOrderQuantity), static_cast<int32_t>(_worstOrderQuantity));
 		}
 
 		// TryAdd refuses another target once this many are in flight.
 		[[nodiscard]] ALWAYS_INLINE bool IsFull() const
 		{
-			return ActiveTargetsCount == MaxActiveTargets;
+			return _activeTargetsCount == MaxActiveTargets;
 		}
 
 		ALWAYS_INLINE bool TryAdd(int32_t orderQuantity, OrderRejectedReason& reason)
@@ -389,16 +388,16 @@ namespace Execution
 				return false;
 			}
 
-			int32_t activeTargetsCount = ActiveTargetsCount;
+			int32_t activeTargetsCount = _activeTargetsCount;
 			if (activeTargetsCount == MaxActiveTargets)
 			{
 				reason = OrderRejectedReason::TooManyActiveTargets;
 				return false;
 			}
 
-			AbsOrderQuantities[activeTargetsCount] = static_cast<uint16_t>(absOrderQuantity);
-			ActiveTargetsCount = static_cast<uint16_t>(activeTargetsCount + 1);
-			WorstOrderQuantity = static_cast<uint16_t>(std::max(static_cast<int32_t>(WorstOrderQuantity), absOrderQuantity));
+			_absOrderQuantities[activeTargetsCount] = static_cast<uint16_t>(absOrderQuantity);
+			_activeTargetsCount = static_cast<uint16_t>(activeTargetsCount + 1);
+			_worstOrderQuantity = static_cast<uint16_t>(std::max(static_cast<int32_t>(_worstOrderQuantity), absOrderQuantity));
 
 			reason = OrderRejectedReason::Unknown;
 			return true;
@@ -407,8 +406,9 @@ namespace Execution
 		ALWAYS_INLINE void Ack(int32_t orderQuantity)
 		{
 			Remove(orderQuantity);
-			AbsAckedOrderQuantity = static_cast<uint16_t>(Abs(orderQuantity)); // in range: every acked quantity passed TryAdd
+			_absAckedOrderQuantity = static_cast<uint16_t>(Abs(orderQuantity));   // in range: every acked quantity passed TryAdd
 		}
+
 		ALWAYS_INLINE void Reject(int32_t orderQuantity) { Remove(orderQuantity); }
 
 	private:
@@ -418,29 +418,26 @@ namespace Execution
 			if (static_cast<uint32_t>(absOrderQuantity) > static_cast<uint32_t>(MaxOrderQuantity))
 				return;
 
-			// An ack/reject for a quantity that was never reserved removes nothing - deliberate and
-			// required: a stray ack must not collapse the in-flight reservations (Ack still records
-			// it as the acked quantity). Acks retire the oldest target, so the forward scan normally
-			// stops at index 0.
-			int32_t activeTargetsCount = ActiveTargetsCount;
+			// Acks retire the oldest target, so the forward scan normally stops at index 0.
+			int32_t activeTargetsCount = _activeTargetsCount;
 			int32_t targetIndex = 0;
-			while (targetIndex < activeTargetsCount && AbsOrderQuantities[targetIndex] != absOrderQuantity)
+			while (targetIndex < activeTargetsCount && _absOrderQuantities[targetIndex] != absOrderQuantity)
 				targetIndex++;
 			if (targetIndex == activeTargetsCount)
 				return;
 
 			int32_t lastTargetIndex = activeTargetsCount - 1;
-			AbsOrderQuantities[targetIndex] = AbsOrderQuantities[lastTargetIndex];
-			AbsOrderQuantities[lastTargetIndex] = 0;
-			ActiveTargetsCount = static_cast<uint16_t>(lastTargetIndex);
+			_absOrderQuantities[targetIndex] = _absOrderQuantities[lastTargetIndex];
+			_absOrderQuantities[lastTargetIndex] = 0;
+			_activeTargetsCount = static_cast<uint16_t>(lastTargetIndex);
 
-			if (absOrderQuantity != WorstOrderQuantity)
+			if (absOrderQuantity != _worstOrderQuantity)
 				return;
 
 			int32_t worstOrderQuantity = 0;
 			for (int32_t i = 0; i < lastTargetIndex; i++)
-				worstOrderQuantity = std::max(worstOrderQuantity, static_cast<int32_t>(AbsOrderQuantities[i]));
-			WorstOrderQuantity = static_cast<uint16_t>(worstOrderQuantity);
+				worstOrderQuantity = std::max(worstOrderQuantity, static_cast<int32_t>(_absOrderQuantities[i]));
+			_worstOrderQuantity = static_cast<uint16_t>(worstOrderQuantity);
 		}
 	};
 
@@ -542,7 +539,7 @@ namespace Execution
 		uint64_t FillId = 0;
 		double Price = 0.0;
 		int32_t Quantity = 0; // signed: sells negative
-		Execution::FillType FillType = Execution::FillType::Maker;
+		Data::FillType FillType = Data::FillType::Maker;
 		uint8_t Reserved[11] = { 0 };
 
 		ALWAYS_INLINE int32_t Sign() const { return (Quantity > 0) - (Quantity < 0); }
@@ -997,7 +994,7 @@ namespace Execution
 
 			QuantityTraded += std::abs(quantity);
 			// Why not a transfer: the server moved a position between two books, so nothing traded and nothing is charged
-			if (fill.FillType != FillType::Transfer)
+			if (fill.FillType != Data::FillType::Transfer)
 			{
 				double contractValue = instrument.GetValue(price);   // one contract's dollar value at the fill price: what a basis-point fee is charged on
 				double exchangeFee = std::abs(quantity) * instrument.GetExchangeFee(fill.FillType).GetCost(contractValue);
@@ -1067,8 +1064,6 @@ namespace Execution
 	static_assert(offsetof(RiskLimit, InstrumentId) == 4 && offsetof(RiskLimit, Timestamp) == 8
 		&& offsetof(RiskLimit, MaxOrderQuantity) == 16
 		&& offsetof(RiskLimit, MaxPositionQuantity) == 20 && offsetof(RiskLimit, MaxFillsPerSession) == 24);
-	static_assert(offsetof(OrderRisk, ActiveTargetsCount) == 0 && offsetof(OrderRisk, WorstOrderQuantity) == 2
-		&& offsetof(OrderRisk, AbsAckedOrderQuantity) == 4 && offsetof(OrderRisk, AbsOrderQuantities) == 6);
 	static_assert(offsetof(Fill, OrderHeader) == 4 && offsetof(Fill, FillId) == 32
 		&& offsetof(Fill, Price) == 40 && offsetof(Fill, Quantity) == 48 && offsetof(Fill, FillType) == 52);
 	static_assert(offsetof(OrderState, OrderHeader) == 4 && offsetof(OrderState, ExchangeOrderId) == 32

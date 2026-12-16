@@ -1487,3 +1487,59 @@ For C#, sent to HFT_csharp:
 
 **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME's default and test targets build in a
 scratch copy.
+
+## 47. 2026-12-16: C#'s audit, Data, Execution and Provider sections, worked through (A20, part 2)
+
+Every finding in these sections is classified. The ones already fixed by §38–§46 are not repeated. Changed now, as C#:
+- **Data:**
+  - GenericTick: eight named statistic structs replace the templates; `TradingRules::s_tradingRulesByVenue`;
+    `TradingStatusBit` removed.
+  - Instrument: `TryGetQuote` is C#'s two-step, with no spin. `MarketByPriceRef` is renamed `MarketByPrice()`; `Quote()` added;
+    the id constructor parameter dropped; null-hook errors are logic_error.
+  - MarketByOrder: `NextPowerOfTwo`.
+  - MarketByPrice: `WorstTicks()`; `SideByPrice64::Clear` removed; comments.
+  - Tick:
+    - TickHeader's reserved byte is named as C#'s (same size and offset).
+    - `MarketByPrice`'s validating constructor ("Invalid mbpType: ..."). `SnapshotAsUpdate` no longer shrinks `dst`.
+      `Diff`, `DiffBids` and `DiffAsks` are public.
+    - Quote's constructor.
+    - DB-20: C#'s TickType and GenericTickType comments, the overlap wording of C# `7d5624f` and the "never edit" warning.
+  - Quote's MicroPrice computes in int64. This corrects §38, which said C++ already had P88's.
+  - Series: `Markout = 14`, `Correl = 15` (new FileType values only), `Data::FillType`. Symbology: `SymbolLeg` at namespace
+    level, access levels as C#.
+- **Execution:**
+  - Order: `OrderRisk` fields private; `FillType` moved to Data. `Execution::FillType` remains as a `using` until CME's
+    `InstrumentRouter.hpp:523` switches to `Data::FillType`.
+  - OrderIdAllocator: constant order and comments.
+  - RateLimit: `IsRegularTradingHours` is false before the clock runs, as C#. RateLimit's constructors and `==`; the
+    GetWarningRatio functions; `BucketNanoseconds` private.
+- **Provider:**
+  - AlertManager:
+    - An exception alert's text is formatted on the alert thread, in .NET's layout: "<Type>: <what>", each inner exception
+      after " ---> " closed by "--- End of inner exception stack trace ---", then "   at <function> in <file>:line N".
+    - An empty Message is omitted from the JSON, as C#'s null. Both levels catch everything.
+    - The Alert's added fields are outside the wire layout.
+  - Allocate: `ControlAlgoStatus` ToString; `NewRiskLimitRequest` and `NewAnswer`.
+  - Client:
+    - `HasFreeOrderSlot`; the OrderTarget and Instrument callbacks; `position.OnFill` before `Fill`.
+    - The `Latency(CallId::ClientReadExecution)` probe around each execution read, cancelled on an empty read, as C#.
+  - Position:
+    - AlgoStatus, `CanAlgoTrade`, the series names, the Fill callback; constructor `(instrument, context, clientId)`;
+      `Header()` renamed `PositionHeader()`.
+    - The `Latency(CallId::PositionTryGetQuote)` probe.
+  - Context: `GetInstrumentHeaderIdByExchangeInstrumentId` moves up to Context; comments; `(Parameter 'x')` texts.
+    `GetTelegramFilePath` is restored, as C#'s `Context.GetTelegramFilePath`: §39 removed it wrongly.
+  - RiskLayer: the instrument check uses `InstrumentIds().Length()`; comments.
+  - Server:
+    - Members in C#'s order; `IsGuiName` private.
+    - Messages are read through `AsRef<T>`, which refuses a short message with .NET's text.
+    - The server name is read as an optional string; .NET's white space in LoadClients; the class threading comment.
+
+Can't match: a runtime-size `stackalloc` (CME uses `Trade::s_maxSizeOfDelta`); the Instrument enum's place (include cycle);
+SessionManager's reminder-edge timing; the .NET exception object. Not applicable: algo-only, GUI-only and Mirror-only members.
+Recorded: A15 (one book per client context).
+
+For C#, sent and done in C# `547bd50`: the unused `serverHeader` in `RiskLayer.ValidateInstrument`.
+
+**Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass (new CSharpAuditDataTests and RiskLayer
+cases); CME's default and test targets build in a scratch copy.

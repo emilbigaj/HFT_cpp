@@ -24,6 +24,8 @@ namespace Data
 		Factor = 11,
 		Mean = 12,
 		StdDev = 13,
+		Markout = 14,
+		Correl = 15,
 	};
 
 	enum class Frequency : int32_t
@@ -102,5 +104,13 @@ namespace Data
 				"Second", &T::Second
 			);
 		};
+	};
+
+	enum class FillType : uint8_t
+	{
+		Maker = 0,
+		Taker = 1,
+		Auction = 2,
+		Transfer = 3,   // no trade: the server moved a position between two books (see Spec.md "Position transfer")
 	};
 }

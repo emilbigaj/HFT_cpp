@@ -25,45 +25,43 @@ namespace Data
 	enum class TradingStatus : uint8_t
 	{
 		Unknown = 0,                  // nothing heard yet: CME UnknownorInvalid(20) / NoValue(255); allows nothing
-		Open = 1,                     // continuous trading: CME ReadyToTrade(17)
-		Closed = 2,                   // CME Close(4)
-		PreOpen = 3,                  // orders rest, nothing matches until the open: CME PreOpen(21)
-		Halted = 4,                   // CME TradingHalt(2)
-		AuctionNoCancel = 5,          // the pre-open's no-cancel window: new orders only, no change or cancel: CME event NoCancel
-		Quoting = 6,                  // quotes but no trades
-		Paused = 7,                   // Nasdaq's limit-up/limit-down pause
-		Suspended = 8,
-		PreCross = 9,                 // CME PreCross(24)
-		Cross = 10,                   // CME Cross(25)
-		Rotation = 11,                // an options opening rotation
-		NewPriceIndication = 12,      // CME NewPriceIndication(15)
-		PreClose = 13,
-		PostClose = 14,               // CME PostClose(26)
-		NotAvailableForTrading = 15,  // CME NotAvailableForTrading(18)
+		Open = 1,                     // continuous trading: CME ReadyToTrade(17), Databento Trading(7)
+		Closed = 2,                   // CME Close(4), Databento Close(12)
+		PreOpen = 3,                  // orders rest, nothing matches until the open: CME PreOpen(21), Databento PreOpen(1)
+		Halted = 4,                   // CME TradingHalt(2), Databento Halt(8)
+		AuctionNoCancel = 5,          // the pre-open's no-cancel window: new orders only, no change or cancel: CME and Databento event NoCancel
+		Quoting = 6,                  // quotes but no trades: Databento Quoting(3)
+		Paused = 7,                   // Databento Pause(9): Nasdaq's limit-up/limit-down pause
+		Suspended = 8,                // Databento Suspend(10)
+		PreCross = 9,                 // CME PreCross(24), Databento PreCross(2)
+		Cross = 10,                   // CME Cross(25), Databento Cross(4)
+		Rotation = 11,                // Databento Rotation(5): an options opening rotation
+		NewPriceIndication = 12,      // CME NewPriceIndication(15), Databento NewPriceIndication(6)
+		PreClose = 13,                // Databento PreClose(11)
+		PostClose = 14,               // CME PostClose(26), Databento PostClose(13)
+		NotAvailableForTrading = 15,  // CME NotAvailableForTrading(18), Databento NotAvailableForTrading(15)
 	};
 
-	// A trading status's bit in a mask of statuses
-	constexpr uint64_t TradingStatusBit(TradingStatus tradingStatus) { return 1ULL << static_cast<uint8_t>(tradingStatus); }
-
-	// What a trading status means whatever the venue: bit n of each mask is the status n. Hot path: one shift and test.
+	// What a trading status means whatever the venue: bit n of each mask is the status n. Hot path: one shift and test, no allocation.
 	struct TradingStatuses
 	{
-		static constexpr uint64_t Bit(TradingStatus tradingStatus) { return TradingStatusBit(tradingStatus); }
-
+	private:
 		// Why these: orders rest and nothing matches until an uncross
-		static constexpr uint64_t s_auctionTradingStatuses = TradingStatusBit(TradingStatus::PreOpen) | TradingStatusBit(TradingStatus::AuctionNoCancel)
-			| TradingStatusBit(TradingStatus::Quoting) | TradingStatusBit(TradingStatus::PreCross) | TradingStatusBit(TradingStatus::Cross)
-			| TradingStatusBit(TradingStatus::Rotation) | TradingStatusBit(TradingStatus::NewPriceIndication);
+		static constexpr uint64_t s_auctionTradingStatuses = 1ULL << static_cast<int>(TradingStatus::PreOpen) | 1ULL << static_cast<int>(TradingStatus::AuctionNoCancel)
+			| 1ULL << static_cast<int>(TradingStatus::Quoting) | 1ULL << static_cast<int>(TradingStatus::PreCross) | 1ULL << static_cast<int>(TradingStatus::Cross)
+			| 1ULL << static_cast<int>(TradingStatus::Rotation) | 1ULL << static_cast<int>(TradingStatus::NewPriceIndication);
 		// Why these: CME's three closed states, one Closed before 2026-12-12; entering one ends the session's day (see Spec.md "Trading status")
-		static constexpr uint64_t s_closedTradingStatuses = TradingStatusBit(TradingStatus::Closed) | TradingStatusBit(TradingStatus::PostClose) | TradingStatusBit(TradingStatus::NotAvailableForTrading);
+		static constexpr uint64_t s_closedTradingStatuses = 1ULL << static_cast<int>(TradingStatus::Closed) | 1ULL << static_cast<int>(TradingStatus::PostClose)
+			| 1ULL << static_cast<int>(TradingStatus::NotAvailableForTrading);
 
+	public:
 		static constexpr bool IsAuction(TradingStatus tradingStatus) { return (s_auctionTradingStatuses >> (static_cast<uint8_t>(tradingStatus) & 63) & 1) != 0; }
 		static constexpr bool IsClosed(TradingStatus tradingStatus) { return (s_closedTradingStatuses >> (static_cast<uint8_t>(tradingStatus) & 63) & 1) != 0; }
 	};
 
-	// What one venue allows in each trading status: bit n of each mask is the status n. One row per venue, kept in code and never in
-	// the files: a rule found wrong is fixed here and every recorded day replays with the fix (see Spec.md "Trading status"). Hot
-	// path: one load, shift and test.
+	// What one venue allows in each trading status: bit n of each mask is the status n. One row per venue, so each exchange has its own
+	// rules, kept in code and never in the files: a rule found wrong is fixed here and every recorded day replays with the fix (see
+	// Spec.md "Trading status"). Hot path: one load, shift and test, no allocation.
 	struct TradingRules
 	{
 		uint64_t CanSendOrderTradingStatuses = 0;     // a new order
@@ -77,29 +75,34 @@ namespace Data
 		constexpr bool CanCancelOrder(TradingStatus tradingStatus) const { return IsSet(CanCancelOrderTradingStatuses, tradingStatus); }
 
 		// Why 256 rows: every byte a Venue can hold indexes in range, and a venue with no row allows nothing until its rules are checked
-		static constexpr std::array<TradingRules, 256> NewTradingRulesByVenue()
-		{
-			// CME: anything in continuous trading and the auction states, a new order only in the no-cancel window, a cancel only in a halt
-			constexpr uint64_t s_cmeCanModifyOrderTradingStatuses = TradingStatuses::Bit(TradingStatus::Open) | TradingStatuses::Bit(TradingStatus::PreOpen)
-				| TradingStatuses::Bit(TradingStatus::PreCross) | TradingStatuses::Bit(TradingStatus::Cross) | TradingStatuses::Bit(TradingStatus::NewPriceIndication);
-			std::array<TradingRules, 256> tradingRulesByVenue{};
-			tradingRulesByVenue[static_cast<uint8_t>(Data::Venue::Own)] = TradingRules{
-				.CanSendOrderTradingStatuses = s_cmeCanModifyOrderTradingStatuses | TradingStatuses::Bit(TradingStatus::AuctionNoCancel),
-				.CanModifyOrderTradingStatuses = s_cmeCanModifyOrderTradingStatuses,
-				.CanCancelOrderTradingStatuses = s_cmeCanModifyOrderTradingStatuses | TradingStatuses::Bit(TradingStatus::Halted),
-			};
-			return tradingRulesByVenue;
-		}
+		// (defined below the struct: C++ needs the type complete first)
+		static const std::array<TradingRules, 256> s_tradingRulesByVenue;
 
 	private:
+		// Every venue's rules: CME's (Own) as they were before 2026-12-12; the stock exchanges' rows are empty until checked.
+		static constexpr std::array<TradingRules, 256> NewTradingRulesByVenue();
+
 		static constexpr bool IsSet(uint64_t tradingStatuses, TradingStatus tradingStatus)
 		{
 			return (tradingStatuses >> (static_cast<uint8_t>(tradingStatus) & 63) & 1) != 0;
 		}
 	};
 
-	// Every venue's rules: CME's (Own) as they were before 2026-12-12; the stock exchanges' rows are empty until checked.
-	inline constexpr std::array<TradingRules, 256> s_tradingRulesByVenue = TradingRules::NewTradingRulesByVenue();
+	constexpr std::array<TradingRules, 256> TradingRules::NewTradingRulesByVenue()
+	{
+		// Step 1: CME: anything in continuous trading and the auction states, a new order only in the no-cancel window, a cancel only in a halt
+		constexpr uint64_t s_cmeCanModifyOrderTradingStatuses = 1ULL << static_cast<int>(TradingStatus::Open) | 1ULL << static_cast<int>(TradingStatus::PreOpen)
+			| 1ULL << static_cast<int>(TradingStatus::PreCross) | 1ULL << static_cast<int>(TradingStatus::Cross) | 1ULL << static_cast<int>(TradingStatus::NewPriceIndication);
+		std::array<TradingRules, 256> tradingRulesByVenue{};
+		tradingRulesByVenue[static_cast<int>(Data::Venue::Own)] = TradingRules{
+			.CanSendOrderTradingStatuses = s_cmeCanModifyOrderTradingStatuses | 1ULL << static_cast<int>(TradingStatus::AuctionNoCancel),
+			.CanModifyOrderTradingStatuses = s_cmeCanModifyOrderTradingStatuses,
+			.CanCancelOrderTradingStatuses = s_cmeCanModifyOrderTradingStatuses | 1ULL << static_cast<int>(TradingStatus::Halted),
+		};
+		return tradingRulesByVenue;
+	}
+
+	inline constexpr std::array<TradingRules, 256> TradingRules::s_tradingRulesByVenue = TradingRules::NewTradingRulesByVenue();
 
 	// Why the status changed, a halt above all: Databento's StatusReason, as it comes. A file and wire value: never renumber.
 	enum class TradingStatusReason : uint16_t
@@ -196,12 +199,13 @@ namespace Data
 	// ----- The exchange's status, from its status messages: each a TickHeader and its own fields -----
 
 	// The exchange's trading status for one instrument, as it said it: the state and why; TickHeader.Venue says which exchange spoke.
-	// What the state allows is TradingRules', never the record's. Bytes 33-37 stay zero (the 2026-12-09 version's IsTrading, IsQuoting
+	// What the state allows is TradingRules', never the record's. A record written before 2026-12-09 holds no reason (None) (see
+	// Spec.md "Trading status"). 64 bytes; a file and wire record. Bytes 33-37 stay zero (the 2026-12-09 version's IsTrading, IsQuoting
 	// and action were deleted on 2026-12-12: never send them).
 	struct TradingStatusUpdate
 	{
 		Data::TickHeader TickHeader;                                                   // @0
-		Data::TradingStatus TradingStatus = Data::TradingStatus::Unknown;              // @32: the state in effect
+		Data::TradingStatus TradingStatus = Data::TradingStatus::Unknown;              // @32: the state in effect; a source row that says no change keeps it and its reason
 		uint8_t _reserved0[5] = {};                                                    // @33..@37
 		Data::TradingStatusReason TradingStatusReason = Data::TradingStatusReason::None;   // @38
 		uint8_t _reserved1[24] = {};                                                   // @40..@63
@@ -257,8 +261,9 @@ namespace Data
 		};
 	};
 
-	// The instrument's price grid from now on (reserved, P80: live sends none). If one is ever sent, the server moves TickSize only when
-	// it differs, and refuses it on an instrument with tick bands.
+	// The instrument's price grid from now on; the server moves InstrumentState.TickSize when it differs. Restated in each day's
+	// 00:00 UTC block, so a backtest starting on any day has the grid in force (see Spec.md "Generic ticks"). 64 bytes; a file and
+	// wire record.
 	struct TickSizeUpdate
 	{
 		Data::TickHeader TickHeader;   // @0
@@ -313,65 +318,135 @@ namespace Data
 		};
 	};
 
-	// A statistic with a price and a quantity at @48 and @56: OpeningPrice, IndicativeOpeningPrice, ClosePrice, UncrossingPrice.
-	// One template, four names, as C#'s four records with the same bytes.
-	template <int Kind>
-	struct PriceAndQuantityStatistic
+	// The price of an instrument's first trade. 64 bytes; a file and wire record.
+	struct OpeningPriceUpdate
 	{
 		Data::StatisticHeader StatisticHeader;                       // @0
-		double Price = 0;                                            // @48: NaN when the source gives none
+		double Price = 0;                                            // @48
 		int64_t Quantity = 0;                                        // @56: INT64_MIN when the venue gives none
 
 		std::string ToString() const { return Tools::Json::Serialize(*this); }
 
 		struct glaze
 		{
-			using T = PriceAndQuantityStatistic;
+			using T = OpeningPriceUpdate;
 			static constexpr auto value = glz::object("StatisticHeader", &T::StatisticHeader, "Price", &T::Price, "Quantity", &T::Quantity);
 		};
 	};
-	using OpeningPriceUpdate = PriceAndQuantityStatistic<1>;             // the price of an instrument's first trade
-	using IndicativeOpeningPriceUpdate = PriceAndQuantityStatistic<2>;   // the pre-open auction's indicated price, and the quantity that would match at it
-	using ClosePriceUpdate = PriceAndQuantityStatistic<11>;              // the session's last trade price, a stock's official close
-	using UncrossingPriceUpdate = PriceAndQuantityStatistic<16>;         // an auction's uncrossing price, neither the official open nor close
 
-	// A statistic with a price at @48: Settlement (moved from @32, where the retired Settlement tick had it), FixingPrice.
-	template <int Kind>
-	struct PriceStatistic
+	// The pre-open auction's indicated price, and the quantity that would match at it. 64 bytes; a file and wire record.
+	struct IndicativeOpeningPriceUpdate
 	{
 		Data::StatisticHeader StatisticHeader;                       // @0
-		double Price = 0;                                            // @48: NaN when the source gives none
+		double Price = 0;                                            // @48
+		int64_t Quantity = 0;                                        // @56
+
+		std::string ToString() const { return Tools::Json::Serialize(*this); }
+
+		struct glaze
+		{
+			using T = IndicativeOpeningPriceUpdate;
+			static constexpr auto value = glz::object("StatisticHeader", &T::StatisticHeader, "Price", &T::Price, "Quantity", &T::Quantity);
+		};
+	};
+
+	// The exchange's settlement price for TradingDate; StatisticFlags say whether it is final and actual. 64 bytes; a file and
+	// wire record.
+	struct SettlementUpdate
+	{
+		Data::StatisticHeader StatisticHeader;                       // @0
+		double Price = 0;                                            // @48
 		uint8_t _reserved[8] = {};
 
 		std::string ToString() const { return Tools::Json::Serialize(*this); }
 
 		struct glaze
 		{
-			using T = PriceStatistic;
+			using T = SettlementUpdate;
 			static constexpr auto value = glz::object("StatisticHeader", &T::StatisticHeader, "Price", &T::Price);
 		};
 	};
-	using SettlementUpdate = PriceStatistic<3>;     // the settlement price for TradingDate; StatisticFlags say whether final and actual
-	using FixingPriceUpdate = PriceStatistic<10>;   // the volume-weighted average price over a fixing period
 
-	// A statistic with a quantity at @48: ClearedVolume, OpenInterest.
-	template <int Kind>
-	struct QuantityStatistic
+	// The contracts cleared on TradingDate. 64 bytes; a file and wire record.
+	struct ClearedVolumeUpdate
 	{
 		Data::StatisticHeader StatisticHeader;                       // @0
-		int64_t Quantity = 0;                                        // @48: INT64_MIN when the source gives none
+		int64_t Quantity = 0;                                        // @48
 		uint8_t _reserved[8] = {};
 
 		std::string ToString() const { return Tools::Json::Serialize(*this); }
 
 		struct glaze
 		{
-			using T = QuantityStatistic;
+			using T = ClearedVolumeUpdate;
 			static constexpr auto value = glz::object("StatisticHeader", &T::StatisticHeader, "Quantity", &T::Quantity);
 		};
 	};
-	using ClearedVolumeUpdate = QuantityStatistic<6>;   // the contracts cleared on TradingDate
-	using OpenInterestUpdate = QuantityStatistic<9>;    // the contracts open after TradingDate
+
+	// The contracts open after TradingDate. 64 bytes; a file and wire record.
+	struct OpenInterestUpdate
+	{
+		Data::StatisticHeader StatisticHeader;                       // @0
+		int64_t Quantity = 0;                                        // @48
+		uint8_t _reserved[8] = {};
+
+		std::string ToString() const { return Tools::Json::Serialize(*this); }
+
+		struct glaze
+		{
+			using T = OpenInterestUpdate;
+			static constexpr auto value = glz::object("StatisticHeader", &T::StatisticHeader, "Quantity", &T::Quantity);
+		};
+	};
+
+	// The volume-weighted average price over a fixing period. 64 bytes; a file and wire record.
+	struct FixingPriceUpdate
+	{
+		Data::StatisticHeader StatisticHeader;                       // @0
+		double Price = 0;                                            // @48
+		uint8_t _reserved[8] = {};
+
+		std::string ToString() const { return Tools::Json::Serialize(*this); }
+
+		struct glaze
+		{
+			using T = FixingPriceUpdate;
+			static constexpr auto value = glz::object("StatisticHeader", &T::StatisticHeader, "Price", &T::Price);
+		};
+	};
+
+	// The session's last trade price, a stock's official close. 64 bytes; a file and wire record.
+	struct ClosePriceUpdate
+	{
+		Data::StatisticHeader StatisticHeader;                       // @0
+		double Price = 0;                                            // @48
+		int64_t Quantity = 0;                                        // @56: INT64_MIN when the venue gives none
+
+		std::string ToString() const { return Tools::Json::Serialize(*this); }
+
+		struct glaze
+		{
+			using T = ClosePriceUpdate;
+			static constexpr auto value = glz::object("StatisticHeader", &T::StatisticHeader, "Price", &T::Price, "Quantity", &T::Quantity);
+		};
+	};
+
+	// An auction's uncrossing price, for an auction that is neither the official open nor the official close. 64 bytes; a file and
+	// wire record.
+	struct UncrossingPriceUpdate
+	{
+		Data::StatisticHeader StatisticHeader;                       // @0
+		double Price = 0;                                            // @48
+		int64_t Quantity = 0;                                        // @56: INT64_MIN when the venue gives none
+
+		std::string ToString() const { return Tools::Json::Serialize(*this); }
+
+		struct glaze
+		{
+			using T = UncrossingPriceUpdate;
+			static constexpr auto value = glz::object("StatisticHeader", &T::StatisticHeader, "Price", &T::Price, "Quantity", &T::Quantity);
+		};
+	};
 
 	// One side of the exchange's daily price band; the server copies it to InstrumentState.UpperTicksBound or LowerTicksBound, and a
 	// deleted limit leaves that side unbounded. A side CME sends with no price is sent as no bound: INT32_MAX upper, INT32_MIN lower.

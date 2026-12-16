@@ -65,6 +65,8 @@ namespace Data
 		}
 	};
 
+	// dont ever edit this! TickHistory will break.
+	// Values overlap OrderType's (10..20; GenericTick and PositionOrderState are both 20), so a tick must never reach a switch on an order record's first byte; none does: ticks live on instrument data rings and in tick history, which Logging never reads
 	enum class TickType : uint8_t   // C#'s byte
 	{
         Trade = 0,
@@ -75,24 +77,19 @@ namespace Data
         MarketByPricePartialUpdate = 5,
         MarketByPriceDelta = 6,
         // 7 was Settlement, now GenericTickType::Settlement: never reuse
-        // Market by order, as C#'s (Data/Tick.cs). They share values with OrderType 10..16, so an MBO tick must never go
-        // through the audit's first-byte switch; it never does: MBO lives in tick history and the simulator, not on a ring.
         MarketByOrder = 8,
         MarketByOrderSnapshot = 9,
         MarketByOrderUpdate = 10,
         MarketByOrderPartialUpdate = 11,
         MarketByOrderDelta = 12,
-        // 20, not 13: the audit's first-byte switch spans OrderType 10..16, so a tick that is ever audited must not collide.
-        // A 64-byte Tick whose TickHeader.GenericTickType says what it holds; 20 was TradingStatus, whose records read as
-        // GenericTickType 0 (see Spec.md "Generic ticks")
-        GenericTick = 20,
+        GenericTick = 20,                        // a 64-byte Tick whose TickHeader.GenericTickType says what it holds; 20 was TradingStatus, whose records read as GenericTickType 0 (see Spec.md "Generic ticks")
 	};
 
-	// What a GenericTick holds, in TickHeader.GenericTickType (@2); its record is the struct named after it with "Update"
-	// (GenericTick.hpp). 0 is TradingStatus, so every status record written before GenericTick (TickType 20, byte 2 zero) reads as
-	// one. 1 to 26 are Databento's StatType, except that its upper (17) and lower (18) price limits are one PriceLimit; the StatTypes
-	// not listed are not kept and their numbers are never reused. HFT's own types start at 100 (2026-12-13, were 200; nothing was
-	// ever written with 200-203: never send them). A file and wire value: never renumber.
+	// What a GenericTick holds, in TickHeader.GenericTickType (@2); its record is the struct named after it with "Update". 0 is
+	// TradingStatus, so every status record written before GenericTick (TickType 20, byte 2 zero) reads as one. 1 to 26 are
+	// Databento's StatType, so a converter casts, except that its upper (17) and lower (18) price limits are one PriceLimit; the
+	// StatTypes not listed are not kept and their numbers are never reused. HFT's own types start at 100 (moved from 200 on
+	// 2026-12-13, before any file or live message held one). A file and wire value: never renumber (see Spec.md "Generic ticks").
 	enum class GenericTickType : uint8_t
 	{
 		TradingStatus = 0,
@@ -105,11 +102,12 @@ namespace Data
 		ClosePrice = 11,
 		UncrossingPrice = 16,
 		PriceLimit = 17,                // Databento's 17 and 18: PriceLimitUpdate.Side says which; 18 is never written
-		// Not kept (2026-12-11): 4, 5, 7, 8, 12, 13, 19, 21-23, Databento's 10001 and 10002; (2026-12-12): 14, 15, 20, 24-26 (see Spec.md "Generic ticks")
+		// Not kept (2026-12-11): 4, 5, 7, 8 (computed from our own book and trades), 12, 13, 19, 21-23, Databento's 10001 and 10002;
+		// (2026-12-12): 14, 15, 20, 24-26, which no CME or stock data we hold carries (see Spec.md "Generic ticks")
 		ImpliedMatchingStatus = 100,    // Databento's status trading_event 3 and 4
-		ShortSaleStatus = 101,          // stocks only, never from CME
+		ShortSaleStatus = 101,          // Databento's status is_short_sell_restricted: Y AboveBestBidOnly, N Allowed, ~ Unknown
 		TradingSessionChange = 102,     // Databento's status trading_event 2
-		TickSize = 103,                 // reserved: live sends none (see Spec.md "No schedule")
+		TickSize = 103,                 // Databento's definition min_price_increment, on a change and restated each day
 	};
 #pragma pack(push, 1)
 
@@ -117,6 +115,8 @@ namespace Data
 	{
 		int32_t Ticks;
 		int32_t Quantity;
+
+		bool operator==(const Level&) const = default;
 
 		std::string ToString() const
 		{
@@ -139,16 +139,17 @@ namespace Data
 		Data::TickType TickType;
 		Data::Venue Venue = Data::Venue::Own;   // @1: where it happened; Own (0) for every CME tick and every file written before venues
 		Data::GenericTickType GenericTickType = Data::GenericTickType::TradingStatus;   // @2: what a GenericTick holds; 0 on every other TickType
-		int8_t Reserved[1] = {0};
+		// Why: a plain byte, not a fixed buffer: a fixed buffer puts a stack-cookie check in every frame holding the struct
+		uint8_t _reserved2 = 0;
 		int32_t InstrumentId;
-		Tools::Timestamp ExchangeTimestamp;
-		Tools::Timestamp SendingTimestamp;
-		Tools::Timestamp NicTimestamp;
+		Tools::Timestamp ExchangeTimestamp; // message was received by the Market Segment Gateway and had FIFO order handling applied
+		Tools::Timestamp SendingTimestamp; // timestamp from the exchange - when did the exchange put the packet on the wire
+		Tools::Timestamp NicTimestamp; // when did the packet arrive at the useres network card
 
 		// The header of a generic tick of this type.
 		static TickHeader NewGenericTick(Data::GenericTickType genericTickType, int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, Data::Venue venue = Data::Venue::Own)
 		{
-			return TickHeader{ .TickType = Data::TickType::GenericTick, .Venue = venue, .GenericTickType = genericTickType, .Reserved = {0}, .InstrumentId = instrumentId,
+			return TickHeader{ .TickType = Data::TickType::GenericTick, .Venue = venue, .GenericTickType = genericTickType, ._reserved2 = 0, .InstrumentId = instrumentId,
 				.ExchangeTimestamp = exchangeTimestamp, .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp };
 		}
 
@@ -179,9 +180,19 @@ namespace Data
 		Level Bid;
 		Level Ask;
 
+		Quote() = default;
+
+		Quote(Level bid, Level ask, double tickSize)
+		{
+			Bid = bid;
+			Ask = ask;
+			TickSize = tickSize;
+		}
+
+		// Why int64_t: ticks x quantity passes int's 2.1 billion on a deep book
 		double MicroPrice() const
 		{
-			return (Bid.Ticks * Ask.Quantity + Ask.Ticks * Bid.Quantity) * TickSize / (Bid.Quantity + Ask.Quantity);
+			return static_cast<double>(static_cast<int64_t>(Bid.Ticks) * Ask.Quantity + static_cast<int64_t>(Ask.Ticks) * Bid.Quantity) * TickSize / static_cast<double>(static_cast<int64_t>(Bid.Quantity) + Ask.Quantity);
 		}
 
 		double MidPrice() const
@@ -259,6 +270,17 @@ namespace Data
 		Data::TickHeader TickHeader;
 		int32_t BidsCount;
 		int32_t AsksCount;
+
+		MarketByPrice() = default;
+
+		MarketByPrice(Data::TickType mbpType, int32_t instrumentId, Tools::Timestamp exchangeTimestamp, Tools::Timestamp sendingTimestamp, Tools::Timestamp nicTimestamp, int32_t bidsCount, int32_t asksCount)
+		{
+			if (!(mbpType == Data::TickType::MarketByPriceSnapshot || mbpType == Data::TickType::MarketByPriceUpdate || mbpType == Data::TickType::MarketByPricePartialUpdate || mbpType == Data::TickType::MarketByPriceDelta))
+				throw std::invalid_argument("Invalid mbpType: " + Tools::EnumName(mbpType));
+			TickHeader = Data::TickHeader{ .TickType = mbpType, .InstrumentId = instrumentId, .ExchangeTimestamp = exchangeTimestamp, .SendingTimestamp = sendingTimestamp, .NicTimestamp = nicTimestamp };
+			BidsCount = bidsCount;
+			AsksCount = asksCount;
+		}
 
 		// The message with its levels, which live behind the struct, as JSON (C#'s ToString)
 		std::string ToString() const
@@ -405,7 +427,7 @@ namespace Data
 		}
 
 
-		static MarketByPrice& SnapshotAsUpdate(std::span<const uint8_t> past, std::span<const uint8_t> future, std::span<uint8_t>& dst)
+		static MarketByPrice& SnapshotAsUpdate(std::span<const uint8_t> past, std::span<const uint8_t> future, std::span<uint8_t> dst)
 		{
 			const MarketByPrice& pastMbp = *reinterpret_cast<const MarketByPrice*>(past.data());
 			const MarketByPrice& futureMbp = *reinterpret_cast<const MarketByPrice*>(future.data());
@@ -418,18 +440,13 @@ namespace Data
 				throw std::invalid_argument("Destination span too small: " + std::to_string(dst.size()) + " < " + std::to_string(maxSize));
 
 			MarketByPrice& updateMbp = *reinterpret_cast<MarketByPrice*>(dst.data());
-			updateMbp = MarketByPrice
+			updateMbp.TickHeader = Data::TickHeader
 			{
-				.TickHeader = Data::TickHeader
-                {
-					.TickType = TickType::MarketByPriceUpdate,
-					.InstrumentId = futureMbp.TickHeader.InstrumentId,
-					.ExchangeTimestamp = futureMbp.TickHeader.ExchangeTimestamp,
-					.SendingTimestamp = futureMbp.TickHeader.SendingTimestamp,
-					.NicTimestamp = futureMbp.TickHeader.NicTimestamp
-				},
-				.BidsCount = 0,
-				.AsksCount = 0
+				.TickType = TickType::MarketByPriceUpdate,
+				.InstrumentId = futureMbp.TickHeader.InstrumentId,
+				.ExchangeTimestamp = futureMbp.TickHeader.ExchangeTimestamp,
+				.SendingTimestamp = futureMbp.TickHeader.SendingTimestamp,
+				.NicTimestamp = futureMbp.TickHeader.NicTimestamp
 			};
 
 			std::span<const Level> pastBids = pastMbp.BidsAsSpan(past);
@@ -437,95 +454,87 @@ namespace Data
 			std::span<const Level> futureBids = futureMbp.BidsAsSpan(future);
 			std::span<const Level> futureAsks = futureMbp.AsksAsSpan(future);
 
+			// ---- BIDS ----
+			// temporarily claim max space so BidsAsSpan(...) returns a big span
 			updateMbp.BidsCount = maxBidChanges;
-			std::span<Level> dstBids = updateMbp.BidsAsSpan(dst);
-			
-			int32_t bidsWritten = DiffBids(pastBids, futureBids, dstBids);
-			updateMbp.BidsCount = bidsWritten;
+			int32_t bidsWritten = DiffBids(pastBids, futureBids, updateMbp.BidsAsSpan(dst));
+			updateMbp.BidsCount = bidsWritten;   // final count
 
+			// ---- ASKS ----
+			// BidsCount is final now, so asks will start at the correct offset
 			updateMbp.AsksCount = maxAskChanges;
-			std::span<Level> dstAsks = updateMbp.AsksAsSpan(dst);
+			int32_t asksWritten = DiffAsks(pastAsks, futureAsks, updateMbp.AsksAsSpan(dst));
+			updateMbp.AsksCount = asksWritten;   // final count
 
-			int32_t asksWritten = DiffAsks(pastAsks, futureAsks, dstAsks);
-			updateMbp.AsksCount = asksWritten;
-
-            dst = dst.subspan(0, static_cast<size_t>(updateMbp.SizeOf()));
 			return updateMbp;
 		}
 
-	private:
-		template <bool IsAsks>
-		static int32_t Diff(std::span<const Level> past, std::span<const Level> future, std::span<Level> update)
+		static int32_t DiffBids(std::span<const Level> past, std::span<const Level> future, std::span<Level> dst)
 		{
-			uint32_t iPast = 0;
-			uint32_t iFuture = 0;
-			uint32_t iUpdate = 0;
+			return Diff(past, future, dst, false);
+		}
 
-			uint32_t pastLen = static_cast<uint32_t>(past.size());
-			uint32_t futureLen = static_cast<uint32_t>(future.size());
+		static int32_t DiffAsks(std::span<const Level> past, std::span<const Level> future, std::span<Level> dst)
+		{
+			return Diff(past, future, dst, true);
+		}
 
-			while (iPast < pastLen && iFuture < futureLen)
+		static int32_t Diff(std::span<const Level> past, std::span<const Level> future, std::span<Level> dst, bool isAsk)
+		{
+			size_t pastIndex = 0;
+			size_t futureIndex = 0;
+			size_t destinationIndex = 0;
+
+			while (pastIndex < past.size() && futureIndex < future.size())
 			{
-				int32_t pastTicks = past[iPast].Ticks;
-				int32_t futureTicks = future[iFuture].Ticks;
+				int32_t pastTicks = past[pastIndex].Ticks;
+				int32_t futureTicks = future[futureIndex].Ticks;
 
 				if (pastTicks == futureTicks)
 				{
-					int32_t pastQty = past[iPast].Quantity;
-					int32_t futureQty = future[iFuture].Quantity;
-					
-					if (pastQty != futureQty)
-						update[iUpdate++] = future[iFuture];
-						
-					iPast++;
-					iFuture++;
+					if (past[pastIndex].Quantity != future[futureIndex].Quantity)
+					{
+						dst[destinationIndex] = future[futureIndex];
+						destinationIndex++;
+					}
+
+					pastIndex++;
+					futureIndex++;
 				}
 				else
 				{
-					bool isPastMissingInFuture = false;
-					
-					if constexpr (IsAsks)
-						isPastMissingInFuture = futureTicks > pastTicks;
-					else
-						isPastMissingInFuture = futureTicks < pastTicks;
-						
+					bool isPastMissingInFuture = isAsk ? (pastTicks < futureTicks) : (pastTicks > futureTicks);
+
 					if (isPastMissingInFuture)
 					{
-						update[iUpdate++] = Level { .Ticks = pastTicks, .Quantity = 0 };
-						iPast++;
+						dst[destinationIndex] = Level(pastTicks, 0);
+						destinationIndex++;
+						pastIndex++;
 					}
 					else
 					{
-						update[iUpdate++] = future[iFuture];
-						iFuture++;
+						dst[destinationIndex] = future[futureIndex];
+						destinationIndex++;
+						futureIndex++;
 					}
 				}
 			}
 
-			while (iFuture < futureLen)
+			while (futureIndex < future.size())
 			{
-				update[iUpdate++] = future[iFuture];
-				iFuture++;
+				dst[destinationIndex] = future[futureIndex];
+				destinationIndex++;
+				futureIndex++;
 			}
 
-			while (iPast < pastLen)
+			while (pastIndex < past.size())
 			{
-				int32_t removedTicks = past[iPast].Ticks;
-				update[iUpdate++] = Level { .Ticks = removedTicks, .Quantity = 0 };
-				iPast++;
+				dst[destinationIndex] = Level(past[pastIndex].Ticks, 0);
+				destinationIndex++;
+				pastIndex++;
 			}
 
-			return static_cast<int32_t>(iUpdate);
-		}
-
-		static int32_t DiffBids(std::span<const Level> pastBids, std::span<const Level> futureBids, std::span<Level> dst)
-		{
-			return Diff<false>(pastBids, futureBids, dst);
-		}
-
-		static int32_t DiffAsks(std::span<const Level> pastAsks, std::span<const Level> futureAsks, std::span<Level> dst)
-		{
-			return Diff<true>(pastAsks, futureAsks, dst);
+			return static_cast<int32_t>(destinationIndex);
 		}
 	};
 

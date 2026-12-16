@@ -1,6 +1,7 @@
 //BEGIN_FILE HFT/Provider/Context.hpp
 #pragma once
 
+#include "Latency.hpp"
 #include "OrderIdAllocator.hpp"
 #include "Order.hpp"
 #include "RateLimit.hpp"
@@ -194,6 +195,13 @@ public:
 		return directoryPath / "CoreGroups" / (coreGroupName + ".coregroup");
 	}
 
+	// One file per destination, named for its channel: the server's "Alert" is the only one read today (see Spec.md). Tools/Telegram.hpp
+	// has the same path for ToolsTests, which cannot include this header.
+	static std::filesystem::path GetTelegramFilePath(const std::filesystem::path& directoryPath, const std::string& channelName)
+	{
+		return directoryPath / "Telegram" / (channelName + ".telegramconfig");
+	}
+
 	static std::filesystem::path GetLoggingServerDirectoryPath(const std::filesystem::path& directoryPath)
 	{
 		return directoryPath / "LoggingServer";
@@ -291,8 +299,9 @@ protected:
 	// Per TickRuleType: a rule's bands, shared by every instrument on it, server-written at startup.
 	Socket::SharedArray<Data::TickBands> _tickBands;
 
-	// A client's own books, one per instrument id, in this process's memory (C#: a field of each Instrument, see Spec.md
-	// "One feed per process"); empty in a server context, whose instruments read the server's rows.
+	// A client's own books, one per instrument id, in this process's memory; empty in a server context, whose instruments read
+	// the server's rows. C# keeps one Instrument, so one book, per process, shared by its client contexts (Spec.md "One feed per
+	// process"); C++ deliberately keeps one book per client context instead (P55, A15: recorded, not ported).
 	std::unique_ptr<uint8_t[], void(*)(uint8_t*)> _clientBooksMemory{ nullptr, [](uint8_t* p) { ::operator delete[](p, std::align_val_t{ Tools::Memory::CacheLine }); } };
 	std::vector<Socket::SharedArrayEntry<Data::MarketByPrice64>> _clientBooks;
 
@@ -517,7 +526,7 @@ public:
 		return !canEitherAlgoTrade;
 	}
 
-    virtual bool TryGetInstrumentId(int32_t instrumentIndex, int32_t& instrumentId) = 0;
+    virtual bool TryGetInstrumentId(int32_t instrumentHeaderId, int32_t& instrumentId) = 0;
 	virtual Tools::Bitset64 InstrumentIds() = 0;
 	// The positions held here; a position id maps directly to its instrument's id: a client's own positions; for the server, every instrument some client holds one in
 	virtual Tools::Bitset64 PositionIds() = 0;
@@ -574,6 +583,8 @@ public:
 
 				// Why: until the server's row is about this order, the client's row says whether one is in flight
 				bool isSameOrder = state.OrderHeader.OrderId == target.OrderHeader.OrderId;
+				// Why: another client's order is listed only once the server has it: a cancel from here could otherwise reach the
+				// server ahead of that client's Create and be dropped; this GUI's own orders follow its channel, so they show from the click
 				bool isDone = isSameOrder ? state.OrderStateStatus == Execution::OrderStateStatus::Done
 					: target.OrderTargetStatus != Execution::OrderStateStatus::Active || target.OrderHeader.OrderId.ClientId() != inFlightClientId;
 				if (isDone)
@@ -600,7 +611,7 @@ public:
 		}
 	}
 
-	// This context's own limit, the one its RiskLayer checks: the firm's on the server, the strategy's on a client (see Spec.md "Strategy risk limits").
+	// This context's own limit, the one its RiskLayer checks: the firm's on the server, the strategy's on a client (see Spec.md "Two levels of risk limit").
 	virtual Socket::SharedArrayEntry<Execution::RiskLimit>& GetRiskLimit(int32_t instrumentId) = 0;
 
 	// Any strategy's limit on the instrument: the server loads and edits them; read-only on a client.
@@ -665,6 +676,7 @@ public:
 		return false;
 	}
 
+	// One per CoreGroup, server-written. RollingRateLimit today; another model would be a different 64-byte view of the same row, cast by the caller (see Spec.md).
 	Socket::SharedArrayEntry<Execution::RollingRateLimit>& GetRateLimit(int32_t coreGroupId)
 	{
 		return _rateLimits[coreGroupId];
@@ -723,6 +735,20 @@ public:
 	{
 		ThrowIfInstrumentHeaderIdOutOfRange(instrumentHeaderId);
 		return _instrumentHeaders[instrumentHeaderId];
+	}
+
+	// Startup-only reverse lookup for Server.LoadInstruments: the persisted record carries the
+	// exchange's id, which is stable across sessions, whereas InstrumentHeaderId is just this run's
+	// load order. Returns -1 when the contract is no longer listed, so the caller can skip it.
+	int32_t GetInstrumentHeaderIdByExchangeInstrumentId(int32_t exchangeInstrumentId)
+	{
+		int32_t instrumentsCount = ServerHeader().GetReadonlyRef().InstrumentsCount;
+		for (int32_t instrumentHeaderId = 0; instrumentHeaderId < instrumentsCount; instrumentHeaderId++)
+		{
+			if (_instrumentHeaders[instrumentHeaderId].GetReadonlyRef().Definition.ExchangeInstrumentId == exchangeInstrumentId)
+				return instrumentHeaderId;
+		}
+		return -1;
 	}
 
 	Socket::SharedArrayEntry<int32_t>& GetInstrumentHeaderIdByInstrumentId(int32_t instrumentId)
@@ -790,7 +816,7 @@ public:
 	{
 		if (!(*_instrumentIds)[instrumentId]) [[unlikely]]
 		{
-			throw std::out_of_range(GetFullTypeName(typeid(*this)) + ".ThrowIfInstrumentIdOutOfRange(" + std::to_string(instrumentId) + "), instrumentId has not been allocated.");
+			throw std::out_of_range(GetFullTypeName(typeid(*this)) + ".ThrowIfInstrumentIdOutOfRange(" + std::to_string(instrumentId) + "), instrumentId has not been allocated. (Parameter 'instrumentId')");
 		}
 	}
 
@@ -799,7 +825,7 @@ public:
 		int32_t maxCount = ServerHeader().GetReadonlyRef().InstrumentsCount;
 		if (instrumentHeaderId < 0 || instrumentHeaderId >= maxCount) [[unlikely]]
 		{
-			throw std::out_of_range(GetFullTypeName(typeid(*this)) + ".ThrowIfInstrumentHeaderIdOutOfRange(" + std::to_string(instrumentHeaderId) + "), instrumentHeaderId should be less than: " + std::to_string(maxCount));
+			throw std::out_of_range(GetFullTypeName(typeid(*this)) + ".ThrowIfInstrumentHeaderIdOutOfRange(" + std::to_string(instrumentHeaderId) + "), instrumentHeaderId should be less than: " + std::to_string(maxCount) + " (Parameter 'instrumentHeaderId')");
 		}
 	}
 
@@ -807,7 +833,7 @@ public:
 	{
 		if (!ServerHeader().GetReadonlyRef().ClientIds[clientId]) [[unlikely]]
 		{
-			throw std::out_of_range(GetFullTypeName(typeid(*this)) + ".ThrowIfClientIdOutOfRange(" + std::to_string(clientId) + "), clientId has not been allocated.");
+			throw std::out_of_range(GetFullTypeName(typeid(*this)) + ".ThrowIfClientIdOutOfRange(" + std::to_string(clientId) + "), clientId has not been allocated. (Parameter 'clientId')");
 		}
 	}
 
@@ -835,32 +861,32 @@ protected:
 		const Data::InstrumentDefinition definition = instrumentHeaderEntry.GetReadonlyRef().Definition;
 		Socket::SharedArrayEntry<double>& exchangeRateEntry = GetExchangeRate(definition.Currency);
 
-		// A client's instrument holds its own book (C#: a field of the Instrument); a server's reads the server's row
+		// A client's instrument holds its own book, one per client context (C#: one per process, shared; P55, A15); a server's reads the server's row
 		Socket::SharedArrayEntry<Data::MarketByPrice64>& mbpEntry = _clientBooks.empty() ? _marketsByPrice[instrumentId] : _clientBooks.at(static_cast<size_t>(instrumentId));
 		std::unique_ptr<Data::Instrument> instrument = nullptr;
 
 		switch (definition.InstrumentType)
 		{
 			case Data::InstrumentType::Future:
-				instrument = std::make_unique<class Data::Future>(instrumentId, instrumentHeaderEntry.Cast<Data::FutureHeader>(), mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Future>(instrumentHeaderEntry.Cast<Data::FutureHeader>(), mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Option:
-				instrument = std::make_unique<class Data::Option>(instrumentId, instrumentHeaderEntry.Cast<Data::OptionHeader>(), mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Option>(instrumentHeaderEntry.Cast<Data::OptionHeader>(), mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Stock:
-				instrument = std::make_unique<class Data::Stock>(instrumentId, instrumentHeaderEntry.Cast<Data::StockHeader>(), mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Stock>(instrumentHeaderEntry.Cast<Data::StockHeader>(), mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Index:
-				instrument = std::make_unique<class Data::Index>(instrumentId, instrumentHeaderEntry, mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Index>(instrumentHeaderEntry, mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Forex:
-				instrument = std::make_unique<class Data::Forex>(instrumentId, instrumentHeaderEntry, mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Forex>(instrumentHeaderEntry, mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Perpetual:
-				instrument = std::make_unique<class Data::Perpetual>(instrumentId, instrumentHeaderEntry.Cast<Data::PerpetualHeader>(), mbpEntry, exchangeRateEntry);
+				instrument = std::make_unique<class Data::Perpetual>(instrumentHeaderEntry.Cast<Data::PerpetualHeader>(), mbpEntry, exchangeRateEntry);
 				break;
 			case Data::InstrumentType::Spread:
-				instrument = std::make_unique<class Data::Spread>(instrumentId, instrumentHeaderEntry.Cast<Data::LeggedHeader>(), mbpEntry, exchangeRateEntry, GetLegInstruments(instrumentHeaderEntry.GetReadonlyRef().AsLegged()));
+				instrument = std::make_unique<class Data::Spread>(instrumentHeaderEntry.Cast<Data::LeggedHeader>(), mbpEntry, exchangeRateEntry, GetLegInstruments(instrumentHeaderEntry.GetReadonlyRef().AsLegged()));
 				break;
 			default:
 				throw std::runtime_error(GetFullTypeName(typeid(*this)) + ".CreateInstrument(" + std::to_string(instrumentId) + "), Unknown instrument type: " + std::to_string(static_cast<int32_t>(definition.InstrumentType)));
@@ -903,20 +929,6 @@ private:
 	std::map<std::pair<std::string, std::string>, Data::Fees> _feesByExchangeAndRoot;   // each product's fees file, read once, at its first header (the publishing thread only)
 
 public:
-
-	// Startup-only reverse lookup for Server::LoadInstruments: the persisted record carries the
-	// exchange's id, which is stable across sessions, whereas InstrumentHeaderId is just this run's
-	// load order. Returns -1 when the contract is no longer listed, so the caller can skip it.
-	int32_t GetInstrumentHeaderIdByExchangeInstrumentId(int32_t exchangeInstrumentId)
-	{
-		int32_t instrumentsCount = ServerHeader().GetReadonlyRef().InstrumentsCount;
-		for (int32_t instrumentHeaderId = 0; instrumentHeaderId < instrumentsCount; instrumentHeaderId++)
-		{
-			if (_instrumentHeaders[instrumentHeaderId].GetReadonlyRef().Definition.ExchangeInstrumentId == exchangeInstrumentId)
-				return instrumentHeaderId;
-		}
-		return -1;
-	}
 
 	// Startup-only reverse lookup for Server::LoadPositions: a position file is named after its instrument's symbol.
 	// Returns -1 when no listed instrument has that symbol, so the caller can report it.
@@ -1057,7 +1069,7 @@ private:
 			throw std::runtime_error("ServerContext.ThrowIfNotPriceable(" + definition.Root.ToString() + "): PointValue is " + FormatDouble(definition.PointValue)
 				+ ", must be greater than 0; rebuild its InstrumentDetails with a PointValue.");
 		if (definition.InstrumentType == Data::InstrumentType::Perpetual && instrumentHeader.AsPerpetual().Perpetual.IsInverse)
-			throw std::runtime_error("ServerContext.ThrowIfNotPriceable(" + definition.Root.ToString() + "): an inverse perpetual pays profit in its base asset, which positions do not support yet; trade a linear one.");
+			throw std::logic_error("ServerContext.ThrowIfNotPriceable(" + definition.Root.ToString() + "): an inverse perpetual pays profit in its base asset, which positions do not support yet; trade a linear one.");
 	}
 
 public:
@@ -1225,7 +1237,7 @@ public:
         Socket::SharedArrayEntry<Provider::ServerHeader> serverHeaderEntry = ServerHeader();
         Provider::ServerHeader& serverHeader = serverHeaderEntry.GetRef();
         if (serverHeader.InstrumentsCount >= serverHeader.InstrumentsCapacity)
-            throw std::out_of_range("ServerContext.OnInstrumentHeader: InstrumentsCount(" + std::to_string(serverHeader.InstrumentsCount) + ") >= InstrumentsCapacity(" + std::to_string(serverHeader.InstrumentsCapacity) + ")");
+            throw std::out_of_range("ServerContext.OnInstrumentHeader: InstrumentsCount(" + std::to_string(serverHeader.InstrumentsCount) + ") >= InstrumentsCapacity(" + std::to_string(serverHeader.InstrumentsCapacity) + ") (Parameter 'InstrumentsCount')");
 
         Data::InstrumentHeader publishedInstrumentHeader = instrumentHeader;   // Why a copy: the caller's row is read-only here
         publishedInstrumentHeader.State.InstrumentId = -1;
@@ -1454,7 +1466,7 @@ public:
 		AllocateClientBooks();
 	}
 
-	// A client's own book for an instrument, in this process (C#: Instrument.MarketByPrice); GetMarketByPrice64 is the server's
+	// A client's own book for an instrument, this client context's (C#: Instrument.MarketByPrice, one per process; P55, A15); GetMarketByPrice64 is the server's
 	Socket::SharedArrayEntry<Data::MarketByPrice64>& GetClientMarketByPrice64(int32_t instrumentId)
 	{
 		ThrowIfInstrumentIdOutOfRange(instrumentId);
@@ -1471,7 +1483,7 @@ private:
 
 		// As C#'s string.IsNullOrWhiteSpace
 		if (clientName.string().find_first_not_of(" \t\n\v\f\r") == std::string::npos)
-			throw std::invalid_argument("Provider.ClientContext.ClientContext(), Client name must be non-empty.");
+			throw std::invalid_argument("Provider.ClientContext.ClientContext(), Client name must be non-empty. (Parameter 'clientName')");
 	}
 
 	// One framed row per instrument id, in private memory: what C# keeps as a field of each Instrument
@@ -1636,7 +1648,18 @@ inline void Context::CreatePosition(Data::Instrument& instrument)
 		return;
 	ClientContext* clientContext = dynamic_cast<ClientContext*>(this);
 	int32_t clientId = clientContext ? clientContext->ClientId : Execution::OrderIdAllocator::ServerStrategyId;
-	_positions[static_cast<size_t>(instrument.InstrumentId)] = std::make_unique<Position>(instrument, GetPositionHeader(instrument.InstrumentId), *this, clientId);
+	_positions[static_cast<size_t>(instrument.InstrumentId)] = std::make_unique<Position>(instrument, *this, clientId);
+}
+
+inline Position::Position(Data::Instrument& instrument, Context& context, int32_t clientId)
+	: _context(context), _headerEntry(context.GetPositionHeader(instrument.InstrumentId)), _isOrderActive(0), _clientId(clientId), Instrument(instrument)
+{
+	std::memset(static_cast<void*>(&_lastPositionHeader), 0, sizeof(_lastPositionHeader));   // C#'s default skips the field initialisers
+}
+
+inline bool Position::CanAlgoTrade() const
+{
+	return _context.CanAlgoTrade(_clientId, Instrument.InstrumentId);
 }
 
 inline Profit Position::GetProfit()
@@ -1645,12 +1668,7 @@ inline Profit Position::GetProfit()
 		return Profit(Tools::Clock::UtcNow(), Tools::NaN, Tools::NaN, 0.0, 0, Tools::NaN, Tools::NaN);
 
 	Execution::PositionHeader positionHeader = _headerEntry.Read();
-	Data::Quote quote
-	{
-		.TickSize = 0.0,
-		.Bid = Data::Level { .Ticks = 0, .Quantity = 0 },
-		.Ask = Data::Level { .Ticks = 0, .Quantity = 0 }
-	};
+	Data::Quote quote{};
 
 	// No quote (the instrument is not Open, or a side is empty) marks at NaN, which GetProfit turns into 0 for a flat row: nothing to revalue.
 	double midPrice = _context.TryGetQuote(Instrument.InstrumentId, quote) ? quote.MidPrice() : Tools::NaN;
@@ -1660,8 +1678,10 @@ inline Profit Position::GetProfit()
 
 inline bool Position::TryGetQuote(Data::Quote& quote)
 {
+	Tools::Latency latency(Tools::CallId::PositionTryGetQuote);
+
 	// Step 1: no quote while the instrument is not open, and none held across a close
-	const Data::MarketByPrice64& marketByPrice = Instrument.MarketByPriceRef();
+	const Data::MarketByPrice64& marketByPrice = Instrument.MarketByPrice();
 	if (Instrument.Header().State.TradingStatus != Data::TradingStatus::Open)
 	{
 		_isReconciledQuoteValid = false;
@@ -1699,7 +1719,7 @@ inline bool Position::TryGetQuote(Data::Quote& quote)
 		bool hasBestBid = marketByPrice.Bids.TryGetBestLevelExcluding(std::span<const Data::Level>(userBids.data(), userBidsCount), bestBid);
 		bool hasBestAsk = marketByPrice.Asks.TryGetBestLevelExcluding(std::span<const Data::Level>(userAsks.data(), userAsksCount), bestAsk);
 		_isReconciledQuoteValid = hasBestBid && hasBestAsk;
-		_reconciledQuote = _isReconciledQuoteValid ? Data::Quote{ .TickSize = Instrument.TickSize(), .Bid = bestBid, .Ask = bestAsk } : Data::Quote{};
+		_reconciledQuote = _isReconciledQuoteValid ? Data::Quote(bestBid, bestAsk, Instrument.TickSize()) : Data::Quote{};
 	}
 	quote = _reconciledQuote;
 	return _isReconciledQuoteValid;
