@@ -606,6 +606,12 @@ public:
 		return _instrumentHeaderIdByInstrumentId[instrumentId];
 	}
 
+	/// The header row of this instrument, through its slot in InstrumentHeaderIdByInstrumentId; throws if the id is out of range.
+	Socket::SharedArrayEntry<Data::InstrumentHeader>& GetInstrumentHeaderByInstrumentId(int32_t instrumentId)
+	{
+		return GetInstrumentHeader(GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef());
+	}
+
 	Socket::SharedArrayEntry<Tools::Bitset64>& GetInstrumentIdsByClientId(int32_t clientId)
 	{
 		ThrowIfClientIdOutOfRange(clientId);
@@ -1182,7 +1188,7 @@ public:
 		if (PositionIds()[instrumentId])
 			return;
 
-		std::unique_ptr<Data::Symbology> symbology = GetInstrumentHeader(GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef()).GetReadonlyRef().Symbology();
+		std::unique_ptr<Data::Symbology> symbology = GetInstrumentHeaderByInstrumentId(instrumentId).GetReadonlyRef().Symbology();
 		_serverRiskLimits.GetEntry(instrumentId).Write(Execution::RiskLimit::FromFile(GetRiskLimitsFilePath(DirectoryPath, symbology->Symbol()).string(), instrumentId));
 
 		std::string positionPath = GetPositionFilePath(DirectoryPath, symbology->Symbol()).string();

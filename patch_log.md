@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## One name for the id-to-header lookup; Bitset64 filter helpers (C# `88e4170`, `182209f`; report 2026-10-12 §33)
+
+- `Provider/Context.hpp`: `GetInstrumentHeaderByInstrumentId(instrumentId)`, now used by `ServerContext::AllocatePosition(int)`,
+  `Server::OnAllocatePosition` and `Server::OnGenericTick` (`Provider/Server.hpp`). Behaviour is unchanged.
+- `Tools/Bitset.hpp`: `Bitset64::With`, `IsEmptyOrContains` and `IsEmptyOrOverlaps`, as C#'s `Tools/Bitset.cs`. Tested in ToolsTests.
+- Nothing ported from C43–C47 (the calendar is C# only). P86 is held until C# and CmeServer land it.
+- **Breaks:** nothing.
+
+---
+
 ## A live server refuses to start unless its Calendar is running (C# `c7d0cc4`, P85; report 2026-10-12 §32)
 
 - `Provider/Allocate.hpp`: `CalendarHeader` (4 bytes), which Calendar.exe posts in `<server>/CalendarHeader`.

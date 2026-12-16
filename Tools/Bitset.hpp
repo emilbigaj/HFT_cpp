@@ -270,6 +270,16 @@ namespace Tools
         // ─────────────────────────────────────────────────────────────────────────
 
         bool Overlaps(Bitset64 other) const { return (_bits & other._bits) != 0ULL; }
+
+        /// A copy with the bit at index set, for a set of enum values: Bitset64().With((int)Commodity::Corn).With((int)Commodity::Wheat).
+        Bitset64 With(int32_t index) const { return Bitset64(_bits | (1ULL << index)); }
+
+        /// True when the set is empty (a filter's "any") or holds the bit at index.
+        bool IsEmptyOrContains(int32_t index) const { return _bits == 0ULL || (_bits & (1ULL << index)) != 0ULL; }
+
+        /// True when the set is empty (a filter's "any") or shares a bit with other.
+        bool IsEmptyOrOverlaps(Bitset64 other) const { return _bits == 0ULL || (_bits & other._bits) != 0ULL; }
+
         bool IsSubsetOf(Bitset64 other) const { return (_bits & ~other._bits) == 0ULL; }
         bool IsSupersetOf(Bitset64 other) const { return other.IsSubsetOf(*this); }
 

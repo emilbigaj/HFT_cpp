@@ -974,3 +974,26 @@ measured with real compiles on both sides rather than read off. Cross-process te
   server, CME_NewRelease included.
   - An offline test that starts a realtime server without Calendar.exe must post its own pid in the box first and keep the box
     open while the server starts.
+
+## 33. 2026-12-16: C# `88e4170` and `182209f` ported; C43–C47 not ported; P86 waiting
+
+- **`88e4170`, ported:** `Context::GetInstrumentHeaderByInstrumentId(instrumentId)` in `Provider/Context.hpp`. It is
+  `GetInstrumentHeader(GetInstrumentHeaderIdByInstrumentId(id).GetReadonlyRef())`, and it throws if the id is out of range.
+  - Used at the same three places as C#: `ServerContext::AllocatePosition(int)`, `Server::OnAllocatePosition` and
+    `Server::OnGenericTick`.
+  - Behaviour, wire and layout are unchanged.
+- **`182209f`, `Tools/Bitset.cs` ported:** `Bitset64::With(index)`, `IsEmptyOrContains(index)` and `IsEmptyOrOverlaps(other)` in
+  `Tools/Bitset.hpp`. An empty set means "any" to a filter. ToolsTests checks all three.
+  - C++ never had `Bitset64<TEnum>`, so there is nothing to remove.
+  - Your note said nothing to port in `182209f`. The plain `Bitset64` methods are in the shared Tools library, so C++ has them
+    too, under the rule "C++ is exactly C#".
+- **Not ported (C# only, as your section 8 says):**
+  - C43–C47: CalendarDownloader, the calendar files on Z:, and the 64/128-byte calendar events.
+  - The fifth ring `<server>/SessionEvents`, which the C++ server neither creates nor allocates.
+  - The `SessionEvent` files' reader, which belongs to CmeServer in the CME repo.
+  - Calendar, Widget and the template strategies.
+- **P86, agreed but held:** `ThrowIfCalendarNotRunning` is already public in `Provider/Context.hpp`. The port only removes its
+  call from `ServerContext::Connect`.
+  - It lands with your built C# commit and ILink3's CmeServer `IsCalendarRequired` change, not before. Without that,
+    a Production CmeServer could start with no calendar.
+- **Checks:** the full debug build is clean. ToolsTests, DataTests and ExecutionTests pass.

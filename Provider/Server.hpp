@@ -878,8 +878,7 @@ public:
     {
         int32_t instrumentId = allocatePosition.InstrumentId;
         _serverContext.ThrowIfInstrumentIdOutOfRange(instrumentId);
-        int32_t instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(instrumentId).GetReadonlyRef();
-        const Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeader(instrumentHeaderId).GetReadonlyRef();
+        const Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeaderByInstrumentId(instrumentId).GetReadonlyRef();
         if (instrumentHeader.Definition.InstrumentType == Data::InstrumentType::Spread)
         {
             Data::LeggedHeader leggedHeader = instrumentHeader.AsLegged();
@@ -1003,8 +1002,7 @@ public:
     void OnGenericTick(const Data::Tick& tick)
     {
         // Step 1: the instrument's header
-        int32_t instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByInstrumentId(tick.TickHeader.InstrumentId).GetReadonlyRef();
-        Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeader(instrumentHeaderId).GetRef();
+        Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeaderByInstrumentId(tick.TickHeader.InstrumentId).GetRef();
 
         // Step 2: what the tick changes in it
         switch (tick.TickHeader.GenericTickType)

@@ -298,6 +298,19 @@ int main()
         return 1;
     }
 
+    // With / IsEmptyOrContains / IsEmptyOrOverlaps: an empty set is a filter's "any" (C# 182209f).
+    {
+        Tools::Bitset64 empty;
+        Tools::Bitset64 set = Tools::Bitset64().With(3).With(63);
+        if (set.Raw() != ((1ULL << 3) | (1ULL << 63)) || empty.Raw() != 0
+            || !empty.IsEmptyOrContains(5) || !set.IsEmptyOrContains(63) || set.IsEmptyOrContains(4)
+            || !empty.IsEmptyOrOverlaps(Tools::Bitset64(1)) || !set.IsEmptyOrOverlaps(Tools::Bitset64(8)) || set.IsEmptyOrOverlaps(Tools::Bitset64(1)))
+        {
+            std::cout << "FAIL: Bitset64 With / IsEmptyOr*" << std::endl;
+            return 1;
+        }
+    }
+
     // Short formats after the caller's format fails; whitespace trimmed.
     Tools::Timestamp full = Tools::Timestamp::FromString("2026-10-04 09:30:00.123_456_789");
     Tools::Timestamp minute = Tools::Timestamp::FromString(" 2026-10-04 09:30 ");
