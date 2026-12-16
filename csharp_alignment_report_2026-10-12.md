@@ -1113,7 +1113,7 @@ code that is in C++ matches C#.
      `DivideByZeroException` and `OverflowException` cases throw the same messages.
    - DataTests hold the bits of 42 formerly differing sizes, and the exception messages.
 2. **OrderIdAllocator: C++ kept** (`NoInstrumentId` 16383, `MaxInstrumentId` 16382). CME packs `NoInstrumentId` into the
-   mass-cancel order-request id (`ILink3/BusinessLayer.hpp:92-97`). **C# adopts the C++ reservation (pending the user).**
+   mass-cancel order-request id (`ILink3/BusinessLayer.hpp:92-97`). **C# adopts the C++ reservation (pending the user).** (Adopted: C# `e2f1753`, C51.)
 3. **RiskLayer, done:** `catch (...)` added beside the typed catch, writing to stdout, as C#.
 4. **IsGuiName, done:** `_GUI` is found with C#'s `LastIndexOf(startIndex)` semantics, and the suffix is read with `int.TryParse`
    semantics (`NumberStyles.Integer`: surrounding white space and a leading sign).
@@ -1171,3 +1171,24 @@ code that is in C++ matches C#.
 - **Checks:**
   - The full debug build is clean; ToolsTests, DataTests and ExecutionTests pass.
   - CME builds against this tree in a scratch folder.
+
+## 36. 2026-12-16: P86 ported (C# `e2f1753`); C51 matches
+
+- **P86, as C#:**
+  - `ServerContext::Connect` no longer checks for the calendar.
+  - `Server::IsCalendarRequired` (static, default true) is new. When it is set and the clock is realtime, the `Server`
+    constructor calls `ServerContext::ThrowIfCalendarNotRunning` after `InitDirectories` and before posting the header, as
+    C#'s `Server` does.
+  - The message names CalendarPublisher, and the comments now say CalendarPublisher instead of Calendar.
+- **For CME:**
+  - `Server/Main.cpp:74` runs its own check, controlled by `CmeServerConfig.IsCalendarRequired`, before building the server.
+  - Because `Provider::Server` now checks too, a CmeServer whose settings say `false` must also set
+    `Provider::Server::IsCalendarRequired = config.IsCalendarRequired;`. Otherwise the server still refuses to start in realtime.
+  - Before this change, `Connect` refused unconditionally.
+  - ILink3 has been told; CME's code is not changed here.
+- **C51:** C# now reserves `NoInstrumentId` 16383 with `MaxInstrumentId` 16382, the same as C++. Nothing to port; item 2 of §34 is
+  settled.
+- **P87 (the cancel queue as an `InProcessSocket`): held.** The user chose that a full queue makes the writer wait rather than
+  overwrite after a lap. It lands once C#'s amended spec is in, so both sides ship the same design.
+- **Checks:** the full debug build is clean. ToolsTests, DataTests and ExecutionTests pass. CME builds against this tree in a
+  scratch folder.

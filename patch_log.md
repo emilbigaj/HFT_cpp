@@ -4,6 +4,17 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The server, not Connect, checks for the CalendarPublisher (C# `e2f1753`, P86; report 2026-10-12 §36)
+
+- `Provider/Context.hpp`: `ServerContext::Connect` no longer calls `ThrowIfCalendarNotRunning`, and its message names
+  CalendarPublisher.
+- `Provider/Server.hpp`: `Server::IsCalendarRequired` (static, default true). In realtime the constructor checks before it posts
+  the header.
+- **Breaks:** a CmeServer configured with `IsCalendarRequired: false` must also set `Provider::Server::IsCalendarRequired`. Until
+  it does, the server still refuses to start without a calendar, as it did before this change.
+
+---
+
 ## Tools::Join and GetTypeName as C#; series file names in lower case (report 2026-10-12 §35)
 
 - `Tools/Tools.hpp`:

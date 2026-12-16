@@ -362,11 +362,11 @@ namespace Provider
 	// ServerProcessId is the newest wire field; C# asserts the same size at type-init.
 	static_assert(sizeof(ServerHeader) == 305 && offsetof(ServerHeader, Persistance) == 300 && offsetof(ServerHeader, ServerProcessId) == 301);
 
-	// Calendar's process, posted in the letterbox <server>/CalendarHeader when Calendar starts, before the server: a live server
-	// refuses to start without a running Calendar (P85; C#'s CalendarHeader). 4 bytes.
+	// The live calendar's process, posted by CalendarPublisher in the letterbox <server>/CalendarHeader; a server that requires a
+	// calendar refuses to start unless it names a live process (see Spec.md "Production calendar processes"; C#'s CalendarHeader). 4 bytes.
 	struct CalendarHeader final
 	{
-		int32_t CalendarProcessId = 0;   // @0
+		int32_t CalendarProcessId = 0;   // @0: CalendarPublisher's process id; 0 none
 
 		struct glaze
 		{

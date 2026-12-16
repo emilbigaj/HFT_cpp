@@ -101,6 +101,9 @@ public:
         return _loggableManager;
     }
 
+    // Whether a live server refuses to start without its CalendarPublisher; a backtest's ServerSimulator publishes itself (see Spec.md "Production calendar processes")
+    static inline bool IsCalendarRequired = true;
+
     static inline const Provider::ServerHeader DefaultServerHeader =
     {
         .ServerName = Tools::String256("ServerName"),
@@ -130,8 +133,9 @@ public:
 
     Server(const ServerHeader& serverHeader)
     : ServerName(serverHeader.ServerName.ToString()),
-      // Directories first, as C#: before the header box publishes and the shared arrays are built.
-      _serverHeaderBox((InitDirectories(), ServerContext::Connect(serverHeader))),
+      // Directories first, as C#: before the header box publishes and the shared arrays are built. Why the calendar before the header:
+      // a live server without its calendar must not post a header for clients to attach to (see Spec.md "Production calendar processes")
+      _serverHeaderBox((InitDirectories(), ThrowIfCalendarRequiredAndNotRunning(), ServerContext::Connect(serverHeader))),
       _serverSocket(ServerName.string(), serverHeader.ClientIds.Length()),
       _serverContext(ServerName, Tools::Access::Write),
       _loggingServer(ServerName.string() + ".server", _serverContext.LoggingServerName, {Socket::SocketChannel::ChannelLength}, {Socket::SocketChannel::ChannelLength}),
@@ -1457,6 +1461,12 @@ private:
 
     static inline const std::array<const char*, 7> SubDirectories =
         { "Alerts", "Audit", "Fills", "Positions", "Series", "Clients", "Instruments" };
+
+    void ThrowIfCalendarRequiredAndNotRunning() const
+    {
+        if (IsCalendarRequired && Tools::Clock::Mode() == Tools::ClockMode::Realtime)
+            ServerContext::ThrowIfCalendarNotRunning(ServerName.string());
+    }
 
     // Outside Realtime the server's own output directories are emptied, so a backtest starts from a
     // clean slate rather than replaying yesterday's clients, instruments, fills and positions.
