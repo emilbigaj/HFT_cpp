@@ -4,6 +4,13 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## Telegram prints a value as C#'s ToString() does (report 2026-10-12 §45)
+
+- `Tools/Telegram.hpp`: an enum prints its name; a type without `ToString()` prints its full type name instead of JSON.
+- **Breaks:** nothing.
+
+---
+
 ## Memory lengths are int64 (report 2026-10-12 §44)
 
 - `Tools/Memory.hpp`, `Socket/SharedMemory.hpp`, `Socket/Socket.hpp`: region and view lengths are int64, as C#'s long.

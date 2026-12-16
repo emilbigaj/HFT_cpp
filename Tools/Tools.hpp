@@ -137,6 +137,47 @@ namespace Tools
         return GetTypeName(typeid(T));
     }
 
+    // C#'s object.ToString() for a type that does not override it, i.e. Type.ToString(): the namespace and the name joined by '.'
+    // ("Data::Quote" gives "Data.Quote"); a template's arguments are dropped for its arity, as GetTypeName.
+    inline std::string GetFullTypeName(const std::type_info& info)
+    {
+        int status = -1;
+        char* demangled = abi::__cxa_demangle(info.name(), nullptr, nullptr, &status);
+        if (status != 0 || demangled == nullptr)
+            return std::string(info.name());
+        std::string fullName(demangled);
+        std::free(demangled);
+
+        // The namespace: everything before the last top-level "::"
+        size_t namespaceEnd = std::string::npos;
+        int32_t depth = 0;
+        for (size_t i = 0; i + 1 < fullName.size(); ++i)
+        {
+            char c = fullName[i];
+            if (c == '<' || c == '(' || c == '[')
+                ++depth;
+            else if (c == '>' || c == ')' || c == ']')
+                --depth;
+            else if (depth == 0 && c == ':' && fullName[i + 1] == ':')
+                namespaceEnd = i;
+        }
+        std::string prefix;
+        if (namespaceEnd != std::string::npos)
+        {
+            prefix = fullName.substr(0, namespaceEnd);
+            for (size_t position = prefix.find("::"); position != std::string::npos; position = prefix.find("::", position + 1))
+                prefix.replace(position, 2, ".");
+            prefix += ".";
+        }
+        return prefix + TypeNameOf(fullName);
+    }
+
+    template <typename T>
+    std::string GetFullTypeName()
+    {
+        return GetFullTypeName(typeid(T));
+    }
+
 
     // C#'s double.NaN: 0xFFF8000000000000, the negative quiet NaN (x86's default NaN), not std::numeric_limits' 0x7FF8000000000000.
     // Store this wherever C# stores double.NaN into a shared or wire field, so the bytes match.

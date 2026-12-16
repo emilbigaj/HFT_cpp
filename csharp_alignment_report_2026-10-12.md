@@ -1425,3 +1425,12 @@ C# is the reference unless it is wrong; then C# changes first and C++ follows.
 - **Checked:** the debug build is clean; ToolsTests, DataTests, ExecutionTests and `SocketTests inprocess` pass; CME's default and
   test targets build in a scratch copy. CME stores no length in an int32 (`CmeServer.hpp:238` casts to size_t;
   `CmeLogger.hpp:81` takes `HugePageLength`, still int).
+
+## 45. 2026-12-16: Telegram prints a value as C#'s ToString() does (A24)
+
+- `Tools/Telegram.hpp`: `ToText`, what `Send` prints for each argument, as C#'s `string.Join` calling `ToString()`.
+  - An enum prints its name (`Tools::EnumName`).
+  - A type without its own `ToString()` prints its full type name, as C#'s default `Type.ToString()` ("Data.Quote").
+    It used to print JSON.
+- `Tools/Tools.hpp`: `GetFullTypeName`, the namespace and the name joined by '.'; a template shows its arity, as `GetTypeName`.
+- **Checked:** the debug build is clean; ToolsTests (new cases), DataTests and ExecutionTests pass; CME builds in a scratch copy.

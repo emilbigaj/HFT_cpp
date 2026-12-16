@@ -604,6 +604,9 @@ static bool TestToolsAlignment()
         check(Tools::Telegram::Split(std::string(4000, 'x')).size() == 1 && Tools::Telegram::Split(std::string(8001, 'x')).size() == 3, "ASCII pieces");
         check(Tools::Telegram::ToText(true) == "True" && Tools::Telegram::ToText(false) == "False", "bool as C#");
         check(Tools::Telegram::ToText(42) == "42" && Tools::Telegram::ToText(int64_t(-7)) == "-7" && Tools::Telegram::ToText('x') == "x", "integers as C#");
+        check(Tools::Telegram::ToText(SignedState::Negative) == "Negative", "an enum prints its name, as C#");
+        check(Tools::Telegram::ToText(ThrowingGetterRow{}) == "ThrowingGetterRow", "a global type without ToString prints its name, as C#'s Type.ToString()");
+        check(Tools::Telegram::ToText(std::pair<int, int>{ 1, 2 }) == "std.pair`2", "a namespaced template prints namespace.Name`arity");
         // Expected: C# (.NET 10, en-US) double.ToString() and float.ToString() of the same values
         const std::vector<std::pair<double, std::string>> doubles = {
             { 1.5, "1.5" }, { 0.1, "0.1" }, { 1e14, "100000000000000" }, { 1e16, "10000000000000000" }, { 1e17, "1E+17" },

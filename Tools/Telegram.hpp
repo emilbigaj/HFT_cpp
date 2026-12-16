@@ -262,7 +262,7 @@ namespace Tools
 
 	public:
 		// C#'s object.ToString(): text as is, bool's "True"/"False", a number as C# prints it, a type's own ToString(),
-		// otherwise its JSON.
+		// an enum's name, otherwise its type's full name, as C#'s default ToString().
 		template <typename T>
 		static std::string ToText(T&& value)
 		{
@@ -280,10 +280,12 @@ namespace Tools
 				return std::to_string(value);
 			else if constexpr (std::is_floating_point_v<V>)
 				return FloatToText(value);
+			else if constexpr (std::is_enum_v<V>)
+				return Tools::EnumName(value);
 			else if constexpr (requires { { value.ToString() } -> std::convertible_to<std::string>; })
 				return value.ToString();
 			else
-				return Tools::Json::SerializeToLine(value);
+				return Tools::GetFullTypeName<V>();
 		}
 
 		// C#'s double.ToString() and float.ToString() (.NET Core 3.0 and later, current culture en-US): the shortest digits that
