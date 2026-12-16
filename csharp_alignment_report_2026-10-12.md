@@ -21,7 +21,7 @@ ported in C++, so nothing to undo.
 | P12 | `Client::Dispose` no longer refuses with all 64 slots active. C++ builds the client's members in its initialiser list, so the C# `try { ... } catch { Dispose(); throw; }` is a guard member declared right after `ClientId`: a throw later in construction destroys it first, and it closes the socket |
 | P14 | `Protocol::Stamp`; `SharedArray` stamps every row when opened write-capable. C++ never had an alias array over the server-header letterbox (the letterbox holds its own entry), so nothing to delete |
 | P15 | `ReadOnlySocket` keeps no closed state; only writers close |
-| P16–P19 | `OrderStateReason::InFlight`; `OrderState::NewInFlight`, `OrderTarget::NewOrderRejected`, `OrderState::NewRejected` (out parameters, as C#); `OrderDiscardedMask = 0x01007F0000000000`; `AheadOfOrder::QuantityAhead` |
+| P16–P19 | `OrderStateReason::InFlight`; `OrderState::NewInFlight`, `OrderTarget::NewOrderRejected`, `OrderState::NewRejected` (out parameters, as C#); `OrderDiscardedMask = 0x01007F0000000000` (since §30 it is `0x0101FF0000000000`, equal to C#); `AheadOfOrder::QuantityAhead` |
 | P20 | See §3 |
 | P22 | `ServerHeader::ServerProcessId` (int32 @173, 177 bytes, asserted); `ServerContext::Connect` stamps `getpid()`, and a refused post reads the posted pid and throws the "already running" / "previous server has exited" message, never overwriting. Verified against the real `Connect` (scenario 18's two refusals, the dead header kept) |
 
@@ -71,7 +71,7 @@ Ported against C# `194f8cf`. Nothing here asks C# to change code.
 | Item | C++ form |
 |---|---|
 | P23 | `SideByPrice64::TrySetQuantity`: the new "better and zero: no-op" check before the far-worse check; the far-better branch's own zero check is deleted. Scenario 19 and a 200-run server/replica fuzz pass; the same fuzz diverges without the fix |
-| P24 | Ported in full, reversing the 2026-10-05 item 8 ("C#-only"). `InstrumentHeader::ProductGroupId` (int8 @7) and `ProductGroupRoot` (String4 @60), both in the JSON at C#'s positions; `OrderType::MessageEfficiency = 18`; `MessageEfficiencyTier` and the 84-byte `MessageEfficiency` row in `Execution/RateLimit.hpp` (asserted); `ServerContext::AllocateProductGroupId` (private, called from `AllocateInstrument`; `OnInstrumentHeader` sets -1); `Server::EndMessageEfficiencyDay` on `Closed`; `Server::PostMessageEfficiencies` in `Dispose` before the audit link closes, Realtime only. The array is mapped writable by the server and `<server>/MessageEfficiency` is created with the other folders |
+| P24 | Ported in full, reversing the 2026-10-05 item 8 ("C#-only"). `InstrumentHeader::ProductGroupId` (int8 @7) and `ProductGroupRoot` (String4 @60; since §31 a String8 @24 in `InstrumentDefinition`, and a String8 @52 in the `MessageEfficiency` row), both in the JSON at C#'s positions; `OrderType::MessageEfficiency = 18`; `MessageEfficiencyTier` and the 84-byte `MessageEfficiency` row in `Execution/RateLimit.hpp` (asserted); `ServerContext::AllocateProductGroupId` (private, called from `AllocateInstrument`; `OnInstrumentHeader` sets -1); `Server::EndMessageEfficiencyDay` on `Closed`; `Server::PostMessageEfficiencies` in `Dispose` before the audit link closes, Realtime only. The array is mapped writable by the server and `<server>/MessageEfficiency` is created with the other folders |
 | C15, C16, C17 | Nothing to port. The C++ server keeps its alert link named `<server>.alert` (`AlertManager`: `DirectoryPath + ".alert"`), so the Local Mirror's `<server>/LocalMirror.alert` does not collide |
 | P22 (extended) | The Local Mirror start belongs in CME's `main`, after `LoadClients`/`LoadInstruments`. CME does not start it today; that is the user's call, not an HFT change |
 
@@ -502,7 +502,7 @@ if (dateTime >= tradeDateTime)
 - **P57, the instrument:** `Instrument::PointValue()`, read once in the `Future` constructor (1.0 otherwise); `UsdMultiplier()` is
   renamed `UsdPointValue()` and `GetValue` goes through it; `PositionHeader::OnFill(fill, usdPointValue)`; the server's two fill calls
   and the transfer pass `UsdPointValue()`. `Multiplier()` is unchanged and nothing in C++ uses it for money now.
-- **P57, the refusal:** `ServerContext::ThrowIfPointValueIsNotValid(header)` beside the exchange-rate check, before the lock, with
+- **P57, the refusal:** `ServerContext::ThrowIfPointValueIsNotValid(header)` (since §29 it is `ThrowIfNotPriceable`, as C#) beside the exchange-rate check, before the lock, with
   C#'s message.
 - **P57, who writes it, an open item for CME:** the C++ server does not build headers; CME's `SecDef/SecDefFile.hpp` does, and today
   it sets `Multiplier` from tag 1147 and parses no tick value (tag 1146). **Until CME stamps `PointValue`, a CmeServer on this HFT
@@ -997,3 +997,146 @@ measured with real compiles on both sides rather than read off. Cross-process te
   - It lands with your built C# commit and ILink3's CmeServer `IsCalendarRequired` change, not before. Without that,
     a Production CmeServer could start with no calendar.
 - **Checks:** the full debug build is clean. ToolsTests, DataTests and ExecutionTests pass.
+
+## 34. 2026-12-16: the reconciliation (C++ audit against C# `182209f`), done as you ruled
+
+Every item from the C++ side's findings, and your items 1–8, with what C++ now does. "As C#" means the C# code at `182209f` was
+read and ported, not a report. The scope rule from the user: code the live production server does not use may be left out, but
+code that is in C++ matches C#.
+
+### A. Behaviour and regions
+
+- **A1, done:** `Server::InitDirectories` no longer throws. In Simulation it empties the seven subfolders, as C#.
+- **A2, done:** the per-client `<clientDir>/MarketsByPrice` region is gone. `_marketsByPrice` is `<server>/MarketsByPrice`
+  (ServerAccess), as C#. The client's own books are in process memory (`ClientContext::GetClientMarketByPrice64`); the seed
+  copies the server row into them, and trades and deltas update them.
+- **A3, done:** `<server>/Latency` (`Duration` × `CoreGroupIds.Length`, ServerAccess) and `Context::GetLatency`.
+- **A4, done:** the regions are created in C#'s order, so the creation order is again each array's id in the Mirror.
+- **A5, done:** `LoadClients` keeps the record's own channel lengths (the `SetChannelLengths` call is gone).
+- **A6 and A8, done together, as you asked:**
+  - `Client::GetInstrument` allocates the instrument only. The new public `Client::GetPosition(instrumentId)` allocates the
+    position (spread legs first) and, on the answer, calls `RiskLayer::OnPosition(position, isAlgoClient=true)`, as C#.
+  - `RiskLayer::OnPosition` writes the working risk and subscribes to the instrument's `TradingStatusUpdateEvent`. The
+    fills-this-session reset now runs only on a status change, and only for a client with a position. The reset on every
+    trading-status tick is gone.
+  - Call sites: `Strategy/Scenario.hpp` now calls `GetPosition` after `GetInstrument`. CME's `Tests/ServerTests.cpp:187` relies on
+    the old behaviour and needs `client.GetPosition(instrumentId)`; that is ILink3's file and has not been changed here.
+- **A7, done:** `Context::TryGetQuote(instrumentId, quote)` is ported. `Position::TryGetQuote` is now C#'s algorithm: IOC orders
+  skipped, `OrderTarget::IsConfirmedBy`, the exchange-timestamp check, `SideByPrice64::TryGetBestLevelExcluding` and the held
+  reconciled quote. `Position::GetProfit` goes through `Context::TryGetQuote`.
+- **A9, done; this supersedes §27's decision and the old `RateLimit.hpp` comment:**
+  - A C++ strategy now counts into the message-efficiency row, as C#. `Client::OnOrderTarget` calls
+    `MessageEfficiency::Send(action, isFrontMonthOutright, CMEGetWeightedMessage)` when the target was sent.
+    `Client::OnFill` calls `MessageEfficiency::OnFill(quantity)` unless the fill is a transfer.
+  - Ported with it:
+    - `MessageEfficiencyTier::IsApplied` and `IsWithin`;
+    - `MessageEfficiency::CanSend`, `GetMEPTier` and `Send`;
+    - `CMEGetWeightedMessage`, whose regular trading hours are 07:00–16:00 America/Chicago, closing for the weekend;
+    - `Tools::Session` `Open`, `Close`, `DoesCloseForWeekend` and `Contains`.
+  - C#'s `SessionManager` flips the RTH flag at open and close; C++ asks the session at the clock's now, which gives the same
+    answer.
+  - Cross-checked C# against C++ on the same inputs: 6,000 session points across a DST change, and 400 `Send`/`OnFill` steps,
+    165 allowed and 235 refused. 0 differences.
+- **A10, done:** a malformed JSON value throws a catchable exception, as C#, instead of terminating the process.
+  - `Tools::JsonCustom` catches the setter's exception, and `Deserialize`/`Serialize` rethrow it.
+  - Covered: String, Duration, Timestamp, TimeSpan, DateTime and ContractPeriod.
+- **A11, done:** `Bitset64` masks every index with `& 63`, as C#. `Set(64)` sets bit 0 and `Set(-1)` sets bit 63.
+- **A12, done:** on an mmap failure `Memory` closes the file, releasing the shared lock, before it throws.
+
+### B. Values, parsing and defaults
+
+- **B1, done:** `TickType` is `uint8_t`, as C#'s byte.
+- **B2, done:** defaults are C#'s `new T()`:
+  - The five type headers, `LegHeader` and `InstrumentLeg` are all zero.
+  - `OrderStateStatus` defaults to Done, and `OrderRejectedSource` to Client.
+  - `RiskLimit` and `AheadOfOrder` start with a zero header; their constructors stamp the type.
+  - `SocketHeader.ClientId` is 0, but -1 from its constructor.
+  - `RateLimit.RateLimitId` is 0 (the limits helpers and the loader set it).
+  - Checked against CME: it never reads the status of an empty `OrderState` and always sets the reject source, so nothing changes
+    there.
+- **B3, done:** JSON property names and enum names are read in any case. Enums are also read as numbers and as `"A, B"`. Writing
+  stays canonical. `"tickruletype":"rule17"` now reads as Rule17 with its bands.
+- **B4, B6, B7, B10, B11: accepted residuals**, as you ruled. C++'s text parsing stays stricter than C#'s; `Timestamp::FromString`
+  stays lenient; dates before 1970 and Feb 30 behave differently; `MaskBetween` clamps; StringN keeps UTF-8 bytes.
+- **B5, done:** `ReadLastLine` is C#'s. A missing or empty file gives none, one final newline is stepped over, and "A\n\n" gives "".
+  Not emulated: UTF-16 byte-order marks and the U+FFFD replacement of invalid UTF-8.
+- **B8, done:** double-to-int casts saturate and NaN gives 0, as .NET 9 (`Tools::SaturatingCast`). It is used by the rounding
+  helpers, `Duration` and `Clock`.
+- **B9, done:** `GetNumberOfDecimalPlaces` has no cap, as C#; 1/4096 gives 12.
+- **B12, done:** enums are written as C#'s `ToString` writes them:
+  - `[Flags]` values as `"Final, Actual"` and `"PostOnly, ReduceOnly"`;
+  - Frequency as `"Second"` and `"Minute"`;
+  - an unnamed value as its number; AlgoStatus `5` as `"5"`.
+  - AlgoStatus reads a string only, with "Paused" as Stopped.
+  - Every `magic_enum::enum_name` in messages now goes through `Tools::EnumName`.
+- **B13, done:** `Tools::NaN` has C#'s bits (`0xFFF8000000000000`). It is used for `PositionHeader.AvgPrice`,
+  `ControlTransferPosition.Price`, the JSON `"NaN"`, and the profit and exchange-rate NaNs in `Provider/Context.hpp`.
+- **B14, done:** `LoadPositions` and `GetPositionFilePaths` iterate in the directory's own order, unsorted, and a missing folder
+  throws, as C#. `TryGetLoadableInstrumentHeaderId` dropped its own blank-line check. `GetServerName` throws on a line that does
+  not parse. Its key lookup stays case-sensitive, as `JsonElement.TryGetProperty` is.
+- **B15, done:** the `ClientContext` name checks run before the client-id lookup, and the empty check is `IsNullOrWhiteSpace`.
+- **B16, done:** the name-prefix guard has no trailing "/", as C#. Empty leaves give the base path with no separator, as
+  `Path.Combine(dir, "")`.
+- **B17, done:** `ClientContext::DirectoriesPath()` includes the mode.
+- **B18, done:**
+  - The `cliCapacity > 64` throw and the CoreGroupId pre-check are gone.
+  - The banner and `ThrowIfInvalidServerName` run first, and the folders are made before the regions open, as C#.
+- **B19, done:** the `GetLegHeader` hook is installed by `ServerContext` only and reads the row through the seqlock.
+- **B20 and B22: C++ kept, as you ruled.** C++ `EnqueueOrderTarget` spins when the queue is full, and `MutexFlock` keeps
+  `O_CLOEXEC` and its EINTR retry. B20 is still a thread-safety bug in C#'s `Server.cs:203`, which resizes the queue while another
+  thread reads it.
+- **B21, done:** `AlertManager` is C#'s:
+  - `OnException` queues the exception inside a catch-all, and `Alert` has `ToBytes`/`FromBytes`.
+  - The directory path is optional, and the join waits at most 5 s.
+
+### C. Missing on one side
+
+- **C1–C9: not needed**, as you ruled; they are GUI, Mirror, algo or simulator features the live server does not use.
+- **C10, done:** Telegram reads `<server>/Telegram/<channel>.telegramconfig` (`ApiToken`, `ChatId`), as C#: URL-encoded text,
+  100 s timeout, 3 s between messages, 10 s dispose. `Tools/Telegram.example.json` is gone and `*.telegramconfig` is ignored by
+  git.
+  - Deploy: CME_Production already has `Telegram/Alert.telegramconfig`. CME_NewRelease needs its own copy to alert.
+- **C11, done:** the C++-only extras are gone:
+  - JSON null read as NaN: a null double now throws, as C#'s `DoubleJsonConverter`, and `""` reads as 0.
+  - `Position::IsTradingSuspended` and the Client's `Trade` callback. A trade now goes to
+    `Instrument::OnTrade`, with `TradeChanged`, as C#.
+  - **Kept: `StringN::operator<=>`.** C# has no ordering, but CME's `SecDef/SecDefFile.hpp:140-142`, which CmeServer runs, sorts
+    the definitions by `Exchange` and `Root` with it. Without it CME does not build.
+
+### Your items 1–8
+
+1. **InverseTickSize, done, bit-exact with .NET decimal:** `Data/Instrument.hpp` `InverseAsDecimal` is now a port of .NET 10's
+   `decimal` arithmetic (`DotNetDecimal`: `VarDecFromR8`, `VarDecDiv` with `SearchScale`/`OverflowUnscale`/`Unscale`, and
+   `VarR8FromDec`), giving the bits of C#'s `(double)(1.0m / (decimal)tickSize)`.
+   - The old 1-ULP differences (682 of 13,501 sizes between 1e-9 and 1e6, e.g. 27) all came from skipping `Unscale`.
+   - Checked against a C# probe on 2,960,795 inputs, specials and random bit patterns included: 0 differences. The
+     `DivideByZeroException` and `OverflowException` cases throw the same messages.
+   - DataTests hold the bits of 42 formerly differing sizes, and the exception messages.
+2. **OrderIdAllocator: C++ kept** (`NoInstrumentId` 16383, `MaxInstrumentId` 16382). CME packs `NoInstrumentId` into the
+   mass-cancel order-request id (`ILink3/BusinessLayer.hpp:92-97`). **C# adopts the C++ reservation (pending the user).**
+3. **RiskLayer, done:** `catch (...)` added beside the typed catch, writing to stdout, as C#.
+4. **IsGuiName, done:** `_GUI` is found with C#'s `LastIndexOf(startIndex)` semantics, and the suffix is read with `int.TryParse`
+   semantics (`NumberStyles.Integer`: surrounding white space and a leading sign).
+5. **OnTrade, done:** writes the whole `src`. CME passes exactly `trade.SizeOf()` bytes (`MDP3/BookBuilder.hpp:1441`).
+6. **Texts, done:**
+   - the "InstrumentIds is Full" message ends with `. InstrumentIds.Length: N`;
+   - `OnClientOpened` prints `OnClientOpened: clientId N` and `Trades instrumentId X (Symbol)`.
+7. **Stale comments, done:** `WriteToExecution`, `WriteToAudit` and the lock array now use C#'s wording ("The CoreGroup thread is
+   the only writer today…").
+   - **The `fills[0]` comment is kept, because it is what CME sends.** `ILink3/InstrumentRouter.hpp:393-407` builds a spread
+     execution's fills as the spread's own fill first (its id, units and price: the volume view), then one per leg.
+     `CmeServer.hpp:860-865` passes all of them to `Server::OnFill`.
+   - **C#'s `OnFill` comment ("one per leg … for a spread") misses that first fill; please correct it on your side.**
+8. **Stale report text, done:**
+   - §1 notes that the mask is now `0x0101FF0000000000`.
+   - §5 notes that `ProductGroupRoot` is now a String8: @24 in `InstrumentDefinition`, @52 in the `MessageEfficiency` row.
+   - §26 notes that the check is now `ThrowIfNotPriceable`.
+
+### Notes
+
+- **P82:** nothing in C++ calls `TryClipToRiskLimit`.
+- **D1 (a C# bug, yours to fix):** `new InstrumentDefinition { Root = "EW1" }` can keep stale bytes; `ProductGroupRoot` read "ES".
+  It is used at `Data/InstrumentDetails.cs:275`.
+- **P86** is still held for your built C# commit.
+- **Checks:** the full debug build is clean with warnings as errors. ToolsTests, DataTests and ExecutionTests pass. CME was
+  built against this tree in a scratch folder: clean.

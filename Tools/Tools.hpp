@@ -13,6 +13,10 @@
 #include <filesystem>
 #include <optional> // Required for std::optional in C++20
 #include <algorithm>
+#include <bit>
+#include <concepts>
+#include <cstdint>
+#include <limits>
 
 #include <typeinfo>
 #include <cxxabi.h>
@@ -83,6 +87,24 @@ namespace Tools
     }
 
 
+    // C#'s double.NaN: 0xFFF8000000000000, the negative quiet NaN (x86's default NaN), not std::numeric_limits' 0x7FF8000000000000.
+    // Store this wherever C# stores double.NaN into a shared or wire field, so the bytes match.
+    inline constexpr double NaN = std::bit_cast<double>(0xFFF8000000000000ULL);
+
+    // C#'s plain (int)/(long)/(uint)... cast of a double or float: .NET saturates, so NaN gives 0, a value past the type's range its
+    // nearest bound, and any other value truncates toward zero. A static_cast there is undefined behaviour (x86 gives INT_MIN).
+    template <std::integral I, std::floating_point F>
+    constexpr I SaturatingCast(F value)
+    {
+        if (value != value)
+            return 0;
+        if (value <= static_cast<F>(std::numeric_limits<I>::min()))
+            return std::numeric_limits<I>::min();
+        if (value >= static_cast<F>(std::numeric_limits<I>::max()))
+            return std::numeric_limits<I>::max();
+        return static_cast<I>(value);
+    }
+
     struct Nanouble {
         double value;
         
@@ -133,30 +155,33 @@ namespace Tools
 		std::cout << message << std::endl;
 	}
 
+	// C#'s (int)(value + (value >= 0.0 ? 0.5 : -0.5)): saturating, so NaN gives 0
 	ALWAYS_INLINE static int RoundToInt(double value)
 	{
-		return static_cast<int>(value + (value >= 0.0 ? 0.5 : -0.5));
+		return SaturatingCast<int>(value + (value >= 0.0 ? 0.5 : -0.5));
 	}
 	
 	ALWAYS_INLINE static int FloorToInt(double value)
 	{
-		return static_cast<int>(std::floor(value));
+		return SaturatingCast<int>(std::floor(value));
 	}
 	
 	ALWAYS_INLINE static int CeilingToInt(double value)
 	{
-		return static_cast<int>(std::ceil(value));
+		return SaturatingCast<int>(std::ceil(value));
 	}
 
+	// C# Tools.GetNumberOfDecimalPlaces: until the fraction is exactly zero, no cap. It ends: each step doubles the fraction's lowest
+	// set bit (x10 is x5 then x2, and a rounding only drops low bits), so after at most 1074 steps no fraction is left (1/4096 gives 12).
 	ALWAYS_INLINE static int32_t GetNumberOfDecimalPlaces(double number)
 	{
 		number = std::abs(number);
 		number -= std::trunc(number);
 		int32_t decimalPlaces = 0;
-		while (number > 1e-9 && decimalPlaces < 10) 
+		while (number > 0)
 		{
 			decimalPlaces++;
-			number *= 10.0;
+			number *= 10;
 			number -= std::trunc(number);
 		}
 		return decimalPlaces;
@@ -174,6 +199,9 @@ namespace Tools
 		return buffer.str();
 	}
 
+	// C# Tools.ReadLastLine: null for a missing or empty file. Steps back over one final '\n', then to the '\n' before it, and reads
+	// one line from there as StreamReader.ReadLine does: up to the first '\r' or '\n', a UTF-8 byte order mark at its start skipped.
+	// So "A\n" gives "A", "A\n\n" gives "" and "\n" gives "": a blank or whitespace-only last line comes back as it is.
 	ALWAYS_INLINE static std::optional<std::string> ReadLastLine(const std::string& filePath)
 	{
 		std::ifstream stream(filePath, std::ios::in | std::ios::binary | std::ios::ate);
@@ -184,57 +212,50 @@ namespace Tools
 		if (length <= 0)
 			return std::nullopt;
 
-		auto hasNonWhitespace = [](const std::string& s) -> bool
+		auto byteAt = [&stream](std::streamoff position) -> int
 		{
-			for (char c : s)
-				if (!std::isspace(static_cast<unsigned char>(c)))
-					return true;
-			return false;
+			stream.seekg(position, std::ios::beg);
+			return stream.get();
 		};
 
-		auto finalize = [](std::string& reversed) -> std::string
+		std::streamoff position = length - 1;
+		if (byteAt(position) == '\n')
 		{
-			std::reverse(reversed.begin(), reversed.end());
-			if (!reversed.empty() && reversed.back() == '\r')
-				reversed.pop_back();
-			return std::move(reversed);
-		};
-
-		constexpr std::streamsize CHUNK_SIZE = 4096;
-		char buffer[CHUNK_SIZE];
-		std::string candidate;          // accumulates current line in REVERSE file order
-		std::streamoff pos = length;
-
-		while (pos > 0)
-		{
-			const std::streamsize readSize =
-				static_cast<std::streamsize>(std::min<std::streamoff>(CHUNK_SIZE, pos));
-			pos -= readSize;
-
-			stream.seekg(pos, std::ios::beg);
-			stream.read(buffer, readSize);
-
-			for (std::streamsize i = readSize - 1; i >= 0; --i)
-			{
-				const char c = buffer[i];
-				if (c == '\n')
-				{
-					if (hasNonWhitespace(candidate))
-						return finalize(candidate);
-					candidate.clear();                    // blank line, keep scanning back
-				}
-				else
-				{
-					candidate.push_back(c);               // O(1) — reversed-order accumulation
-				}
-			}
+			if (position == 0)
+				return std::string();   // the file is just a newline
+			position--;
 		}
 
-		// Reached start of file. `candidate` holds the first line (still reversed).
-		if (hasNonWhitespace(candidate))
-			return finalize(candidate);
+		// Back to the newline before the last line, a chunk at a time
+		constexpr std::streamoff ChunkLength = 4096;
+		char buffer[ChunkLength];
+		std::streamoff end = position + 1;   // [start, end) still to scan
+		std::streamoff lineStart = 0;
+		while (end > 0)
+		{
+			std::streamoff start = std::max<std::streamoff>(0, end - ChunkLength);
+			stream.seekg(start, std::ios::beg);
+			stream.read(buffer, static_cast<std::streamsize>(end - start));
+			std::streamoff i = end - start - 1;
+			while (i >= 0 && buffer[i] != '\n')
+				i--;
+			if (i >= 0)
+			{
+				lineStart = start + i + 1;
+				break;
+			}
+			end = start;
+		}
 
-		return std::nullopt;
+		stream.clear();
+		stream.seekg(lineStart, std::ios::beg);
+		std::string line;
+		char c;
+		while (stream.get(c) && c != '\n' && c != '\r')
+			line.push_back(c);
+		if (line.starts_with("\xEF\xBB\xBF"))
+			line.erase(0, 3);
+		return line;
 	}
 
 	// Host (machine) name (C# Platform.Name). Linux-only; resolved once and cached.

@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
+#include "Tools.hpp"
 
 namespace Tools
 {
@@ -163,7 +164,7 @@ namespace Tools
 			_hashes.assign(static_cast<size_t>(capacity), -1);
 			_cap = capacity;
 			_hashMask = capacity - 1;
-			_resizeThreshold = static_cast<int32_t>(static_cast<float>(capacity) * MaxLoad);
+			_resizeThreshold = Tools::SaturatingCast<int32_t>(static_cast<float>(capacity) * MaxLoad);
 			_count = 0;
 		}
 

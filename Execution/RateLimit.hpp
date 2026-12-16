@@ -7,9 +7,11 @@
 
 #include <cmath>
 
+#include "Clock.hpp"
 #include "DateTime.hpp"
 #include "Json.hpp"
 #include "Order.hpp"
+#include "Session.hpp"
 #include "String.hpp"
 #include "Timestamp.hpp"
 #include "Tools.hpp"
@@ -21,6 +23,12 @@ namespace Execution
 	{
 		int32_t DailyRawMessages = 0;
 		int32_t Benchmark = 0;
+
+		// Applies once the day's raw messages pass its threshold; a tier of 0 is one the group does not have.
+		bool IsApplied(int32_t rawMessages) const { return DailyRawMessages > 0 && rawMessages > DailyRawMessages; }
+
+		// Within this tier: not applied, or the score per lot below its benchmark.
+		bool IsWithin(int32_t rawMessages, double efficiency) const { return !IsApplied(rawMessages) || efficiency < Benchmark; }
 
 		std::string ToString() const
 		{
@@ -38,9 +46,30 @@ namespace Execution
 	};
 	static_assert(sizeof(MessageEfficiencyTier) == 8);
 
+	// CME's message weights (C# CMEGetWeightedMessage). C#'s SessionManager flips IsRegularTradingHours at each open and close
+	// by clock reminders; C++ has none, so it asks the session at the clock's now, which gives the same answer at every call.
+	class CMEGetWeightedMessage final
+	{
+	public:
+		Tools::Session RegularTradingHours{ "CME Message Efficiency Regular Trading Hours", Tools::Session::CME().TimeZone, Tools::TimeSpan::FromHours(7), Tools::TimeSpan::FromHours(16), true };
+
+		bool IsRegularTradingHours() const
+		{
+			return RegularTradingHours.Contains(Tools::Clock::UtcNow());
+		}
+
+		// The MEP's weight, and in emtWeightedMessage the EMT's (Excessive Messaging Threshold's): a new order 0, a cancel 3, an
+		// amend 1, the MEP's x0.1 outside regular trading hours and for anything but a lead-month outright (see Spec.md).
+		double GetWeightedMessage(OrderTargetAction orderTargetAction, bool isFrontMonthOutright, double& emtWeightedMessage) const
+		{
+			emtWeightedMessage = orderTargetAction == OrderTargetAction::Create ? 0 : orderTargetAction == OrderTargetAction::Cancel ? 3 : 1;
+			return emtWeightedMessage * (IsRegularTradingHours() && isFrontMonthOutright ? 1 : 0.1);
+		}
+	};
+
 	// One product group's CME messaging-efficiency day: a shared row in <server>/MessageEfficiency, indexed by
 	// InstrumentState::ProductGroupId. The server claims and loads it at allocation, ends the day on Closed and posts it on
-	// its audit channel; C# strategies count into it. C++ only reads and writes the row: it never counts.
+	// its audit channel; strategies count into it (Client: Send after a sent target, OnFill on a fill), the server never does.
 	struct MessageEfficiency
 	{
 		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::MessageEfficiency);   //  0, 4   the server posts the row itself on its audit channel
@@ -93,6 +122,37 @@ namespace Execution
 		{
 			QuantityTraded += std::abs(quantity);
 			InverseQuantityTraded = 1.0 / QuantityTraded;
+		}
+
+		// Whether one more message keeps the day within the EMT (TierEMT, EMT score) and the MEP tier it is in (Tier1-3, MEP score); a cancel always may.
+		bool CanSend(OrderTargetAction orderTargetAction, bool isFrontMonthOutright, const CMEGetWeightedMessage& messageWeighter, int32_t& rawMessages, double& weightedMessages, double& emtWeightedMessages) const
+		{
+			rawMessages = RawMessages + 1;
+			double emtWeightedMessage = 0;
+			weightedMessages = WeightedMessages + messageWeighter.GetWeightedMessage(orderTargetAction, isFrontMonthOutright, emtWeightedMessage);
+			emtWeightedMessages = EMTWeightedMessages + emtWeightedMessage;
+			bool isWithinEMT = TierEMT.IsWithin(rawMessages, emtWeightedMessages * InverseQuantityTraded);
+			bool isWithinMEP = GetMEPTier(rawMessages).IsWithin(rawMessages, weightedMessages * InverseQuantityTraded);
+			return (isWithinEMT && isWithinMEP) || orderTargetAction == OrderTargetAction::Cancel;
+		}
+
+		// The MEP tier the day's raw messages fall in: the highest threshold passed (Tier1 has the highest), Tier3 below all.
+		MessageEfficiencyTier GetMEPTier(int32_t rawMessages) const
+		{
+			return rawMessages > Tier1.DailyRawMessages ? Tier1 : rawMessages > Tier2.DailyRawMessages ? Tier2 : Tier3;
+		}
+
+		// Always sends, regardless of efficiency.
+		bool Send(OrderTargetAction orderTargetAction, bool isFrontMonthOutright, const CMEGetWeightedMessage& messageWeighter)
+		{
+			int32_t rawMessages = 0;
+			double weightedMessages = 0;
+			double emtWeightedMessages = 0;
+			bool canSend = CanSend(orderTargetAction, isFrontMonthOutright, messageWeighter, rawMessages, weightedMessages, emtWeightedMessages);
+			RawMessages = rawMessages;
+			WeightedMessages = weightedMessages;
+			EMTWeightedMessages = emtWeightedMessages;
+			return canSend;
 		}
 
 		// Permissive default (simulation): tiers so high every message is allowed.
@@ -152,7 +212,7 @@ namespace Execution
 	{
 		Tools::Duration Duration = Tools::Duration::FromNanoseconds(0); //  0, 8
 		int32_t Limit = 0;                                              //  8, 4
-		int32_t RateLimitId = -1;                                       // 12, 4
+		int32_t RateLimitId = 0;                                        // 12, 4   0 as C#'s new RateLimit(); GetMaxLimits/GetMinLimits and the loader set it
 
 		// Unlimited in a 1 second window: only the 255-per-bucket burst cap remains (see Spec.md).
 		static RateLimit GetMaxLimits(int32_t rateLimitId)

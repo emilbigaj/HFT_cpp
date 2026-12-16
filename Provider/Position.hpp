@@ -39,10 +39,9 @@ namespace Provider
 
     public:
         Data::Instrument& Instrument;
-        bool IsTradingSuspended;
 
         Position(Data::Instrument& instrument, Socket::SharedArrayEntry<Execution::PositionHeader> headerEntry, Context& context, int32_t clientId)
-            : _context(context), _headerEntry(headerEntry), _isOrderActive(0), _clientId(clientId), Instrument(instrument), IsTradingSuspended(true)
+            : _context(context), _headerEntry(headerEntry), _isOrderActive(0), _clientId(clientId), Instrument(instrument)
         {
         }
 
@@ -89,7 +88,17 @@ namespace Provider
 
         Tools::Bitset64 IsOrderActive() const { return _isOrderActive; }
 
+        // Our quote with our own resting orders taken out of the book; while the book and our order states describe different
+        // moments it holds the last quote they agreed on (see Spec.md). False while the instrument is not open or a side is empty.
         bool TryGetQuote(Data::Quote& quote); // Implemented inline in Context.hpp to avoid circular references
+
+    private:
+        Data::Quote _reconciledQuote{};             // the last quote from a book that showed all our orders' latest states
+        bool _isReconciledQuoteValid = false;       // false until the first such quote, and again at every close
+
+        // One order's resting level as the book shows it (quantity 0 when it rests nowhere: an IOC or a Done order); false while
+        // the exchange has not answered its latest target or the book has not caught up with its state.
+        bool TryGetActiveLevel(int32_t localOrderIndex, Tools::Timestamp bookExchangeTimestamp, Data::Side& side, Data::Level& level);
     };
 }
 

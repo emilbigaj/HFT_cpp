@@ -4,6 +4,29 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The reconciliation: C++ does what C# does (C++ audit against C# `182209f`; report 2026-10-12 §34)
+
+- **Regions:** no per-client `MarketsByPrice` (client books live in process memory); `<server>/Latency` added; regions created in
+  C#'s order (the Mirror ids). `LoadClients` keeps the record's channel lengths. Simulation empties the server folders again.
+- **Client:** `GetInstrument` no longer allocates a position; `GetPosition(instrumentId)` does, and subscribes the fills-this-session
+  reset to real status changes only. A strategy counts its messages and fills into message efficiency (`CMEGetWeightedMessage`,
+  `Tools::Session::Contains`). `Position::TryGetQuote` is C#'s algorithm.
+- **Values and JSON:** malformed values throw instead of terminating; names and enums read in any case; enums written as C#'s
+  `ToString`; null doubles throw; C#'s NaN bits; saturating casts; `Bitset64` masks its index; C#'s `ReadLastLine`; C#'s `new T()`
+  defaults; `TickType` is `uint8_t`; `GetNumberOfDecimalPlaces` uncapped.
+- **InverseTickSize** is bit-exact with .NET decimal (2,960,795 inputs, 0 differences).
+- **AlertManager and Telegram** are C#'s; Telegram reads `<server>/Telegram/<channel>.telegramconfig`.
+- **Server details:** unsorted position loading, `IsGuiName` with `int.TryParse` semantics, `OnTrade` writes the whole span, C#'s
+  texts and comments, `RiskLayer` `catch (...)`.
+- **Breaks:**
+  - CME `Tests/ServerTests.cpp:187` must call `client.GetPosition(instrumentId)`: `GetInstrument` alone no longer allocates
+    the position. It still compiles.
+  - A C++ strategy's `GetMarketByPrice64` is now the server's row; its own book is `GetClientMarketByPrice64`.
+  - CME_NewRelease needs `Telegram/Alert.telegramconfig` to send alerts.
+  - JSON lines that relied on C++'s old leniency, such as a null price, now throw.
+
+---
+
 ## One name for the id-to-header lookup; Bitset64 filter helpers (C# `88e4170`, `182209f`; report 2026-10-12 §33)
 
 - `Provider/Context.hpp`: `GetInstrumentHeaderByInstrumentId(instrumentId)`, now used by `ServerContext::AllocatePosition(int)`,

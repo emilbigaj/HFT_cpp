@@ -193,7 +193,7 @@ struct ContractPeriod
 	struct glaze
 	{
 		using T = ContractPeriod;
-		static constexpr auto value = glz::custom<&T::Set, &T::ToString>;
+		static constexpr auto value = Tools::JsonCustom<&T::Set, &T::ToString>;
 	};
 };
 #pragma pack(pop)

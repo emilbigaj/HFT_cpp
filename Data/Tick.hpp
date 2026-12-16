@@ -64,7 +64,7 @@ namespace Data
 		}
 	};
 
-	enum class TickType : int8_t
+	enum class TickType : uint8_t   // C#'s byte
 	{
         Trade = 0,
         Quote = 1,

@@ -2,12 +2,13 @@
 build/
 compile_commands.json
 
-# Machine-local secrets — the real file lives at /mnt/S/Telegram.json.
-# See Tools/Telegram.example.json for the template.
+# Machine-local secrets: Telegram bot configs live at <server>/Telegram/<channel>.telegramconfig, never in the repo.
+*.telegramconfig
 Telegram.json
 
 # Local tool state
 .claude/settings.local.json
+.claude/worktrees/
 
 # Stray runtime artifacts
 _clientId

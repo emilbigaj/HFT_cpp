@@ -35,6 +35,16 @@ namespace Data
 		Second = 1000,
 		Minute = 60000,
 	};
+}
+
+// Second and Minute are past magic_enum's range: the names listed, so JSON and ToString write "Second" and "Minute" as C# does
+template <>
+inline constexpr auto Tools::EnumEntries<Data::Frequency> = std::array<std::pair<Data::Frequency, std::string_view>, 6>{ {
+	{ Data::Frequency::Tick, "Tick" }, { Data::Frequency::MS, "MS" }, { Data::Frequency::MS10, "MS10" },
+	{ Data::Frequency::MS100, "MS100" }, { Data::Frequency::Second, "Second" }, { Data::Frequency::Minute, "Minute" } } };
+
+namespace Data
+{
 
 	struct Point
 	{

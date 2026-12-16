@@ -100,82 +100,179 @@ namespace Data
 		Rule18 = 18,   // NQ options (35,778)
 	};
 
-	// C#'s (double)(1.0m / (decimal)tickSize), the inverse SetTickSize writes: exact in decimal, so RoundToTicks agrees with the
-	// grid, and the same double on both sides. Steps as .NET does them: (decimal)double keeps 15 significant digits (here correctly
-	// rounded, which .NET matches on every tick size a catalog holds); the division keeps as many digits as fit 96 bits at scale 28
-	// or less, rounded half to even; decimal to double is .NET's VarR8FromDec, (low64 + high32 * 2^64) / 10^scale in doubles. Cold.
+	// C#'s decimal, as far as InverseAsDecimal needs it: Mantissa / 10^Scale with a 96-bit mantissa and a scale of 0 to 28. Each
+	// step ports .NET 10's own code (dotnet/runtime, System.Private.CoreLib/src/System/Decimal.DecCalc.cs), not the exact
+	// arithmetic it approximates, so the double at the end is C#'s bit for bit. Cold: instrument setup only.
 	__extension__ typedef unsigned __int128 UInt128;   // Why __extension__: -Wpedantic refuses __int128; a decimal's 96 bits need it
 
-	inline double InverseAsDecimal(double value)
+	struct DotNetDecimal
 	{
-		// Step 1: (decimal)value = mantissa x 10^exponent, the mantissa of at most 15 digits, at most 28 decimals
-		if (!std::isfinite(value) || std::fabs(value) >= 7.9228162514264338e28)
-			throw std::overflow_error("Value was either too large or too small for a Decimal.");
-		char scientific[40];   // "d.ddddddddddddddde+XX": 15 significant digits, correctly rounded
-		char* end = std::to_chars(scientific, scientific + sizeof(scientific), std::fabs(value), std::chars_format::scientific, 14).ptr;
-		UInt128 mantissa = 0;
-		for (int index = 0; index < 16; index++)
-			if (scientific[index] != '.')
-				mantissa = mantissa * 10 + static_cast<unsigned>(scientific[index] - '0');
-		int exponent = 0;
-		std::from_chars(scientific + 18, end, exponent);
-		exponent = (scientific[17] == '-' ? -exponent : exponent) - 14;
-		while (mantissa != 0 && mantissa % 10 == 0)
-		{
-			mantissa /= 10;
-			exponent++;
-		}
-		if (exponent < -28)   // Why: a decimal holds 28 decimals at most; the digits past them round half to even
-		{
-			UInt128 divisor = 1;
-			for (int index = exponent; index < -28; index++)
-				divisor *= 10;
-			UInt128 dropped = mantissa % divisor;
-			mantissa /= divisor;
-			exponent = -28;
-			if (dropped * 2 > divisor || (dropped * 2 == divisor && (mantissa & 1) != 0))
-				mantissa++;
-		}
-		if (mantissa == 0)
-			throw std::domain_error("Attempted to divide by zero.");
+		UInt128 Mantissa = 0;   // below 2^96
+		int32_t Scale = 0;      // 0 to 28 decimals
+		bool IsNegative = false;
 
-		// Step 2: 1 / (mantissa x 10^exponent) as numerator / denominator, then digit by digit while the quotient fits 96 bits
+		static constexpr int32_t s_maxScale = 28;   // DEC_SCALE_MAX
 		static constexpr UInt128 s_twoToThe96 = static_cast<UInt128>(1) << 96;
-		UInt128 numerator = 1;
-		UInt128 denominator = mantissa;
-		for (int index = 0; index < -exponent; index++)
-			numerator *= 10;
-		for (int index = 0; index < exponent; index++)
-			denominator *= 10;
-		UInt128 quotient = numerator / denominator;
-		UInt128 remainder = numerator % denominator;
-		int scale = 0;
-		while (remainder != 0 && scale < 28)
+		static constexpr uint64_t s_powers10[] = { 1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000 };
+		static constexpr double s_doublePowers10[] = { 1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28 };   // DoublePowers10, as far as a scale goes
+
+		[[noreturn]] static void ThrowOverflow()
 		{
-			UInt128 nextQuotient = quotient * 10 + remainder * 10 / denominator;
-			if (nextQuotient >= s_twoToThe96)
-				break;
-			quotient = nextQuotient;
-			remainder = remainder * 10 % denominator;
-			scale++;
+			throw std::overflow_error("Value was either too large or too small for a Decimal.");
 		}
-		if (remainder != 0 && (remainder * 2 > denominator || (remainder * 2 == denominator && (quotient & 1) != 0)))
-			quotient++;
-		if (quotient == s_twoToThe96)   // Why: rounding up overflowed 96 bits: one digit fewer, rounded again
+
+		// (decimal)value, .NET's VarDecFromR8: 15 significant digits, found by scaling in doubles (a rounded multiply by a
+		// rounded power of 10), so not always the correctly rounded 15 digits; then trailing zeros out, never below scale 0.
+		static DotNetDecimal FromDouble(double value)
 		{
+			uint64_t bits;
+			std::memcpy(&bits, &value, sizeof(bits));
+			int32_t exponent = static_cast<int32_t>((bits >> 52) & 0x7FF) - 1022;   // GetExponent - DBLBIAS: value < 2^exponent
+			if (exponent < -94)   // Why: below 2^-95 even 10^28 cannot lift it to 0.5; zeros and subnormals land here, unsigned
+				return {};
+			if (exponent > 96)    // 2^96 and up, infinities and NaNs
+				ThrowOverflow();
+			double scaled = std::fabs(value);
+			int32_t power = 14 - ((exponent * 19728) >> 16);   // 14 - floor(exponent * log10(2)), 19728 = log10(2) * 2^16
+			if (power >= 0)
+			{
+				power = std::min(power, s_maxScale);
+				scaled *= s_doublePowers10[power];
+			}
+			else if (power != -1 || scaled >= 1e15)
+				scaled /= s_doublePowers10[-power];
+			else
+				power = 0;
+			if (scaled < 1e14 && power < s_maxScale)
+			{
+				scaled *= 10;
+				power++;
+			}
+			uint64_t mantissa = static_cast<uint64_t>(scaled);   // Math.Round: to the nearest integer, half to even
+			double fraction = scaled - static_cast<double>(mantissa);
+			if (fraction > 0.5 || (fraction == 0.5 && (mantissa & 1) != 0))
+				mantissa++;
+			if (mantissa == 0)
+				return {};
+			if (power < 0)   // 10^15 or more: an integer at scale 0
+			{
+				UInt128 integer = static_cast<UInt128>(mantissa) * s_powers10[-power];
+				if (integer >= s_twoToThe96)   // UInt64x64To128's check; nothing below 2^96 reaches it
+					ThrowOverflow();
+				return { integer, 0, value < 0 };
+			}
+			int32_t removable = std::min(power, 14);   // Why 8, 4, 2 then 1, once each: .NET's order, which can stop short of zero
+			for (int32_t digits : { 8, 4, 2, 1 })
+				if (removable >= digits && mantissa % s_powers10[digits] == 0)
+				{
+					mantissa /= s_powers10[digits];
+					power -= digits;
+					removable -= digits;
+				}
+			return { mantissa, power, value < 0 };
+		}
+
+		// SearchScale: the most digits, 9 at most and never past scale 28, the quotient can take and still fit 96 bits. .NET
+		// searches a table on the quotient's top 32 bits; the answer is this one.
+		static int32_t SearchScale(UInt128 quotient, int32_t scale)
+		{
+			int32_t digits = std::min(9, s_maxScale - scale);
+			while (digits > 0 && quotient * s_powers10[digits] >= s_twoToThe96)
+				digits--;
+			if (digits < 9 && digits + scale < 0)   // Why not at 9: .NET returns 9 before its check, and the next pass makes up the rest
+				ThrowOverflow();
+			return digits;
+		}
+
+		// OverflowUnscale: the quotient passed 96 bits, so one digit fewer, rounded half to even with the remainder as sticky bit.
+		static int32_t OverflowUnscale(UInt128& quotient, int32_t scale, bool sticky)
+		{
+			if (--scale < 0)
+				ThrowOverflow();
 			UInt128 lastDigit = quotient % 10;
 			quotient /= 10;
-			scale--;
-			if (lastDigit > 5 || (lastDigit == 5 && (quotient & 1) != 0))
+			if (lastDigit > 5 || (lastDigit == 5 && (sticky || (quotient & 1) != 0)))
 				quotient++;
+			return scale;
 		}
 
-		// Step 3: .NET's decimal to double
-		static constexpr double s_doublePowers10[] = { 1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28 };
-		double low64 = static_cast<double>(static_cast<uint64_t>(quotient));
-		double high = static_cast<double>(static_cast<uint32_t>(quotient >> 64));
-		double result = (low64 + high * 1.8446744073709552e+019) / s_doublePowers10[scale];
-		return value < 0 ? -result : result;
+		// dividend / divisor, .NET's VarDecDiv: the quotient at scale dividend.Scale - divisor.Scale, then up to 9 digits at a
+		// time while it is inexact, fits 96 bits and is short of scale 28; the last digit rounded half to even. A quotient that was
+		// ever inexact loses its trailing zeros (Unscale); an exact one keeps its scale.
+		static DotNetDecimal Divide(DotNetDecimal dividend, DotNetDecimal divisor)
+		{
+			if (divisor.Mantissa == 0)
+				throw std::domain_error("Attempted to divide by zero.");
+			int32_t scale = dividend.Scale - divisor.Scale;
+			UInt128 quotient = dividend.Mantissa / divisor.Mantissa;
+			UInt128 remainder = dividend.Mantissa % divisor.Mantissa;
+			bool unscale = false;
+			while (true)
+			{
+				int32_t digits;
+				if (remainder == 0)
+				{
+					if (scale >= 0)
+						break;
+					digits = std::min(9, -scale);   // exact, but below scale 0: up to it
+				}
+				else
+				{
+					unscale = true;
+					if (scale == s_maxScale || (digits = SearchScale(quotient, scale)) == 0)
+					{
+						if (remainder * 2 > divisor.Mantissa || (remainder * 2 == divisor.Mantissa && (quotient & 1) != 0))
+							if (++quotient == s_twoToThe96)
+								scale = OverflowUnscale(quotient, scale, true);
+						break;
+					}
+				}
+				scale += digits;
+				quotient *= s_powers10[digits];
+				if (quotient >= s_twoToThe96)   // IncreaseScale
+					ThrowOverflow();
+				remainder *= s_powers10[digits];
+				quotient += remainder / divisor.Mantissa;
+				remainder %= divisor.Mantissa;
+				if (quotient >= s_twoToThe96)   // Add32To96 carried out of 96 bits
+				{
+					scale = OverflowUnscale(quotient, scale, remainder != 0);
+					break;
+				}
+			}
+			if (unscale)
+			{
+				while (scale >= 8 && quotient % s_powers10[8] == 0)
+				{
+					quotient /= s_powers10[8];
+					scale -= 8;
+				}
+				for (int32_t digits : { 4, 2, 1 })
+					if (scale >= digits && quotient % s_powers10[digits] == 0)
+					{
+						quotient /= s_powers10[digits];
+						scale -= digits;
+					}
+			}
+			return { quotient, scale, dividend.IsNegative != divisor.IsNegative };
+		}
+
+		// (double)decimal, .NET's VarR8FromDec: (low 64 bits + high 32 bits * 2^64) / 10^Scale in doubles, two roundings, so not
+		// always the double nearest the decimal.
+		double ToDouble() const
+		{
+			double result = (static_cast<double>(static_cast<uint64_t>(Mantissa)) + static_cast<double>(static_cast<uint32_t>(Mantissa >> 64)) * 1.8446744073709552e+019) / s_doublePowers10[Scale];
+			return IsNegative ? -result : result;
+		}
+	};
+
+	// C#'s (double)(1.0m / (decimal)tickSize), the inverse SetTickSize writes: exact in decimal, so RoundToTicks agrees with the
+	// grid, and the same double on both sides, exceptions included (OverflowException as std::overflow_error, DivideByZeroException
+	// as std::domain_error).
+	inline double InverseAsDecimal(double value)
+	{
+		static constexpr DotNetDecimal s_one = { 10, 1, false };   // 1.0m: C# keeps the literal's one decimal
+		return DotNetDecimal::Divide(s_one, DotNetDecimal::FromDouble(value)).ToDouble();
 	}
 
 	// The facts every instrument has, owned by the catalog: the catalog record holds this struct and the row holds the same struct
@@ -520,6 +617,12 @@ namespace Data
 		InstrumentState State;             // @128
 		bool IsFrontMonth = false;         // @200: live from CME's lead-month list
 
+		// Why zeros: C#'s FutureHeader has no constructor, so its new() is all zeros, its definition's type and its band's bounds included
+		FutureHeader()
+		{
+			std::memset(static_cast<void*>(this), 0, sizeof(FutureHeader));
+		}
+
 		std::unique_ptr<Data::FutureSymbology> Symbology() const
 		{
 			return Future.NewSymbology(Definition);
@@ -551,7 +654,13 @@ namespace Data
 		InstrumentDefinition Definition;              // @0
 		OptionDefinition Option;                      // @64: the catalog's
 		InstrumentState State;                        // @128
-		int32_t UnderlyingInstrumentHeaderId = -1;    // @200: the underlying's row (a future, a stock or an index), resolved by name when the row is built; -1 none
+		int32_t UnderlyingInstrumentHeaderId = 0;     // @200: the underlying's row (a future, a stock or an index), resolved by name when the row is built; -1 none
+
+		// Why zeros: C#'s OptionHeader has no constructor, so its new() is all zeros, its definition's type and its band's bounds included
+		OptionHeader()
+		{
+			std::memset(static_cast<void*>(this), 0, sizeof(OptionHeader));
+		}
 
 		std::unique_ptr<Data::OptionSymbology> Symbology() const
 		{
@@ -585,6 +694,12 @@ namespace Data
 		StockDefinition Stock;             // @64: the catalog's
 		InstrumentState State;             // @128
 		Data::ShortSaleStatus ShortSaleStatus = Data::ShortSaleStatus::Unknown;   // @200: Unknown until the feed says (see Spec.md "Generic ticks"). Server only
+
+		// Why zeros: C#'s StockHeader has no constructor, so its new() is all zeros, its definition's type and its band's bounds included
+		StockHeader()
+		{
+			std::memset(static_cast<void*>(this), 0, sizeof(StockHeader));
+		}
 
 		std::unique_ptr<Data::StockSymbology> Symbology() const
 		{
@@ -622,6 +737,12 @@ namespace Data
 		double MarkPrice = 0;                                          // @216: from the feed
 		double IndexPrice = 0;                                         // @224: from the feed
 
+		// Why zeros: C#'s PerpetualHeader has no constructor, so its new() is all zeros, its definition's type and its band's bounds included
+		PerpetualHeader()
+		{
+			std::memset(static_cast<void*>(this), 0, sizeof(PerpetualHeader));
+		}
+
 		std::unique_ptr<Data::PerpetualSymbology> Symbology() const
 		{
 			return Perpetual.NewSymbology(Definition);
@@ -652,7 +773,7 @@ namespace Data
 
 	struct LegHeader
 	{
-		int32_t InstrumentHeaderId = -1; // sibling header id, NOT instrument id
+		int32_t InstrumentHeaderId = 0;  // sibling header id, NOT instrument id; 0 by default, as C#'s
 		int32_t Weight = 0;              // the signed ratio: +1 and -1 for a calendar, +2 and -1 for a 2:1 ratio
 
 		struct glaze
@@ -676,6 +797,12 @@ namespace Data
 		LegHeader Leg0, Leg1, Leg2, Leg3, Leg4, Leg5;   // @72..@119
 		uint8_t _reserved1[8] = {};                     // @120..@127
 		InstrumentState State;                          // @128
+
+		// Why zeros: C#'s LeggedHeader has no constructor, so its new() is all zeros, its definition's type and its band's bounds included
+		LeggedHeader()
+		{
+			std::memset(static_cast<void*>(this), 0, sizeof(LeggedHeader));
+		}
 
 		// Live legs, in the name's order. Clamped: LegCount comes from shared memory and a span constructor does no validation.
 		std::span<const LegHeader> Legs() const
@@ -836,7 +963,7 @@ namespace Data
 	// 6-leg view fits in one cache line; ids not Instrument refs - the risk loops only need the id.
 	struct InstrumentLeg
 	{
-		int32_t InstrumentId = -1;
+		int32_t InstrumentId = 0;   // 0 by default, as C#'s record struct
 		int32_t Weight = 0;
 	};
 
@@ -878,7 +1005,16 @@ namespace Data
 		// Raised on TRANSITIONS only. The duplicate filter compares against this private mirror,
 		// NOT the header row: the server writes the row before the tick reaches the ring, so a
 		// row-based guard never fires. Header().State.TradingStatus stays the any-time read.
-		std::function<void(const Data::TradingStatusUpdate&)> TradingStatusUpdateEvent;
+		// A trade from the feed, with its message's bytes (which hold its levels), before it moves this process's book (C# TradeChanged).
+		std::function<void(const Data::Trade&, std::span<const uint8_t>)> TradeChanged;
+
+		void OnTrade(const Data::Trade& trade, std::span<const uint8_t> bytes)
+		{
+			if (TradeChanged)
+				TradeChanged(trade, bytes);
+		}
+
+				std::function<void(const Data::TradingStatusUpdate&)> TradingStatusUpdateEvent;
 
 		// --- One strategy run per ReadSocket pass (see Spec.md / 2026-09-14 report) ---
 		// Phase 2 events: QuoteChanged fires on a NET change against the START of the pass (a
@@ -1091,6 +1227,14 @@ namespace Data
 		double CeilingPrice(double price) const
 		{
 			return CeilingToTicks(price) * TickSize();
+		}
+
+		// The quote this book shows (this process's own or a copy of the server's); false while the instrument is not open or either side is empty.
+		bool TryGetQuote(const MarketByPrice64& marketByPrice, Quote& quote)
+		{
+			bool isQuotable = Header().State.TradingStatus == TradingStatus::Open && marketByPrice.BidsCount() > 0 && marketByPrice.AsksCount() > 0;
+			quote = isQuotable ? Quote{ .TickSize = TickSize(), .Bid = marketByPrice.BestBid(), .Ask = marketByPrice.BestAsk() } : Quote{};
+			return isQuotable;
 		}
 
 		bool TryGetQuote(Quote& quote)

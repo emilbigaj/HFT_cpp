@@ -34,11 +34,6 @@ public:
             Tools::PrintLine(fill.ToString());
         };
         
-        _client.Trade = [](const Data::Trade&, std::span<const uint8_t>)
-        {
-
-        };
-        
         _instrument.MarketByPriceDelta = [this](const Data::MarketByPrice& delta, std::span<const uint8_t>)
         {
             Execute(delta.TickHeader.InstrumentId);
@@ -49,7 +44,7 @@ public:
 
     void Execute(int32_t instrumentId)
     {     
-        Data::MarketByPrice64 market = _client.ClientContext.GetMarketByPrice64(instrumentId).Read();
+        Data::MarketByPrice64 market = _client.ClientContext.GetClientMarketByPrice64(instrumentId).Read();
 
         int32_t offset = 1;
 

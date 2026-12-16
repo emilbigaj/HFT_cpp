@@ -52,8 +52,9 @@ private:
     // ExecutionLock holds a std::atomic, which is non-movable so it can't live in a resizable vector.
     struct alignas(64) ExecutionLock { std::atomic<bool> Flag{false}; };
 
-    // Guards WriteToExecution (return channel, S->C). One thread per CoreGroup runs both the
-    // exchange reads and the client reads, so this is uncontended insurance, not mutual exclusion.
+    // Guards WriteToExecution (return channel, S->C). The CoreGroup thread is the only writer today
+    // (fills, states, rejects, positions); the lock stays as cheap insurance against a rare
+    // off-thread writer on the same CCD, so the lock line stays CCD-resident.
     std::array<ExecutionLock, 8> _recvFromExchangeLocks;
 
     // Guards the PRODUCER end of the injection queue below. Producers are the hub and the listen
@@ -990,7 +991,7 @@ public:
         entry.AcquireLock();
         entry.GetRef().OnTrade(trade, src, deltaSpan);
         if (_instrumentData[static_cast<size_t>(instrumentId)])
-            _instrumentData[static_cast<size_t>(instrumentId)]->Write(src.subspan(0, static_cast<size_t>(trade.SizeOf())));
+            _instrumentData[static_cast<size_t>(instrumentId)]->Write(src);   // as C#: the caller's span is the trade (CME's is exactly trade.SizeOf())
         entry.ReleaseLock();
     }
 
@@ -1164,9 +1165,9 @@ public:
     }
 
     // Canonical return-channel writer. EVERY write to a CoreGroup channel (fill, state, reject,
-    // position) funnels through here so the per-CoreGroup spinlock serialises the segment's RX
-    // thread (the near-constant holder) against the rare send/admin/cancel writer on the same CCD.
-    // Without the lock on THIS (hot) path the rare concurrent reject would tear the SPSC ring.
+    // position) funnels through here. The CoreGroup thread is the only writer today; the
+    // per-CoreGroup spinlock stays so a rare off-thread writer on the same CCD can never tear the
+    // SPSC ring, and an uncontended lock costs nothing on this (hot) path.
     template <typename T> requires Tools::PlainOldData<T>
     void WriteToExecution(int32_t clientId, int32_t coreGroupId, const T& value)
     {
@@ -1184,9 +1185,9 @@ public:
         WriteToExecution(orderHeader.OrderId.ClientId(), coreGroupId, value);
     }
 
-    // Per-CoreGroup audit: channelId == CoreGroupId (0 = admin). Each segment's RX thread owns its
-    // own audit channel and admin owns channel 0, so every channel is single-writer => no lock and
-    // no cross-CCD bounce on the fill path.
+    // Per-CoreGroup audit: channelId == CoreGroupId (0 = admin). Each CoreGroup thread owns its own
+    // audit channel and admin owns channel 0, so every channel is single-writer => no lock and no
+    // cross-CCD bounce on the fill path.
     template <typename T> requires Tools::PlainOldData<T>
     void WriteToAudit(int32_t channelId, const T& value)
     {
@@ -1239,13 +1240,10 @@ public:
                 continue;
 
             Socket::SocketHeader socketHeader = Tools::Json::Deserialize<Socket::SocketHeader>(line);
-            // Why the constant layout, not the record's: a record written before the layout was constant (2026-11-07) carries the
-            // channels its server had then, and a ring built from it would not be the one its client maps (see Spec.md)
-            socketHeader.SetChannelLengths(Socket::SocketChannel::ChannelLengths, Socket::SocketChannel::ChannelLengths);
             socketHeader.ClientId = _serverContext.AllocateClientId(socketHeader);
             // At startup a refused client is a broken clients file, not a connect to answer: stop loudly
             if (socketHeader.ClientId < 0)
-                throw std::logic_error("Server.LoadClients: " + socketHeader.ClientName.ToString() + " refused: " + std::string(magic_enum::enum_name(static_cast<Socket::ConnectRefusal>(socketHeader.ClientId))) + ".");
+                throw std::logic_error("Server.LoadClients: " + socketHeader.ClientName.ToString() + " refused: " + Tools::EnumName(static_cast<Socket::ConnectRefusal>(socketHeader.ClientId)) + ".");
             _serverSocket.CreateDetatchedClient(socketHeader);
             OnClientAllocated(socketHeader);
         }
@@ -1302,14 +1300,12 @@ public:
         }
 
         // Step 2: each strategy's positions that this server wrote. Why not strategy 0's folder or a GUI's: strategy 0 is loaded above, and a GUI books to its principal
-        std::vector<std::filesystem::path> clientNames;
-        if (std::filesystem::exists(ClientContext::GetDirectoryPath("")))
-            for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(ClientContext::GetDirectoryPath("")))
-                if (entry.is_directory())
-                    clientNames.push_back(entry.path());
-        std::sort(clientNames.begin(), clientNames.end());   // Why: a fixed order, so client ids are given the same way at every start
-        for (const std::filesystem::path& clientName : clientNames)
+        // As C#'s Directory.EnumerateDirectories: the directory's own order, and a missing Strategies folder throws
+        for (const std::filesystem::directory_entry& clientEntry : std::filesystem::directory_iterator(ClientContext::DirectoriesPath()))
         {
+            if (!clientEntry.is_directory())
+                continue;
+            const std::filesystem::path& clientName = clientEntry.path();
             std::filesystem::path positionsDirectoryPath = ServerContext::GetPositionsDirectoryPath(clientName);
             bool isStrategy = clientName != _serverContext.ServerStrategyName && !IsGuiName(clientName.string()) && std::filesystem::exists(positionsDirectoryPath);
             if (!isStrategy)
@@ -1342,27 +1338,60 @@ public:
     static bool IsGuiName(const std::string& clientName)
     {
         size_t machineIndex = clientName.rfind('@');
-        size_t nameEnd = machineIndex != std::string::npos && machineIndex > 0 ? machineIndex : clientName.size();
-        size_t suffixIndex = nameEnd > 0 ? clientName.rfind("_GUI", nameEnd - 1) : std::string::npos;
-        if (suffixIndex == std::string::npos || suffixIndex == 0 || suffixIndex + 4 >= nameEnd)
-            return false;
-        for (size_t i = suffixIndex + 4; i < nameEnd; i++)
-            if (clientName[i] < '0' || clientName[i] > '9')
+        int32_t guiNumber = 0;
+        return GetGuiSuffixIndex(clientName, machineIndex != std::string::npos && machineIndex > 0 ? machineIndex : clientName.size(), guiNumber) > 0;
+    }
+
+    // Where the "_GUI<n>" that ends at nameEnd starts, with its n; -1 (n 0) when the name has none there (C# Client.GetGuiSuffixIndex).
+    static int64_t GetGuiSuffixIndex(const std::string& name, size_t nameEnd, int32_t& guiNumber)
+    {
+        // C#'s LastIndexOf("_GUI", nameEnd - 1, Ordinal): the whole "_GUI" lies in [0, nameEnd)
+        size_t suffixIndex = nameEnd >= 4 ? name.rfind("_GUI", nameEnd - 4) : std::string::npos;
+        guiNumber = 0;
+        bool isGuiSuffix = suffixIndex != std::string::npos && suffixIndex > 0 && TryParseInt32(std::string_view(name).substr(suffixIndex + 4, nameEnd - suffixIndex - 4), guiNumber);
+        return isGuiSuffix ? static_cast<int64_t>(suffixIndex) : -1;
+    }
+
+    // .NET int.TryParse(span) with NumberStyles.Integer, invariant culture: optional white space around, an optional sign,
+    // at least one digit, within Int32; trailing '\0's are allowed as .NET allows them. guiNumber is 0 on failure.
+    static bool TryParseInt32(std::string_view text, int32_t& value)
+    {
+        auto isWhite = [](char c) { return c == ' ' || (c >= '\t' && c <= '\r'); };
+        value = 0;
+        size_t i = 0;
+        while (i < text.size() && isWhite(text[i]))
+            i++;
+        bool isNegative = false;
+        if (i < text.size() && (text[i] == '+' || text[i] == '-'))
+            isNegative = text[i++] == '-';
+        size_t digitsStart = i;
+        int64_t magnitude = 0;
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+        {
+            magnitude = magnitude * 10 + (text[i++] - '0');
+            if (magnitude > 2147483648LL)
                 return false;
+        }
+        if (i == digitsStart)
+            return false;
+        while (i < text.size() && isWhite(text[i]))
+            i++;
+        while (i < text.size() && text[i] == '\0')
+            i++;
+        if (i != text.size() || (!isNegative && magnitude > 2147483647LL))
+            return false;
+        value = static_cast<int32_t>(isNegative ? -magnitude : magnitude);
         return true;
     }
 
 private:
-    // The *.position files of a Positions folder, sorted by path; none when the folder does not exist.
+    // The *.position files of a Positions folder in the directory's own order, as C#'s Directory.EnumerateFiles; a missing folder throws.
     static std::vector<std::filesystem::path> GetPositionFilePaths(const std::filesystem::path& positionsDirectoryPath)
     {
         std::vector<std::filesystem::path> positionFilePaths;
-        if (!std::filesystem::exists(positionsDirectoryPath))
-            return positionFilePaths;
         for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(positionsDirectoryPath))
             if (entry.is_regular_file() && entry.path().extension() == ".position")
                 positionFilePaths.push_back(entry.path());
-        std::sort(positionFilePaths.begin(), positionFilePaths.end());
         return positionFilePaths;
     }
 
@@ -1372,7 +1401,7 @@ private:
     {
         instrumentHeaderId = -1;
         std::optional<std::string> positionLine = Tools::ReadLastLine(positionFilePath.string());
-        if (!positionLine || positionLine->find_first_not_of(" \t\r\n") == std::string::npos || Tools::Json::Deserialize<Execution::PositionHeader>(positionLine.value()).Quantity == 0)
+        if (!positionLine || Tools::Json::Deserialize<Execution::PositionHeader>(positionLine.value()).Quantity == 0)
             return false;
         if (isServerNameRequired && GetServerName(positionLine.value()) != ServerName.string())
             return false;
@@ -1392,7 +1421,10 @@ private:
         struct PositionLineServerName { OrderHeaderServerName OrderHeader; };
         PositionLineServerName positionLineServerName{};
         glz::error_ctx error = glz::read<glz::opts{ .error_on_unknown_keys = false }>(positionLineServerName, positionLine);
-        return error ? "" : positionLineServerName.OrderHeader.ServerName;
+        // As C#'s JsonDocument.Parse / GetString: a line that does not parse this way throws
+        if (error)
+            throw std::runtime_error("Server.GetServerName: " + glz::format_error(error, positionLine));
+        return positionLineServerName.OrderHeader.ServerName;
     }
 
     // The id of the client of this name; one the server has not seen is created Detached, with no process behind it, as LoadClients creates a persisted one.
@@ -1405,7 +1437,7 @@ private:
         Socket::SocketHeader socketHeader(ServerName.string(), clientName, Socket::SocketChannel::ChannelLengths, Socket::SocketChannel::ChannelLengths, /*clientProcessId*/ 0);
         socketHeader.ClientId = _serverContext.AllocateClientId(socketHeader);
         if (socketHeader.ClientId < 0)
-            throw std::runtime_error("Server::AllocateDetachedClient: " + clientName + " refused: " + std::string(magic_enum::enum_name(static_cast<Socket::ConnectRefusal>(socketHeader.ClientId))) + ", must be given a client id to load its positions; free a client id and restart");
+            throw std::runtime_error("Server::AllocateDetachedClient: " + clientName + " refused: " + Tools::EnumName(static_cast<Socket::ConnectRefusal>(socketHeader.ClientId)) + ", must be given a client id to load its positions; free a client id and restart");
         _serverSocket.CreateDetatchedClient(socketHeader);
         OnClientAllocated(socketHeader);
         return socketHeader.ClientId;
@@ -1447,16 +1479,12 @@ private:
             if (Tools::Clock::Mode() == Tools::ClockMode::Realtime)
                 continue;
 
-            
-            //Just in case we accidently run a simulation on live server
-            throw std::runtime_error("Server::InitDirectories: Simulation on live server is not allowed. Please check the server name and run again.");
             std::error_code error;
             for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(subDirectoryPath, error))
             {
                 if (entry.is_regular_file(error))
                     std::filesystem::remove(entry.path(), error);
             }
-            
         }
     }
 
@@ -1488,8 +1516,12 @@ private:
 
     void OnClientOpened(int32_t clientId)
     {
+        std::cout << "OnClientOpened: clientId " << clientId << std::endl;
         for (int32_t instrumentId : _serverContext.GetPositionIdsByClientId(clientId).GetReadonlyRef())
+        {
             _clientIdsByCoreGroupId[_serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId].AtomicSet(clientId);
+            std::cout << "Trades instrumentId " << instrumentId << " (" << _serverContext.GetInstrument(instrumentId).Symbol() << ")" << std::endl;
+        }
     }
 
     void OnClientDeallocated(const Socket::SocketHeader& socketHeader)

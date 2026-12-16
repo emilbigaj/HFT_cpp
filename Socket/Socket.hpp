@@ -71,7 +71,7 @@ namespace Socket
 
 		static std::string GetChannelName(const std::string& socketName, int32_t channelId, ChannelDirection direction)
 		{
-			return socketName + "_" + std::string(magic_enum::enum_name(direction)) + "_Channel_" + std::to_string(channelId);
+			return socketName + "_" + Tools::EnumName(direction) + "_Channel_" + std::to_string(channelId);
 		}
 	};
 
@@ -83,7 +83,7 @@ namespace Socket
 		Tools::String256 ServerName;   // 256 bytes since 2026-10-20: names are full folder paths
 		Tools::String256 ClientName;
 		Tools::Timestamp Timestamp;
-		int32_t ClientId = -1;
+		int32_t ClientId = 0;   // 0 by default, as C#'s new SocketHeader() (initializers ignored); the constructor below makes it -1, as C#'s runs ClientId = -1
 		int32_t ClientProcessId = 0;
 		int32_t ClientToServerChannelCount = 0;
 		int32_t ServerToClientChannelCount = 0;
@@ -96,6 +96,7 @@ namespace Socket
 
 		SocketHeader(const std::string& serverName, const std::string& clientName, const std::vector<int32_t>& clientToServerLengths, const std::vector<int32_t>& serverToClientLengths, int32_t clientProcessId)
 		{
+			ClientId = -1;
 			ServerName = serverName;
 			ClientName = clientName;
 			Timestamp = Tools::Timestamp::UtcNow();
@@ -889,7 +890,7 @@ namespace Socket
 			{
 				Dispose();
 				ConnectRefusal connectRefusal = static_cast<ConnectRefusal>(clientId);
-				throw ConnectRefusedException("ClientSocket.Connect: server " + ServerName + " refused " + ClientName + ": " + std::string(magic_enum::enum_name(connectRefusal)) + ".", connectRefusal);
+				throw ConnectRefusedException("ClientSocket.Connect: server " + ServerName + " refused " + ClientName + ": " + Tools::EnumName(connectRefusal) + ".", connectRefusal);
 			}
 			std::cout << ClientName << ": Connected." << std::endl;
 			return clientId;
@@ -1264,7 +1265,7 @@ namespace Socket
 			_letterBox.TryEmpty(postedRequest);
 			if (socketHeader.ClientId < 0)
 			{
-				std::cout << "ServerSocket::" << ServerName << ": Client " << clientName << " refused: " << magic_enum::enum_name(static_cast<ConnectRefusal>(socketHeader.ClientId)) << "." << std::endl;
+				std::cout << "ServerSocket::" << ServerName << ": Client " << clientName << " refused: " << Tools::EnumName(static_cast<ConnectRefusal>(socketHeader.ClientId)) << "." << std::endl;
 				ReplyToClient(socketHeader);
 				return;
 			}

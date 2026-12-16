@@ -205,7 +205,7 @@ namespace Tools
 				// Wall time due = sim time since the last speed change (the anchor) / speed.
 				Tools::Duration simElapsed = interjection - s_anchorSimTime;
 				double targetWallSeconds = simElapsed.GetTotalSeconds() / simulationSpeed;
-				int64_t targetWallTicks = s_anchorWallTicks + static_cast<int64_t>(targetWallSeconds * s_wallTicksPerSecond);
+				int64_t targetWallTicks = s_anchorWallTicks + Tools::SaturatingCast<int64_t>(targetWallSeconds * s_wallTicksPerSecond);   // C#'s (long) cast saturates
 
 				while (true)
 				{

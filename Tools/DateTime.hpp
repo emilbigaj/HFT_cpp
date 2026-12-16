@@ -8,6 +8,7 @@
 #include <glaze/glaze.hpp>
 
 #include "Timestamp.hpp"
+#include "Json.hpp"
 
 namespace Tools
 {
@@ -51,7 +52,7 @@ namespace Tools
 
         struct glaze
         {
-            static constexpr auto value = glz::custom<&TimeSpan::Set, &TimeSpan::ToString>;
+            static constexpr auto value = Tools::JsonCustom<&TimeSpan::Set, &TimeSpan::ToString>;
         };
     };
     static_assert(sizeof(TimeSpan) == 8);
@@ -175,7 +176,7 @@ namespace Tools
 
         struct glaze
         {
-            static constexpr auto value = glz::custom<&DateTime::Set, &DateTime::ToString>;
+            static constexpr auto value = Tools::JsonCustom<&DateTime::Set, &DateTime::ToString>;
         };
     };
     static_assert(sizeof(DateTime) == 8);

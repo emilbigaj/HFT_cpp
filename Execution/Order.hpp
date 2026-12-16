@@ -217,6 +217,14 @@ namespace Execution
 		ReduceOnly = 1 << 1,
 		Hidden = 1 << 2,
 	};
+}
+
+// C#'s [Flags]: JSON and ToString write a combination as "PostOnly, ReduceOnly", an unnamed bit as the number
+template <>
+inline constexpr bool Tools::IsFlagsEnum<Execution::OrderFlags> = true;
+
+namespace Execution
+{
 
 	enum class FillType : uint8_t
 	{
@@ -268,15 +276,15 @@ namespace Execution
 	// per instrument (LocalRiskLimits), checked by that strategy's own RiskLayer. The live numbers are in WorkingRisk.
 	struct RiskLimit
 	{
-        Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::RiskLimit);
-		int32_t InstrumentId = -1;
+        Data::Header<OrderType> Header{};   // zero by default, as C#'s new RiskLimit() (its only constructor takes the id): so is a file line with no "Header"
+		int32_t InstrumentId = 0;
 		Tools::Timestamp Timestamp = Tools::Timestamp::MinValue; // stamped by the server on apply
 		int32_t MaxOrderQuantity = 0;
 		int32_t MaxPositionQuantity = 0;
 		int32_t MaxFillsPerSession = 0;
 
 		RiskLimit() = default;
-		explicit RiskLimit(int32_t instrumentId) : InstrumentId(instrumentId) {}
+		explicit RiskLimit(int32_t instrumentId) : Header(OrderType::RiskLimit), InstrumentId(instrumentId) {}
 
 		[[nodiscard]] int32_t GetLongQuantityAllowance(const WorkingRisk& workingRisk) const
 		{
@@ -569,7 +577,7 @@ namespace Execution
         Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::OrderRejected);
         Execution::OrderHeader OrderHeader;
         Execution::OrderTargetAction OrderTargetAction = Execution::OrderTargetAction::Create;
-        Execution::OrderRejectedSource OrderRejectedSource = Execution::OrderRejectedSource::Server;
+        Execution::OrderRejectedSource OrderRejectedSource{};   // Client (0) by default, as C#'s
         uint8_t Reserved[2] = {0};
         Execution::OrderProfile OrderProfile;
         Tools::Bitset64 OrderRejectedReasons;
@@ -589,7 +597,7 @@ namespace Execution
                 if (!isFirst)
                     stringBuilder << "|";
                 Execution::OrderRejectedReason reason = static_cast<Execution::OrderRejectedReason>(reasonIndex);
-                stringBuilder << magic_enum::enum_name(reason);
+                stringBuilder << Tools::EnumName(reason);   // C#'s reason.ToString(): the number when it has no name
                 isFirst = false;
             }
 
@@ -636,7 +644,7 @@ namespace Execution
 		uint64_t ExchangeOrderId = 0;
 		Execution::OrderProfile OrderProfile;
 		Execution::TimeInForce TimeInForce = Execution::TimeInForce::Day;
-		Execution::OrderStateStatus OrderStateStatus = Execution::OrderStateStatus::Active;
+		Execution::OrderStateStatus OrderStateStatus{};   // Done (0) by default, as C#'s: NewInFlight makes it Active
 		Execution::OrderStateReason OrderStateReason = Execution::OrderStateReason::Unknown;
 		uint8_t Reserved[1] = { 0 };
 		int32_t QuantityFilled = 0;
@@ -692,13 +700,13 @@ namespace Execution
 
 	struct AheadOfOrder
 	{
-		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::AheadOfOrder);
+		Data::Header<OrderType> Header{};   // zero by default, as C#'s new AheadOfOrder() (its only constructor takes arguments); the constructor stamps the type
         int32_t QuantityAhead = 0;
 		uint64_t ClientOrderId = 0;
 		int32_t QuantityBehind = 0;
 
 		AheadOfOrder() = default;
-		AheadOfOrder(uint64_t clientOrderId, int32_t quantityAhead, int32_t quantityBehind) : QuantityAhead(quantityAhead), ClientOrderId(clientOrderId), QuantityBehind(quantityBehind) {}
+		AheadOfOrder(uint64_t clientOrderId, int32_t quantityAhead, int32_t quantityBehind) : Header(OrderType::AheadOfOrder), QuantityAhead(quantityAhead), ClientOrderId(clientOrderId), QuantityBehind(quantityBehind) {}
 
 		struct glaze
 		{
@@ -725,6 +733,13 @@ namespace Execution
 		Execution::TimeInForce TimeInForce = Execution::TimeInForce::Day;
 		Execution::OrderTargetAction OrderTargetAction = Execution::OrderTargetAction::Create;
 		Execution::OrderStateStatus OrderTargetStatus = Execution::OrderStateStatus::Active;
+
+		/// True when the state is the latest word on this target: the target was answered, or the state has reached its seq (C# IsConfirmedBy).
+		bool IsConfirmedBy(const OrderState& orderState) const
+		{
+			return OrderTargetStatus == OrderStateStatus::Done
+				|| (orderState.OrderHeader.OrderId == OrderHeader.OrderId && orderState.OrderHeader.Seq >= OrderHeader.Seq);
+		}
 		Data::Venue Venue = Data::Venue::Own;   // where the order goes; Own (0) is the instrument's own exchange, every future's
 
 		// The reject that refuses this target, for these reasons, from this source.
@@ -926,34 +941,36 @@ namespace Execution
 	// On the wire in ControlAlgoStatus and in the position row: never renumber.
 	enum class AlgoStatus : uint8_t
 	{
-		Stopped = 0,      // named Paused before 2026-12-07; records with that name still load (AlgoStatusJson)
+		Stopped = 0,      // named Paused before 2026-12-07; records with that name still load (Tools::EnumJsonConverter<AlgoStatus>)
 		Live = 1,
 		ReduceOnly = 2,   // the algo trades, but its RiskLayer refuses any order that could grow its position or turn it over (see Spec.md "Algo stop")
 	};
 
-	// AlgoStatus in JSON: its name, and "Paused" read as Stopped: position files and audit lines written before 2026-12-07 name it so.
-	struct AlgoStatusJson
+}
+
+// AlgoStatus in JSON, as C#'s AlgoStatusJsonConverter: read from a string only, "Paused" as Stopped (position files and audit lines
+// written before 2026-12-07 name it so), else as Enum.Parse reads it (case-sensitive; "1" and "Live, ReduceOnly" too); written as
+// value.ToString(), so an unnamed value is the string "5".
+template <>
+struct Tools::EnumJsonConverter<Execution::AlgoStatus>
+{
+	static Execution::AlgoStatus Read(const std::string& algoStatusName)
 	{
-		static std::string_view Write(AlgoStatus algoStatus) { return magic_enum::enum_name(algoStatus); }
+		return algoStatusName == "Paused" ? Execution::AlgoStatus::Stopped : Tools::EnumParse<Execution::AlgoStatus>(algoStatusName);
+	}
 
-		static AlgoStatus Read(const std::string& algoStatusName)
-		{
-			if (algoStatusName == "Paused")
-				return AlgoStatus::Stopped;
-			std::optional<AlgoStatus> algoStatus = magic_enum::enum_cast<AlgoStatus>(algoStatusName);
-			if (!algoStatus)
-				throw std::invalid_argument("AlgoStatusJson.Read: '" + algoStatusName + "' is not an AlgoStatus");
-			return *algoStatus;
-		}
-	};
+	static std::string Write(Execution::AlgoStatus algoStatus) { return Tools::EnumName(algoStatus); }
+};
 
+namespace Execution
+{
 	// Two cache lines: the first holds what the order path reads, the fee totals start the second
 	struct PositionHeader
 	{
 		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::Position);
 		Execution::OrderHeader OrderHeader;
 		int32_t Quantity = 0;
-		Tools::Nanouble AvgPrice = std::numeric_limits<double>::quiet_NaN();
+		Tools::Nanouble AvgPrice = Tools::NaN;   // C#'s double.NaN bits (0xFFF8...), as every NaN this row holds
 		double RealizedProfit = 0.0;
         int32_t QuantityTraded = 0;
         Execution::AlgoStatus AlgoStatus = Execution::AlgoStatus::Stopped;
@@ -1003,7 +1020,7 @@ namespace Execution
 
 				if (newQty == 0)
 				{
-					AvgPrice = std::numeric_limits<double>::quiet_NaN();
+					AvgPrice = Tools::NaN;
 				}
 				else if (((newQty > 0) - (newQty < 0)) == oldSide)
 				{
@@ -1023,9 +1040,6 @@ namespace Execution
 			return Tools::Json::Serialize(*this);
 		}
 
-		std::string_view GetAlgoStatusName() const { return AlgoStatusJson::Write(AlgoStatus); }
-		void SetAlgoStatusName(const std::string& algoStatusName) { AlgoStatus = AlgoStatusJson::Read(algoStatusName); }
-
 		struct glaze
 		{
 			using T = PositionHeader;
@@ -1036,7 +1050,7 @@ namespace Execution
 				"AvgPrice", &T::AvgPrice,
 				"RealizedProfit", &T::RealizedProfit,
 				"QuantityTraded", &T::QuantityTraded,
-				"AlgoStatus", glz::custom<&T::SetAlgoStatusName, &T::GetAlgoStatusName>,
+				"AlgoStatus", &T::AlgoStatus,
 				"ExchangeFees", &T::ExchangeFees,
 				"ClearingFees", &T::ClearingFees
 			);

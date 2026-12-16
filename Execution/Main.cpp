@@ -484,6 +484,47 @@ int main()
         CHECK(readBack.ProductGroupRoot == "SNVDA" && readBack.TierEMT.DailyRawMessages == messageEfficiency.TierEMT.DailyRawMessages);
     }
 
+    // The C# alignment of 2026-12-15
+    {
+        // AlgoStatus as C#'s AlgoStatusJsonConverter: a name, "Paused" as Stopped; a number or an unknown name throws; unnamed writes its number
+        CHECK(Tools::Json::Deserialize<Execution::AlgoStatus>("\"Paused\"") == Execution::AlgoStatus::Stopped);
+        CHECK(Tools::Json::Deserialize<Execution::AlgoStatus>("\"ReduceOnly\"") == Execution::AlgoStatus::ReduceOnly);
+        bool threw = false;
+        try { Tools::Json::Deserialize<Execution::AlgoStatus>("2"); } catch (const std::exception&) { threw = true; }
+        CHECK(threw);
+        threw = false;
+        try { Tools::Json::Deserialize<Execution::AlgoStatus>("\"live\""); } catch (const std::exception&) { threw = true; }
+        CHECK(threw);   // Enum.Parse is case-sensitive
+        CHECK(Tools::Json::SerializeToLine(static_cast<Execution::AlgoStatus>(5)) == "\"5\"");
+        CHECK(Tools::Json::SerializeToLine(Execution::AlgoStatus::Live) == "\"Live\"");
+
+        // OrderFlags is [Flags]
+        CHECK(Tools::Json::SerializeToLine(static_cast<Execution::OrderFlags>(3)) == "\"PostOnly, ReduceOnly\"");
+        CHECK(Tools::Json::Deserialize<Execution::OrderFlags>("\"reduceonly, postonly\"") == static_cast<Execution::OrderFlags>(3));
+
+        // C#'s new T(): enum fields zero, and a header zero where C# has no parameterless constructor
+        CHECK(Execution::OrderState{}.OrderStateStatus == static_cast<Execution::OrderStateStatus>(0));
+        CHECK(Execution::OrderRejected{}.OrderRejectedSource == static_cast<Execution::OrderRejectedSource>(0));
+        Execution::RiskLimit riskLimit;
+        CHECK(static_cast<int>(riskLimit.Header.Type) == 0 && riskLimit.InstrumentId == 0);
+        Execution::RiskLimit riskLimitFor5(5);
+        CHECK(riskLimitFor5.Header.Type == Execution::OrderType::RiskLimit && riskLimitFor5.InstrumentId == 5);
+        Execution::AheadOfOrder aheadOfOrder;
+        CHECK(static_cast<int>(aheadOfOrder.Header.Type) == 0);
+        CHECK(Execution::AheadOfOrder(1, 2, 3).Header.Type == Execution::OrderType::AheadOfOrder);
+
+        // B13: AvgPrice starts as C#'s double.NaN bits; a null double throws as C#'s DoubleJsonConverter
+        Execution::PositionHeader positionHeader;
+        double avgPrice = positionHeader.AvgPrice;
+        uint64_t avgPriceBits;
+        std::memcpy(&avgPriceBits, &avgPrice, sizeof(avgPriceBits));
+        CHECK(avgPriceBits == 0xFFF8000000000000ULL);
+        threw = false;
+        try { Tools::Json::Deserialize<Execution::PositionHeader>("{\"AvgPrice\":null}"); } catch (const std::exception&) { threw = true; }
+        CHECK(threw);
+        CHECK(Tools::Json::Deserialize<Execution::PositionHeader>("{\"avgprice\":\"12.5\",\"quantity\":3}").AvgPrice == 12.5);
+    }
+
     if (s_failures == 0)
     {
         std::cout << "ExecutionTests PASSED" << std::endl;

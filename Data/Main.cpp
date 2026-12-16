@@ -6,7 +6,10 @@
 #include <tuple>
 #include "MarketByPrice.hpp"
 #include "Tick.hpp"
+#include "Series.hpp"
+#include "Symbology.hpp"
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -717,6 +720,31 @@ static void InstrumentTests()
         CHECK(ThrownMessage([] { Data::InverseAsDecimal(0); }) == "Attempted to divide by zero.");
     }
 
+    // The decimal inverse bit for bit as C# computes it, the bits from C#'s (double)(1.0m / (decimal)tickSize). Each size here
+    // once came out one ULP off: .NET's 15 digits, its division and its decimal to double are not all correctly rounded
+    {
+        const std::pair<double, uint64_t> expected[] = {
+            { 27, 0x3fa2f684bda12f68 }, { 0.082, 0x402863e7063e7064 }, { 0.599, 0x3ffab6103d8ae5ee }, { 2.99, 0x3fd5679941ed29f3 },
+            { 8.4, 0x3fbe79e79e79e79e }, { -8.4, 0xbfbe79e79e79e79e }, { 4.51e-09, 0x41aa6ea5a40b5a41 }, { 4.61e-09, 0x41a9dbdd7764830d },
+            { 9.21e-09, 0x4199e30d8407c869 }, { 3.51e-08, 0x417b2b92c7d7281d }, { 9.92e-08, 0x41633a30a5294a52 }, { 1.57e-07, 0x41584c24b01a16d5 },
+            { 8.04e-06, 0x40fe5da1c051832f }, { 3.61e-05, 0x40db0d352f8330ef }, { 3.79e-05, 0x40d9c44e5a830a23 }, { 4.81e-05, 0x40d44d81549faad9 },
+            { 0.000297, 0x40aa4e01b951e2b2 }, { 0.000988, 0x408fa12a7e720213 }, { 0.000999, 0x408f48020cd01480 }, { 0.00247, 0x40794dbb985b34db },
+            { 0.00634, 0x4063b751908e21ea }, { 0.00804, 0x405f1832f1fd73e7 }, { 0.0747, 0x402ac6153f6677f2 }, { 6.41, 0x3fc3f80331ec07fc },
+            { 8.29, 0x3fbee16da0452c28 }, { 9.27, 0x3fbb9dafe9e84011 }, { 268, 0x3f6e9131abf0b767 }, { 294, 0x3f6bdd2b899406f7 },
+            { 353, 0x3f6734f0c541fe8c }, { 372, 0x3f66058160581605 }, { 387, 0x3f652aff56a8054a }, { 3770, 0x3f3162309e9ffba7 },
+            { 7640, 0x3f2127f0fd0d2294 }, { 8210, 0x3f1fee0a1a513254 }, { 9390, 0x3f1bead80849b822 }, { 9800, 0x3f1abfd7e03c2fa5 },
+            { 52600, 0x3ef3ef55ee2ae822 }, { 63200, 0x3ef097657e1ed980 }, { 66600, 0x3eef7d1ff3352b05 }, { 235000, 0x3ed1d91d3895f744 },
+            { 408000, 0x3ec48f70b8667af5 }, { 447000, 0x3ec2c436c73ce510 },
+            { 1.0 / 3, 0x4008000000000007 }, { 0.1 + 0.2, 0x400aaaaaaaaaaaab }, { 6e-29, 0x45c027e72f1f1281 }, { 0x1p96 - 0x1p43, 0 },   // not short decimals
+        };
+        for (auto [tickSize, bits] : expected)
+            CHECK(std::bit_cast<uint64_t>(Data::InverseAsDecimal(tickSize)) == bits);
+        for (double tickSize : { 1e-300, 5e-324, 4e-29, -0.0 })   // (decimal) makes these 0
+            CHECK(ThrownMessage([tickSize] { Data::InverseAsDecimal(tickSize); }) == "Attempted to divide by zero.");
+        for (double tickSize : { 0x1p96, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN() })
+            CHECK(ThrownMessage([tickSize] { Data::InverseAsDecimal(tickSize); }) == "Value was either too large or too small for a Decimal.");
+    }
+
     // A fee per contract or in basis points of one contract's dollar value (P63's 6E example)
     {
         Data::Fee perContract{ .Rate = 1.38, .FeeType = Data::FeeType::PerContract };
@@ -883,6 +911,68 @@ static void GenericTickTests()
     }
 }
 
+template <typename T>
+static bool IsAllZero(const T& value)
+{
+    static const unsigned char zeros[sizeof(T)] = {};
+    return std::memcmp(&value, zeros, sizeof(T)) == 0;
+}
+
+// The C# alignment of 2026-12-15: enums read as C#'s JsonStringEnumConverter (names in any case, numbers, "A, B" flags) and written as
+// C#'s ToString; keys in any case; new T() all zeros for the headers C# gives no constructor; malformed values throw catchable exceptions.
+static void CSharpAlignmentTests()
+{
+    // B3: enum names in any case, or numbers; written canonically
+    CHECK(Tools::Json::Deserialize<Data::Side>("\"buy\"") == Data::Side::Buy);
+    CHECK(Tools::Json::Deserialize<Data::Side>("\" Sell \"") == Data::Side::Sell);
+    CHECK(Tools::Json::Deserialize<Data::Side>("1") == Data::Side::Buy);
+    CHECK(Tools::Json::SerializeToLine(Data::Side::Sell) == "\"Sell\"");
+    CHECK(!ThrownMessage([] { Tools::Json::Deserialize<Data::Side>("\"Long\""); }).empty());
+
+    // B3: a tick rule file with lowercase keys and value
+    {
+        Data::TickRule rule = Tools::Json::Deserialize<Data::TickRule>("{\"tickruletype\":\"rule17\",\"tickbands\":[{\"fromticks\":-2147483648,\"stepticks\":1},{\"FROMTICKS\":101,\"StepTicks\":5}]}");
+        CHECK(rule.TickRuleType == Data::TickRuleType::Rule17);
+        CHECK(rule.TickBands.size() == 2 && rule.TickBands[0].FromTicks == INT32_MIN && rule.TickBands[1].FromTicks == 101 && rule.TickBands[1].StepTicks == 5);
+        CHECK(Tools::Json::SerializeToLine(rule).rfind("{\"TickRuleType\":\"Rule17\",\"TickBands\":[{\"FromTicks\":", 0) == 0);
+    }
+
+    // B12: [Flags] read and written as C#: "Final, Actual"; an unnamed bit as the number
+    CHECK(Tools::Json::Deserialize<Data::StatisticFlags>("\"Final, Actual\"") == static_cast<Data::StatisticFlags>(3));
+    CHECK(Tools::Json::Deserialize<Data::StatisticFlags>("\"actual,final\"") == static_cast<Data::StatisticFlags>(3));
+    CHECK(Tools::Json::Deserialize<Data::StatisticFlags>("3") == static_cast<Data::StatisticFlags>(3));
+    CHECK(Tools::Json::SerializeToLine(static_cast<Data::StatisticFlags>(3)) == "\"Final, Actual\"");
+    CHECK(Tools::Json::SerializeToLine(static_cast<Data::StatisticFlags>(16)) == "16");
+    CHECK(Tools::Json::SerializeToLine(static_cast<Data::StatisticFlags>(17)) == "17");
+    CHECK(Tools::EnumName(static_cast<Data::StatisticFlags>(0)) == "None");
+
+    // B12: Frequency by C#'s names
+    CHECK(Tools::Json::SerializeToLine(Data::Frequency::Second) == "\"Second\"" && Tools::Json::SerializeToLine(Data::Frequency::Minute) == "\"Minute\"");
+    CHECK(Tools::Json::Deserialize<Data::Frequency>("\"minute\"") == Data::Frequency::Minute);
+
+    // B1: TickType is C#'s byte
+    static_assert(sizeof(Data::TickType) == 1 && std::is_same_v<std::underlying_type_t<Data::TickType>, uint8_t>);
+
+    // B2: C#'s new T() is all zeros for the headers with no constructor
+    CHECK(IsAllZero(Data::FutureHeader()));
+    CHECK(IsAllZero(Data::OptionHeader()));
+    CHECK(IsAllZero(Data::StockHeader()));
+    CHECK(IsAllZero(Data::PerpetualHeader()));
+    CHECK(IsAllZero(Data::LeggedHeader()));
+    CHECK(IsAllZero(Data::LegHeader()));
+    CHECK(IsAllZero(Data::InstrumentLeg()));
+
+    // A10: a malformed contract period is an exception the caller catches, reading or writing
+    CHECK(!ThrownMessage([] { Tools::Json::Deserialize<Data::ContractPeriod>("\"garbage\""); }).empty());
+    CHECK(Tools::Json::Deserialize<Data::ContractPeriod>("\"2027-01\"").ToString() == "2027-01");
+    {
+        Data::ContractPeriod invalid;
+        invalid.PeriodType = static_cast<Data::PeriodType>(9);
+        invalid.Month = 1;
+        CHECK(ThrownMessage([&] { Tools::Json::SerializeToLine(invalid); }).rfind("Serialization failed: ", 0) == 0);
+    }
+}
+
 int main()
 {
     std::cout << "Data Tests" << std::endl;
@@ -953,6 +1043,7 @@ int main()
     MarketByPriceFromOrdersTests();
     InstrumentTests();
     GenericTickTests();
+    CSharpAlignmentTests();
 
     if (s_failures != 0)
     {

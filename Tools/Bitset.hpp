@@ -57,9 +57,16 @@ namespace Tools
         // Bit access
         // ─────────────────────────────────────────────────────────────────────────
 
+        // Every shift by an index masks it to 0..63 (index & 63), as C#'s 1UL << index does: 64 is bit 0, -1 bit 63. Unmasked it
+        // would be undefined behaviour.
+        static constexpr uint64_t Bit(int32_t index)
+        {
+            return 1ULL << (index & 63);
+        }
+
         bool operator[](int32_t index) const
         {
-            return (_bits & (1ULL << index)) != 0ULL;
+            return (_bits & Bit(index)) != 0ULL;
         }
 
         // ─────────────────────────────────────────────────────────────────────────
@@ -73,38 +80,38 @@ namespace Tools
 
         void AtomicSet(int32_t index)
         {
-            uint64_t mask = 1ULL << index;
+            uint64_t mask = Bit(index);
             std::atomic_ref<uint64_t>(_bits).fetch_or(mask, std::memory_order_release);
         }
 
         void AtomicClear(int32_t index)
         {
-            uint64_t mask = ~(1ULL << index);
+            uint64_t mask = ~Bit(index);
             std::atomic_ref<uint64_t>(_bits).fetch_and(mask, std::memory_order_release);
         }
 
         void Set(int32_t index)
         {
-            _bits |= (1ULL << index);
+            _bits |= Bit(index);
         }
 
         void Clear(int32_t index)
         {
-            _bits &= ~(1ULL << index);
+            _bits &= ~Bit(index);
         }
 
         // Moves a set bit: when fromIndex is set it is cleared and toIndex set; otherwise nothing changes.
         void Replace(int32_t fromIndex, int32_t toIndex)
         {
-            uint64_t fromBit = 1ULL << fromIndex;
+            uint64_t fromBit = Bit(fromIndex);
             if ((_bits & fromBit) == 0ULL)
                 return;
-            _bits = (_bits & ~fromBit) | (1ULL << toIndex);
+            _bits = (_bits & ~fromBit) | Bit(toIndex);
         }
 
         void Toggle(int32_t index)
         {
-            _bits ^= (1ULL << index);
+            _bits ^= Bit(index);
         }
 
         void SetAll()
@@ -163,7 +170,7 @@ namespace Tools
 
         int32_t GetNthSetBit(int32_t n) const
         {
-            uint64_t result = _pdep_u64(1ULL << n, _bits);
+            uint64_t result = _pdep_u64(Bit(n), _bits);
             return static_cast<int32_t>(std::countr_zero(result));
         }
 
@@ -198,7 +205,8 @@ namespace Tools
             _bits &= keepMask;
         }
 
-        // In Bitset64
+        // C#'s, except that from and to are clamped to 0..63: C# shifts by them unclamped (an accepted difference; the only caller
+        // passes 0..63)
         static uint64_t MaskBetween(int32_t from, int32_t to)
         {
             if (from < 0)
@@ -261,7 +269,7 @@ namespace Tools
             if (b == 0ULL) { index = -1; return false; }
             
             index = static_cast<int32_t>(63 - std::countl_zero(b));
-            _bits &= ~(1ULL << index);
+            _bits &= ~Bit(index);
             return true;
         }
 
@@ -272,10 +280,10 @@ namespace Tools
         bool Overlaps(Bitset64 other) const { return (_bits & other._bits) != 0ULL; }
 
         /// A copy with the bit at index set, for a set of enum values: Bitset64().With((int)Commodity::Corn).With((int)Commodity::Wheat).
-        Bitset64 With(int32_t index) const { return Bitset64(_bits | (1ULL << index)); }
+        Bitset64 With(int32_t index) const { return Bitset64(_bits | Bit(index)); }
 
         /// True when the set is empty (a filter's "any") or holds the bit at index.
-        bool IsEmptyOrContains(int32_t index) const { return _bits == 0ULL || (_bits & (1ULL << index)) != 0ULL; }
+        bool IsEmptyOrContains(int32_t index) const { return _bits == 0ULL || (_bits & Bit(index)) != 0ULL; }
 
         /// True when the set is empty (a filter's "any") or shares a bit with other.
         bool IsEmptyOrOverlaps(Bitset64 other) const { return _bits == 0ULL || (_bits & other._bits) != 0ULL; }

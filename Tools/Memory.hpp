@@ -182,7 +182,12 @@ namespace Tools
 
 			void* ptr = mmap(nullptr, static_cast<size_t>(length), PROT_READ | PROT_WRITE, flags, fileDescriptor, 0);
 			if (ptr == MAP_FAILED)
-				throw std::runtime_error("Memory::CreateOrOpenShared: mmap failed: " + fullPath);
+			{
+				// Close the fd, which drops our LOCK_SH, as C#'s catch disposes the FileStream: a leaked shared lock would keep the
+				// orphan sweep from ever reclaiming the file
+				int error = errno; close(fileDescriptor);
+				throw std::runtime_error("Memory::CreateOrOpenShared: mmap failed: " + fullPath + ": " + std::strerror(error));
+			}
 
 			Memory memory;
 			memory.FileDescriptor = fileDescriptor;

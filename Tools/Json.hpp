@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <stdexcept>
@@ -20,15 +21,305 @@
 
 namespace Tools
 {
-	// An enum as C#'s ToString() and string interpolation print it: its name, or its number when the value has none.
+	// The message of the exception a JSON setter or converter threw on this thread. glaze reads and writes through noexcept
+	// functions, where a throw would end the process; so they catch it, put its message here and stop the read or write with an
+	// error code, and Json::Deserialize and Serialize throw it as a std::runtime_error the caller can catch, as C# throws.
+	inline thread_local std::string JsonError;
+
+	// Text as C# sees it (UTF-8 here, UTF-16 there).
+	namespace Text
+	{
+		// Length of the character C#'s char.IsWhiteSpace calls white space at s[i] (0x09-0x0D, space, U+0085, U+00A0, U+1680,
+		// U+2000-U+200A, U+2028, U+2029, U+202F, U+205F, U+3000), or 0.
+		inline size_t WhiteSpaceAt(std::string_view s, size_t i)
+		{
+			auto byte = [&](size_t k) { return i + k < s.size() ? static_cast<unsigned char>(s[i + k]) : 0u; };
+			unsigned b0 = byte(0);
+			if (b0 == ' ' || (b0 >= 0x09 && b0 <= 0x0D))
+				return 1;
+			if (b0 == 0xC2 && (byte(1) == 0x85 || byte(1) == 0xA0))
+				return 2;
+			if (b0 == 0xE1 && byte(1) == 0x9A && byte(2) == 0x80)
+				return 3;
+			if (b0 == 0xE2 && byte(1) == 0x80 && ((byte(2) >= 0x80 && byte(2) <= 0x8A) || byte(2) == 0xA8 || byte(2) == 0xA9 || byte(2) == 0xAF))
+				return 3;
+			if (b0 == 0xE2 && byte(1) == 0x81 && byte(2) == 0x9F)
+				return 3;
+			if (b0 == 0xE3 && byte(1) == 0x80 && byte(2) == 0x80)
+				return 3;
+			return 0;
+		}
+
+		// C#'s string.Trim(): white space off both ends
+		inline std::string_view Trim(std::string_view s)
+		{
+			size_t start = 0;
+			while (size_t n = WhiteSpaceAt(s, start))
+				start += n;
+			s.remove_prefix(start);
+			while (!s.empty())
+			{
+				size_t n = 0;
+				for (size_t k = 1; k <= 3 && k <= s.size() && n == 0; k++)
+					if (WhiteSpaceAt(s, s.size() - k) == k)
+						n = k;
+				if (n == 0)
+					break;
+				s.remove_suffix(n);
+			}
+			return s;
+		}
+
+		// C#'s string.IsNullOrWhiteSpace
+		inline bool IsWhiteSpace(std::string_view s)
+		{
+			return Trim(s).empty();
+		}
+
+		// Ordinal equality, or OrdinalIgnoreCase's for the ASCII letters (no other character folds to one)
+		inline bool EqualsIgnoreCase(std::string_view a, std::string_view b)
+		{
+			if (a.size() != b.size())
+				return false;
+			for (size_t i = 0; i < a.size(); i++)
+			{
+				char x = a[i], y = b[i];
+				if (x >= 'a' && x <= 'z') x = static_cast<char>(x - 32);
+				if (y >= 'a' && y <= 'z') y = static_cast<char>(y - 32);
+				if (x != y)
+					return false;
+			}
+			return true;
+		}
+
+		// [+-]?[0-9]+ in the range of I, as C#'s integer parse reads it: nullopt for any other text; overflow is set when only
+		// the range is wrong.
+		template <std::integral I>
+		std::optional<I> ParseInteger(std::string_view text, bool* overflow = nullptr)
+		{
+			bool negative = false;
+			if (!text.empty() && (text[0] == '+' || text[0] == '-'))
+			{
+				negative = text[0] == '-';
+				text.remove_prefix(1);
+			}
+			if (text.empty() || !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+				return std::nullopt;
+			uint64_t magnitude = 0;
+			bool tooBig = false;
+			for (char c : text)
+			{
+				uint64_t digit = static_cast<uint64_t>(c - '0');
+				if (magnitude > (std::numeric_limits<uint64_t>::max() - digit) / 10)
+					tooBig = true;
+				else
+					magnitude = magnitude * 10 + digit;
+			}
+			using U = std::make_unsigned_t<I>;
+			// The largest magnitude each sign may have: a negative signed one reaches max + 1, a negative unsigned one only 0 ("-0")
+			uint64_t limit = !negative ? static_cast<uint64_t>(std::numeric_limits<I>::max())
+				: std::is_signed_v<I> ? static_cast<uint64_t>(std::numeric_limits<I>::max()) + 1 : 0;
+			if (tooBig || magnitude > limit)
+			{
+				if (overflow)
+					*overflow = true;
+				return std::nullopt;
+			}
+			// Why through the unsigned type: negating the magnitude wraps to the two's complement value, -(max + 1) included
+			U bits = static_cast<U>(magnitude);
+			if (negative)
+				bits = static_cast<U>(U{} - bits);
+			return static_cast<I>(bits);
+		}
+	}
+
+	// Every named value of an enum, smallest first. magic_enum's by default; specialize where its range (-128..127 unless
+	// customized) misses values, as Data::Frequency's 1000 and 60000.
+	template <typename E>
+		requires std::is_enum_v<E>
+	inline constexpr auto EnumEntries = magic_enum::enum_entries<E>();
+
+	// True for an enum C# marks [Flags]: C# prints a combination as its names joined by ", ".
+	template <typename E>
+	inline constexpr bool IsFlagsEnum = false;
+
+	// An enum's own JSON converter, as C#'s [JsonConverter] on an enum: specialize with static E Read(const std::string&), which
+	// throws on bad text, and static std::string Write(E). Read only from a JSON string, written always as one.
+	template <typename E>
+	struct EnumJsonConverter;
+
+	template <typename E>
+	concept HasEnumJsonConverter = requires(const std::string& text, E value)
+	{
+		{ EnumJsonConverter<E>::Read(text) } -> std::same_as<E>;
+		{ EnumJsonConverter<E>::Write(value) } -> std::convertible_to<std::string>;
+	};
+
+	namespace EnumDetail
+	{
+		template <typename E>
+		using Unsigned = std::make_unsigned_t<std::underlying_type_t<E>>;
+
+		template <typename E>
+		constexpr uint64_t Bits(E value) { return static_cast<Unsigned<E>>(value); }
+
+		template <typename E>
+		constexpr E FromBits(uint64_t bits) { return static_cast<E>(static_cast<Unsigned<E>>(bits)); }
+
+		template <typename E>
+		std::optional<std::string_view> FindName(E value)
+		{
+			for (const auto& [entry, name] : EnumEntries<E>)
+				if (entry == value)
+					return name;
+			return std::nullopt;
+		}
+
+		// The name, ordinal first, then OrdinalIgnoreCase's when ignoreCase
+		template <typename E>
+		std::optional<E> FindValue(std::string_view name, bool ignoreCase)
+		{
+			for (const auto& [entry, entryName] : EnumEntries<E>)
+				if (entryName == name)
+					return entry;
+			if (ignoreCase)
+				for (const auto& [entry, entryName] : EnumEntries<E>)
+					if (Text::EqualsIgnoreCase(entryName, name))
+						return entry;
+			return std::nullopt;
+		}
+
+		// .NET's [Flags] text: names taken greedily from the largest value, written smallest first, joined by ", ". nullopt when
+		// a bit has no name (then .NET prints the number); zero is the zero name or nothing.
+		template <typename E>
+		std::optional<std::string> FormatFlags(E value)
+		{
+			uint64_t remaining = Bits(value);
+			constexpr auto& entries = EnumEntries<E>;
+			if (remaining == 0)
+			{
+				for (const auto& [entry, name] : entries)
+					if (Bits(entry) == 0)
+						return std::string(name);
+				return std::nullopt;
+			}
+			std::array<bool, entries.size()> used{};
+			for (size_t i = entries.size(); i-- > 0;)
+			{
+				uint64_t bits = Bits(entries[i].first);
+				if (bits != 0 && (remaining & bits) == bits)
+				{
+					remaining -= bits;
+					used[i] = true;
+				}
+			}
+			if (remaining != 0)
+				return std::nullopt;
+			std::string text;
+			for (size_t i = 0; i < entries.size(); i++)
+				if (used[i])
+					text += (text.empty() ? "" : ", ") + std::string(entries[i].second);
+			return text;
+		}
+	}
+
+	// An enum as C#'s Enum.ToString() and string interpolation print it: its name; for a [Flags] enum the names of its bits
+	// joined by ", "; else its number.
 	template <typename E>
 		requires std::is_enum_v<E>
 	std::string EnumName(E value)
 	{
-		std::string_view name = magic_enum::enum_name(value);
-		if (!name.empty())
-			return std::string(name);
+		if (std::optional<std::string_view> name = EnumDetail::FindName(value))
+			return std::string(*name);
+		if constexpr (IsFlagsEnum<E>)
+		{
+			if (std::optional<std::string> text = EnumDetail::FormatFlags(value))
+				return *text;
+		}
 		return std::to_string(static_cast<std::underlying_type_t<E>>(value) + 0);   // + 0: an int8_t/uint8_t prints as a number, not a char
+	}
+
+	// An enum in JSON as C#'s JsonStringEnumConverter writes it: the name, or the names for [Flags]; nullopt means the number.
+	template <typename E>
+		requires std::is_enum_v<E>
+	std::optional<std::string> EnumJsonName(E value)
+	{
+		if (std::optional<std::string_view> name = EnumDetail::FindName(value))
+			return std::string(*name);
+		if constexpr (IsFlagsEnum<E>)
+			return EnumDetail::FormatFlags(value);
+		return std::nullopt;
+	}
+
+	// A JSON string read into an enum as C#'s JsonStringEnumConverter reads it: white space trimmed; an integer in the
+	// underlying type's range ("3", " +1 "); or names, any case, joined by commas and OR'd ("buy", "Final, Actual"), one
+	// trailing comma allowed. nullopt when C# throws.
+	template <typename E>
+		requires std::is_enum_v<E>
+	std::optional<E> EnumFromJsonString(std::string_view text)
+	{
+		std::string_view trimmed = Text::Trim(text);
+		if (!trimmed.empty() && (trimmed[0] == '+' || trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')))
+		{
+			std::string_view digits = trimmed.substr(trimmed[0] == '+' || trimmed[0] == '-' ? 1 : 0);
+			if (!digits.empty() && std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; }))
+			{
+				std::optional<std::underlying_type_t<E>> number = Text::ParseInteger<std::underlying_type_t<E>>(trimmed);
+				if (!number)
+					return std::nullopt;
+				return static_cast<E>(*number);
+			}
+		}
+		if (trimmed.empty())
+			return std::nullopt;
+		uint64_t bits = 0;
+		std::string_view rest = trimmed;
+		do
+		{
+			size_t comma = rest.find(',');
+			std::string_view name = Text::Trim(rest.substr(0, comma));
+			rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+			std::optional<E> value = EnumDetail::FindValue<E>(name, true);
+			if (!value)
+				return std::nullopt;
+			bits |= EnumDetail::Bits(*value);
+		} while (!rest.empty());
+		return EnumDetail::FromBits<E>(bits);
+	}
+
+	// C#'s Enum.Parse<E>(text): white space trimmed; an integer in the underlying type's range, or names, case-sensitive,
+	// joined by commas and OR'd, no trailing comma. Throws with C#'s message where C# throws.
+	template <typename E>
+		requires std::is_enum_v<E>
+	E EnumParse(std::string_view text)
+	{
+		using Underlying = std::underlying_type_t<E>;
+		std::string_view value = Text::Trim(text);
+		if (value.empty())
+			throw std::invalid_argument("Must specify valid information for parsing in the string. (Parameter 'value')");
+		if (value[0] == '+' || value[0] == '-' || (value[0] >= '0' && value[0] <= '9'))
+		{
+			bool overflow = false;
+			if (std::optional<Underlying> number = Text::ParseInteger<Underlying>(value, &overflow))
+				return static_cast<E>(*number);
+			if (overflow)
+				throw std::out_of_range("Value was either too large or too small for " + GetTypeName<E>() + "'s underlying type.");
+		}
+		uint64_t bits = 0;
+		std::string_view rest = value;
+		while (!rest.empty())
+		{
+			size_t comma = rest.find(',');
+			if (comma == rest.size() - 1)
+				throw std::invalid_argument("Requested value '" + std::string(text) + "' was not found.");
+			std::string_view name = Text::Trim(rest.substr(0, comma));
+			rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+			std::optional<E> named = EnumDetail::FindValue<E>(name, false);
+			if (!named)
+				throw std::invalid_argument("Requested value '" + std::string(text) + "' was not found.");
+			bits |= EnumDetail::Bits(*named);
+		}
+		return EnumDetail::FromBits<E>(bits);
 	}
 
 	// Text exactly as C#'s Tools.Json writes it (System.Text.Json with its custom converters).
@@ -270,6 +561,108 @@ namespace Tools
 			*p++ = '"';
 			return static_cast<size_t>(p - out);
 		}
+
+		// Index of the first character at or after i that is neither JSON white space nor inside a // or /* */ comment.
+		inline size_t SkipSpace(std::string_view json, size_t i)
+		{
+			while (i < json.size())
+			{
+				char c = json[i];
+				if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
+					i++;
+				else if (c == '/' && i + 1 < json.size() && json[i + 1] == '/')
+				{
+					size_t end = json.find('\n', i + 2);
+					i = end == std::string_view::npos ? json.size() : end + 1;
+				}
+				else if (c == '/' && i + 1 < json.size() && json[i + 1] == '*')
+				{
+					size_t end = json.find("*/", i + 2);
+					i = end == std::string_view::npos ? json.size() : end + 2;
+				}
+				else
+					break;
+			}
+			return i;
+		}
+
+		// C#'s double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture) (float.Parse for float): ASCII white space
+		// (0x09-0x0D, space) at either end, a sign, digits with at most one '.', an optional exponent; or "NaN" or "Infinity" in
+		// any case, signed. Past the range it gives infinity or zero of the sign, as .NET Core 3.0 and later do; NaN is C#'s
+		// double.NaN (Tools::NaN). nullopt where C# throws a FormatException.
+		template <std::floating_point F>
+		std::optional<F> ParseFloat(std::string_view text)
+		{
+			auto isWhite = [](char c) { return c == ' ' || (c >= 0x09 && c <= 0x0D); };
+			while (!text.empty() && isWhite(text.front()))
+				text.remove_prefix(1);
+			while (!text.empty() && isWhite(text.back()))
+				text.remove_suffix(1);
+			bool negative = false;
+			if (!text.empty() && (text[0] == '+' || text[0] == '-'))
+			{
+				negative = text[0] == '-';
+				text.remove_prefix(1);
+			}
+			if (Text::EqualsIgnoreCase(text, "NaN"))
+				return static_cast<F>(Tools::NaN);
+			if (Text::EqualsIgnoreCase(text, "Infinity"))
+				return negative ? -std::numeric_limits<F>::infinity() : std::numeric_limits<F>::infinity();
+
+			auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+			size_t i = 0, digits = 0;
+			int64_t magnitude = 0;   // the decimal exponent of the first significant digit, for a value out of range
+			bool significant = false;
+			int64_t integerDigits = 0, leadingFractionZeros = 0;
+			for (; i < text.size() && isDigit(text[i]); i++, digits++)
+			{
+				if (significant || text[i] != '0')
+				{
+					significant = true;
+					integerDigits++;
+				}
+			}
+			if (i < text.size() && text[i] == '.')
+			{
+				for (i++; i < text.size() && isDigit(text[i]); i++, digits++)
+				{
+					if (!significant && text[i] == '0')
+						leadingFractionZeros++;
+					else
+						significant = true;
+				}
+			}
+			if (digits == 0)
+				return std::nullopt;
+			int64_t exponent = 0;
+			if (i < text.size() && (text[i] == 'e' || text[i] == 'E'))
+			{
+				i++;
+				bool negativeExponent = false;
+				if (i < text.size() && (text[i] == '+' || text[i] == '-'))
+					negativeExponent = text[i++] == '-';
+				size_t exponentDigits = 0;
+				for (; i < text.size() && isDigit(text[i]); i++, exponentDigits++)
+					exponent = std::min<int64_t>(exponent * 10 + (text[i] - '0'), 1'000'000'000);
+				if (exponentDigits == 0)
+					return std::nullopt;
+				if (negativeExponent)
+					exponent = -exponent;
+			}
+			if (i != text.size())
+				return std::nullopt;
+
+			F value{};
+			auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, std::chars_format::general);
+			if (error == std::errc::result_out_of_range)
+			{
+				magnitude = (integerDigits > 0 ? integerDigits - 1 : -(leadingFractionZeros + 1)) + exponent;
+				value = magnitude >= 0 ? std::numeric_limits<F>::infinity() : F{};
+			}
+			else if (error != std::errc() || end != text.data() + text.size())
+				return std::nullopt;
+			return negative ? -value : value;
+		}
 	}
 
 	// A member C# declares nullable (string?, object?): written only when it holds something, as
@@ -311,13 +704,385 @@ namespace Tools
 		}
 		return result;
 	};
+
+	// A type read and written as text by its own setter and getter, as a C# JsonConverter reads and writes it: what glz::custom
+	// does, except that a setter or getter that throws stops the read or write with an error (its message in JsonError) instead
+	// of ending the process. As a type's whole glaze value: static constexpr auto value = Tools::JsonCustom<&T::Set, &T::ToString>.
+	template <typename T, auto Set, auto Get>
+	struct JsonTextValue
+	{
+		T& Value;
+	};
+
+	template <auto Set, auto Get>
+	inline constexpr auto JsonCustom = [](auto&& self) { return JsonTextValue<std::remove_reference_t<decltype(self)>, Set, Get>{ self }; };
+
+	// C#'s PropertyNameCaseInsensitive: a key that names one of T's members in another case ("tickruletype"), or with escapes,
+	// is rewritten to the member's own name before glaze reads, walking the text along T's members as glaze will; an exact
+	// match wins over another case. Everything else is copied as it is. On text it cannot follow it gives up, and glaze reads
+	// the original text and reports the error.
+	namespace JsonKeys
+	{
+		struct Cursor
+		{
+			std::string_view In;
+			size_t I = 0;
+			std::string Out;
+			bool Failed = false;
+
+			char Peek() const { return I < In.size() ? In[I] : '\0'; }
+		};
+
+		inline void CopySpace(Cursor& c)
+		{
+			size_t end = JsonText::SkipSpace(c.In, c.I);
+			c.Out.append(c.In.substr(c.I, end - c.I));
+			c.I = end;
+		}
+
+		// One past the closing quote of the string starting at i, or npos
+		inline size_t StringEnd(std::string_view in, size_t i)
+		{
+			for (i++; i < in.size(); i++)
+			{
+				if (in[i] == '\\')
+					i++;
+				else if (in[i] == '"')
+					return i + 1;
+			}
+			return std::string_view::npos;
+		}
+
+		// Copies one value, of any shape, as it is
+		inline void CopyValue(Cursor& c)
+		{
+			size_t i = c.I;
+			char first = c.Peek();
+			if (first == '"')
+				i = StringEnd(c.In, i);
+			else if (first == '{' || first == '[')
+			{
+				int depth = 0;
+				while (i < c.In.size())
+				{
+					char ch = c.In[i];
+					if (ch == '"')
+					{
+						i = StringEnd(c.In, i);
+						continue;
+					}
+					if (ch == '/' && i + 1 < c.In.size() && (c.In[i + 1] == '/' || c.In[i + 1] == '*'))
+					{
+						i = JsonText::SkipSpace(c.In, i);
+						continue;
+					}
+					i++;
+					if (ch == '{' || ch == '[')
+						depth++;
+					else if ((ch == '}' || ch == ']') && --depth == 0)
+						break;
+				}
+				if (depth != 0)
+					i = std::string_view::npos;
+			}
+			else
+				while (i < c.In.size() && std::string_view(",}] \t\r\n/").find(c.In[i]) == std::string_view::npos)
+					i++;
+			if (i == std::string_view::npos || i == c.I)
+			{
+				c.Failed = true;
+				return;
+			}
+			c.Out.append(c.In.substr(c.I, i - c.I));
+			c.I = i;
+		}
+
+		// A key's text as C# compares it: its escapes decoded
+		inline std::string Unescape(std::string_view raw)
+		{
+			if (raw.find('\\') == std::string_view::npos)
+				return std::string(raw);
+			auto hex = [&](size_t at) -> int32_t
+			{
+				uint32_t unit = 0;
+				if (at + 4 > raw.size() || std::from_chars(raw.data() + at, raw.data() + at + 4, unit, 16).ptr != raw.data() + at + 4)
+					return -1;
+				return static_cast<int32_t>(unit);
+			};
+			auto appendUtf8 = [](std::string& out, uint32_t cp)
+			{
+				if (cp < 0x80) out.push_back(static_cast<char>(cp));
+				else if (cp < 0x800) { out.push_back(static_cast<char>(0xC0 | (cp >> 6))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+				else if (cp < 0x10000) { out.push_back(static_cast<char>(0xE0 | (cp >> 12))); out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+				else { out.push_back(static_cast<char>(0xF0 | (cp >> 18))); out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F))); out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F))); out.push_back(static_cast<char>(0x80 | (cp & 0x3F))); }
+			};
+			std::string out;
+			for (size_t i = 0; i < raw.size(); i++)
+			{
+				if (raw[i] != '\\' || i + 1 >= raw.size())
+				{
+					out.push_back(raw[i]);
+					continue;
+				}
+				char e = raw[++i];
+				switch (e)
+				{
+				case 'b': out.push_back('\b'); break;
+				case 'f': out.push_back('\f'); break;
+				case 'n': out.push_back('\n'); break;
+				case 'r': out.push_back('\r'); break;
+				case 't': out.push_back('\t'); break;
+				case 'u':
+				{
+					int32_t unit = hex(i + 1);
+					if (unit < 0)
+					{
+						out.push_back(e);
+						break;
+					}
+					i += 4;
+					uint32_t cp = static_cast<uint32_t>(unit);
+					if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 < raw.size() + 1 && raw.substr(i + 1, 2) == "\\u")
+					{
+						int32_t low = hex(i + 3);
+						if (low >= 0xDC00 && low <= 0xDFFF)
+						{
+							cp = 0x10000 + ((cp - 0xD800) << 10) + (static_cast<uint32_t>(low) - 0xDC00);
+							i += 6;
+						}
+					}
+					appendUtf8(out, cp);
+					break;
+				}
+				default: out.push_back(e); break;
+				}
+			}
+			return out;
+		}
+
+		template <typename T>
+		void Value(Cursor& c);
+
+		template <typename T, size_t I>
+		using MemberType = std::remove_cvref_t<typename glz::detail::glaze_tuple_element<I, glz::reflection_count<T>, T>::type>;
+
+		template <typename T, size_t... I>
+		void MemberValue(Cursor& c, size_t index, std::index_sequence<I...>)
+		{
+			(void)((index == I ? (Value<MemberType<T, I>>(c), true) : false) || ...);
+		}
+
+		template <typename T>
+		void Object(Cursor& c)
+		{
+			constexpr size_t N = glz::reflection_count<T>;
+			static constexpr std::array<std::string_view, N> keys = []<size_t... I>(std::index_sequence<I...>)
+			{
+				return std::array<std::string_view, N>{ std::string_view(glz::detail::key_name_v<I, T>)... };
+			}(std::make_index_sequence<N>{});
+
+			c.Out.push_back('{');
+			c.I++;
+			CopySpace(c);
+			if (c.Peek() == '}')
+			{
+				c.Out.push_back('}');
+				c.I++;
+				return;
+			}
+			while (!c.Failed)
+			{
+				size_t keyEnd = c.Peek() == '"' ? StringEnd(c.In, c.I) : std::string_view::npos;
+				if (keyEnd == std::string_view::npos)
+				{
+					c.Failed = true;
+					return;
+				}
+				std::string key = Unescape(c.In.substr(c.I + 1, keyEnd - c.I - 2));
+				size_t match = N;
+				for (size_t k = 0; k < N && match == N; k++)
+					if (keys[k] == key)
+						match = k;
+				for (size_t k = 0; k < N && match == N; k++)
+					if (Text::EqualsIgnoreCase(keys[k], key))
+						match = k;
+				if (match < N)
+				{
+					c.Out.push_back('"');
+					c.Out.append(keys[match]);
+					c.Out.push_back('"');
+				}
+				else
+					c.Out.append(c.In.substr(c.I, keyEnd - c.I));
+				c.I = keyEnd;
+				CopySpace(c);
+				if (c.Peek() != ':')
+				{
+					c.Failed = true;
+					return;
+				}
+				c.Out.push_back(':');
+				c.I++;
+				CopySpace(c);
+				if (match < N)
+					MemberValue<T>(c, match, std::make_index_sequence<N>{});
+				else
+					CopyValue(c);
+				CopySpace(c);
+				if (c.Peek() == ',')
+				{
+					c.Out.push_back(',');
+					c.I++;
+					CopySpace(c);
+				}
+				else if (c.Peek() == '}')
+				{
+					c.Out.push_back('}');
+					c.I++;
+					return;
+				}
+				else
+					c.Failed = true;
+			}
+		}
+
+		// A container's elements, or a map's values (its keys are data, not names: C# matches them as written)
+		template <typename Element, bool Map>
+		void Elements(Cursor& c)
+		{
+			char close = Map ? '}' : ']';
+			c.Out.push_back(c.Peek());
+			c.I++;
+			CopySpace(c);
+			if (c.Peek() == close)
+			{
+				c.Out.push_back(close);
+				c.I++;
+				return;
+			}
+			while (!c.Failed)
+			{
+				if constexpr (Map)
+				{
+					CopyValue(c);
+					CopySpace(c);
+					if (c.Peek() != ':')
+					{
+						c.Failed = true;
+						return;
+					}
+					c.Out.push_back(':');
+					c.I++;
+					CopySpace(c);
+				}
+				Value<Element>(c);
+				CopySpace(c);
+				if (c.Peek() == ',')
+				{
+					c.Out.push_back(',');
+					c.I++;
+					CopySpace(c);
+				}
+				else if (c.Peek() == close)
+				{
+					c.Out.push_back(close);
+					c.I++;
+					return;
+				}
+				else
+					c.Failed = true;
+			}
+		}
+
+		template <typename T>
+		struct OmitEmptyValue
+		{
+			using Type = void;
+		};
+
+		template <typename V>
+		struct OmitEmptyValue<JsonOmitEmpty<V>>
+		{
+			using Type = V;
+		};
+
+		template <typename T>
+		void Value(Cursor& c)
+		{
+			if (c.Failed)
+				return;
+			char first = c.Peek();
+			if constexpr (!std::is_void_v<typename OmitEmptyValue<T>::Type>)
+				Value<std::remove_cv_t<typename OmitEmptyValue<T>::Type>>(c);
+			else if constexpr (glz::detail::str_t<T> || std::is_arithmetic_v<T> || std::is_enum_v<T>)
+				CopyValue(c);
+			else if constexpr (glz::detail::glaze_object_t<T> || glz::detail::reflectable<T>)
+			{
+				if (first == '{')
+					Object<T>(c);
+				else
+					CopyValue(c);
+			}
+			else if constexpr (glz::detail::glaze_value_t<T>)
+				Value<std::remove_cvref_t<decltype(glz::detail::get_member(std::declval<T&>(), glz::meta_wrapper_v<T>))>>(c);
+			else if constexpr (glz::detail::readable_map_t<T>)
+			{
+				if (first == '{')
+					Elements<typename T::mapped_type, true>(c);
+				else
+					CopyValue(c);
+			}
+			else if constexpr (glz::detail::nullable_t<T> && requires { typename T::element_type; })
+			{
+				if (first == 'n')
+					CopyValue(c);
+				else
+					Value<std::remove_cv_t<typename T::element_type>>(c);
+			}
+			else if constexpr (glz::detail::nullable_t<T> && requires { typename T::value_type; })
+			{
+				if (first == 'n')
+					CopyValue(c);
+				else
+					Value<std::remove_cv_t<typename T::value_type>>(c);
+			}
+			else if constexpr (glz::detail::readable_array_t<T>)
+			{
+				if (first == '[')
+					Elements<std::remove_cvref_t<std::ranges::range_value_t<T>>, false>(c);
+				else
+					CopyValue(c);
+			}
+			else
+				CopyValue(c);
+		}
+
+		// The text with T's keys in their own case, or the text as it is when it cannot follow it
+		template <typename T>
+		std::string Normalize(std::string text)
+		{
+			Cursor c;
+			c.In = text;
+			c.Out.reserve(text.size());
+			CopySpace(c);
+			Value<T>(c);
+			if (c.Failed)
+				return text;
+			c.Out.append(c.In.substr(c.I));
+			return c.Out;
+		}
+	}
 }
 
 namespace glz
 {
+	// Every enum is read and written as C#'s JsonStringEnumConverter does (Generator/Program.cs UseStringEnumConverter = true),
+	// or through its own Tools::EnumJsonConverter, by from_json and to_json below; the enumerate keeps glaze's enum concept.
 	template <class T> requires std::is_enum_v<T>
 	struct meta<T>
 	{
+		static constexpr bool custom_read = true;
+		static constexpr bool custom_write = true;
 		static constexpr auto value = []<std::size_t... Is>(std::index_sequence<Is...>)
 		{
 			return glz::enumerate(magic_enum::enum_values<T>()[Is]...);
@@ -351,8 +1116,9 @@ namespace glz
 			}
 		};
 
-		// Also accepts what C#'s DoubleJsonConverter reads ("NaN", "Infinity", "-Infinity", a quoted
-		// number) and null, which older C++ output wrote for NaN.
+		// C#'s DoubleJsonConverter (FloatJsonConverter for float): a JSON number; or a string, which is 0 when empty or white
+		// space and otherwise double.Parse's ("NaN", "Infinity", " 1.5 ", "+1e3", any case). Anything else, null included, is
+		// an error, as C# throws "Unexpected token Null when parsing double".
 		template <std::floating_point F>
 		struct floating_point_from_json
 		{
@@ -370,31 +1136,60 @@ namespace glz
 					read<json>::op<ws_handled<Opts>()>(text, ctx, it, end);
 					if (bool(ctx.error)) [[unlikely]]
 						return;
-					if (text == "NaN")
-						value = std::numeric_limits<F>::quiet_NaN();
-					else if (text == "Infinity")
-						value = std::numeric_limits<F>::infinity();
-					else if (text == "-Infinity")
-						value = -std::numeric_limits<F>::infinity();
-					else
+					if (Tools::Text::IsWhiteSpace(text))
 					{
-						F parsed{};
-						auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
-						if (ec != std::errc() || ptr != text.data() + text.size()) [[unlikely]]
-						{
-							ctx.error = error_code::parse_number_failure;
-							return;
-						}
-						value = parsed;
+						value = F{};
+						return;
 					}
+					std::optional<F> parsed = Tools::JsonText::ParseFloat<F>(text);
+					if (!parsed) [[unlikely]]
+					{
+						Tools::JsonError = "The input string '" + text + "' was not in a correct format.";
+						ctx.error = error_code::parse_number_failure;
+						return;
+					}
+					value = *parsed;
 				}
-				else if (*it == 'n')
+				else if (*it == '-' || (*it >= '0' && *it <= '9'))
 				{
-					match<"null", Opts>(ctx, it, end);
-					value = std::numeric_limits<F>::quiet_NaN();
+					// A JSON number, as Utf8JsonReader takes it: -?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?
+					auto start = it;
+					auto digits = [&]
+					{
+						size_t n = 0;
+						for (; *it >= '0' && *it <= '9'; ++it)
+							n++;
+						return n;
+					};
+					if (*it == '-')
+						++it;
+					bool valid = *it == '0' ? (++it, !(*it >= '0' && *it <= '9')) : digits() > 0;
+					if (valid && *it == '.')
+					{
+						++it;
+						valid = digits() > 0;
+					}
+					if (valid && (*it == 'e' || *it == 'E'))
+					{
+						++it;
+						if (*it == '+' || *it == '-')
+							++it;
+						valid = digits() > 0;
+					}
+					std::optional<F> parsed = valid ? Tools::JsonText::ParseFloat<F>(std::string_view(&*start, static_cast<size_t>(it - start))) : std::nullopt;
+					if (!parsed) [[unlikely]]
+					{
+						Tools::JsonError = "Invalid JSON number.";
+						ctx.error = error_code::parse_number_failure;
+						return;
+					}
+					value = *parsed;
 				}
-				else if (!parse_float<F, Opts.force_conformance>(value, it)) [[unlikely]]
+				else [[unlikely]]
+				{
+					Tools::JsonError = std::string("Unexpected token when parsing ") + (std::same_as<F, float> ? "float." : "double.");
 					ctx.error = error_code::parse_number_failure;
+				}
 			}
 		};
 
@@ -441,6 +1236,144 @@ namespace glz
 				read<json>::op<Opts>(*value, ctx, it, end);
 			}
 		};
+
+		template <class T, auto Set, auto Get>
+		struct from_json<Tools::JsonTextValue<T, Set, Get>>
+		{
+			template <auto Opts>
+			static void op(auto&& value, is_context auto&& ctx, auto&& it, auto&& end) noexcept
+			{
+				std::decay_t<std::tuple_element_t<0, typename inputs_as_tuple<decltype(Set)>::type>> input{};
+				read<json>::op<Opts>(input, ctx, it, end);
+				if (bool(ctx.error)) [[unlikely]]
+					return;
+				try
+				{
+					(value.Value.*Set)(input);
+				}
+				catch (const std::exception& exception)
+				{
+					Tools::JsonError = exception.what();
+					ctx.error = error_code::syntax_error;
+				}
+				catch (...)
+				{
+					Tools::JsonError = "unknown exception";
+					ctx.error = error_code::syntax_error;
+				}
+			}
+		};
+
+		template <class T, auto Set, auto Get>
+		struct to_json<Tools::JsonTextValue<T, Set, Get>>
+		{
+			template <auto Opts, class... Args>
+			static void op(auto&& value, is_context auto&& ctx, Args&&... args) noexcept
+			{
+				std::string text;
+				try
+				{
+					text = (value.Value.*Get)();
+				}
+				catch (const std::exception& exception)
+				{
+					Tools::JsonError = exception.what();
+					ctx.error = error_code::syntax_error;
+					return;
+				}
+				catch (...)
+				{
+					Tools::JsonError = "unknown exception";
+					ctx.error = error_code::syntax_error;
+					return;
+				}
+				write<json>::op<Opts>(text, ctx, std::forward<Args>(args)...);
+			}
+		};
+
+		// C#'s JsonStringEnumConverter (System.Text.Json 10) reading: a string as Tools::EnumFromJsonString takes it, or an
+		// integer JSON number in the underlying type's range; anything else ("1.0", null, true) is an error. An enum with its own
+		// EnumJsonConverter takes only a string, as C#'s converters call reader.GetString().
+		template <class T>
+			requires(std::is_enum_v<T> && custom_read<T>)
+		struct from_json<T>
+		{
+			template <auto Opts>
+			static void op(auto& value, is_context auto&& ctx, auto&& it, auto&& end) noexcept
+			{
+				if constexpr (!Opts.ws_handled)
+				{
+					GLZ_SKIP_WS;
+				}
+				auto fail = [&](std::string message)
+				{
+					Tools::JsonError = std::move(message);
+					ctx.error = error_code::unexpected_enum;
+				};
+				const std::string notConverted = "The JSON value could not be converted to " + Tools::GetTypeName<T>() + ".";
+
+				if (*it == '"')
+				{
+					std::string text;
+					read<json>::op<ws_handled<Opts>()>(text, ctx, it, end);
+					if (bool(ctx.error)) [[unlikely]]
+						return;
+					if constexpr (Tools::HasEnumJsonConverter<T>)
+					{
+						try
+						{
+							value = Tools::EnumJsonConverter<T>::Read(text);
+						}
+						catch (const std::exception& exception)
+						{
+							fail(exception.what());
+						}
+					}
+					else if (std::optional<T> parsed = Tools::EnumFromJsonString<T>(text))
+						value = *parsed;
+					else
+						fail(notConverted);
+				}
+				else if (!Tools::HasEnumJsonConverter<T> && (*it == '-' || (*it >= '0' && *it <= '9')))
+				{
+					auto start = it;
+					if (*it == '-')
+						++it;
+					while (*it >= '0' && *it <= '9')
+						++it;
+					std::string_view number(&*start, static_cast<size_t>(it - start));
+					std::string_view digits = number.substr(number[0] == '-' ? 1 : 0);
+					if (digits.empty() || (digits.size() > 1 && digits[0] == '0'))
+						return fail("Invalid JSON number.");
+					if (*it == '.' || *it == 'e' || *it == 'E')
+						return fail(notConverted);
+					if (std::optional<std::underlying_type_t<T>> parsed = Tools::Text::ParseInteger<std::underlying_type_t<T>>(number))
+						value = static_cast<T>(*parsed);
+					else
+						fail(notConverted);
+				}
+				else
+					fail(notConverted);
+			}
+		};
+
+		// C#'s JsonStringEnumConverter writing: the name, or for [Flags] the names joined by ", ", as a string; a value with no
+		// such text as its number. An enum with its own EnumJsonConverter writes that converter's string.
+		template <class T>
+			requires(std::is_enum_v<T> && custom_write<T>)
+		struct to_json<T>
+		{
+			template <auto Opts, class... Args>
+			static void op(auto&& value, is_context auto&& ctx, Args&&... args) noexcept
+			{
+				if constexpr (Tools::HasEnumJsonConverter<T>)
+					write<json>::op<Opts>(std::string(Tools::EnumJsonConverter<T>::Write(value)), ctx, std::forward<Args>(args)...);
+				else if (std::optional<std::string> text = Tools::EnumJsonName(value))
+					write<json>::op<Opts>(*text, ctx, std::forward<Args>(args)...);
+				else
+					write<json>::op<Opts>(static_cast<int64_t>(static_cast<std::underlying_type_t<T>>(value)), ctx, std::forward<Args>(args)...);
+			}
+		};
 	}
 }
 
@@ -462,11 +1395,12 @@ namespace Tools
 			};
 
 			std::string buffer;
+			JsonError.clear();
 			glz::error_ctx ec = glz::write<writerOpts>(obj, buffer);
 
 			if (ec)
 			{
-				throw std::runtime_error("Serialization failed");
+				throw std::runtime_error("Serialization failed" + (JsonError.empty() ? std::string() : ": " + JsonError));
 			}
 
 			return buffer;
@@ -480,11 +1414,12 @@ namespace Tools
 			};
 
 			std::string buffer;
+			JsonError.clear();
 			glz::error_ctx ec = glz::write<writerOpts>(obj, buffer);
 
 			if (ec)
 			{
-				throw std::runtime_error("Serialization failed");
+				throw std::runtime_error("Serialization failed" + (JsonError.empty() ? std::string() : ": " + JsonError));
 			}
 
 			return buffer;
@@ -493,7 +1428,9 @@ namespace Tools
 		// ---------------------------------------------------------------------
 		// Deserialization
 		// ---------------------------------------------------------------------
-		// Accepts // and /* */ comments and trailing commas, as the C# reader does.
+		// Accepts // and /* */ comments and trailing commas, and keys in any case, as the C# reader does. A value its type cannot
+		// take (a String8 of nine characters, a Timestamp "garbage", an unknown enum name, null for a double) throws a
+		// std::runtime_error naming the problem, as C# throws.
 		template <typename T>
 		static T Deserialize(std::string_view jsonString)
 		{
@@ -504,42 +1441,19 @@ namespace Tools
 				.error_on_unknown_keys = false,
 			};
 
-			std::string json = RemoveTrailingCommas(jsonString);
+			std::string json = JsonKeys::Normalize<T>(RemoveTrailingCommas(jsonString));
+			JsonError.clear();
 			glz::error_ctx ec = glz::read<readerOpts>(obj, json);
 
 			if (ec)
 			{
-				throw std::runtime_error("Deserialization failed: " + glz::format_error(ec, json));
+				throw std::runtime_error("Deserialization failed: " + (JsonError.empty() ? std::string() : JsonError + " ") + glz::format_error(ec, json));
 			}
 
 			return obj;
 		}
 
 	private:
-		// Index of the first character at or after i that is neither whitespace nor inside a comment.
-		static size_t SkipWhitespaceAndComments(std::string_view json, size_t i)
-		{
-			while (i < json.size())
-			{
-				char c = json[i];
-				if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
-					i++;
-				else if (c == '/' && i + 1 < json.size() && json[i + 1] == '/')
-				{
-					size_t end = json.find('\n', i + 2);
-					i = end == std::string_view::npos ? json.size() : end + 1;
-				}
-				else if (c == '/' && i + 1 < json.size() && json[i + 1] == '*')
-				{
-					size_t end = json.find("*/", i + 2);
-					i = end == std::string_view::npos ? json.size() : end + 2;
-				}
-				else
-					break;
-			}
-			return i;
-		}
-
 		static std::string RemoveTrailingCommas(std::string_view json)
 		{
 			std::string result;
@@ -558,7 +1472,7 @@ namespace Tools
 				}
 				else if (c == '/' && i + 1 < json.size() && (json[i + 1] == '/' || json[i + 1] == '*'))
 				{
-					size_t end = SkipWhitespaceAndComments(json, i);
+					size_t end = JsonText::SkipSpace(json, i);
 					result.append(json.substr(i, end - i));
 					i = end;
 				}
@@ -566,7 +1480,7 @@ namespace Tools
 				{
 					if (c == ',')
 					{
-						size_t next = SkipWhitespaceAndComments(json, i + 1);
+						size_t next = JsonText::SkipSpace(json, i + 1);
 						if (next < json.size() && (json[next] == '}' || json[next] == ']'))
 						{
 							i++;

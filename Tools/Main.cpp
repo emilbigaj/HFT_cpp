@@ -5,6 +5,14 @@
 #include "Json.hpp"
 #include "String.hpp"
 #include "Clock.hpp"
+#include "TelegramTests.hpp"
+#include "DateTime.hpp"
+#include "Tools.hpp"
+
+#include <bit>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
 
 #include <chrono>
 #include <limits>
@@ -286,6 +294,100 @@ static bool TestClock()
     return true;
 }
 
+// A local row with two keys, to check C#'s PropertyNameCaseInsensitive reading and canonical writing.
+struct CaseRow
+{
+    int32_t InstrumentId = 0;
+    double Price = 0.0;
+
+    struct glaze
+    {
+        using T = CaseRow;
+        static constexpr auto value = glz::object("InstrumentId", &T::InstrumentId, "Price", &T::Price);
+    };
+};
+
+template <typename F>
+static bool Throws(F&& f)
+{
+    try { f(); }
+    catch (const std::exception&) { return true; }
+    return false;
+}
+
+// The C# alignment of 2026-12-15: malformed JSON values throw catchable exceptions, keys are case-insensitive, doubles parse as
+// C#'s DoubleJsonConverter, Bitset64 masks its index, ReadLastLine as C# Tools.ReadLastLine, saturating casts, C#'s NaN bits.
+static bool TestCSharpAlignment()
+{
+    bool ok = true;
+    auto check = [&](bool condition, const char* what) { if (!condition) { std::cout << "FAIL: " << what << std::endl; ok = false; } };
+
+    // A10: a value glaze hands to a throwing setter is an exception the caller catches, never a terminate
+    check(Throws([] { Tools::Json::Deserialize<Tools::String8>("\"ABCDEFGHI\""); }), "String8 of 9 characters throws");
+    check(Throws([] { Tools::Json::Deserialize<Tools::Timestamp>("\"garbage\""); }), "Timestamp garbage throws");
+    check(Throws([] { Tools::Json::Deserialize<Tools::Duration>("\"garbage\""); }), "Duration garbage throws");
+    check(Throws([] { Tools::Json::Deserialize<Tools::DateTime>("\"garbage\""); }), "DateTime garbage throws");
+    check(Throws([] { Tools::Json::Deserialize<Tools::TimeSpan>("\"25:00:00\""); }), "TimeSpan 25:00:00 throws");
+    try { Tools::Json::Deserialize<Tools::String8>("\"ABCDEFGHI\""); }
+    catch (const std::exception& e) { check(std::string(e.what()).rfind("Deserialization failed: ", 0) == 0, "the message says deserialization failed"); }
+    check(Tools::Json::Deserialize<Tools::String8>("\"ABCDEFGH\"") == "ABCDEFGH", "String8 of 8 characters reads");
+
+    // B3: property names in any case; written as declared
+    CaseRow row = Tools::Json::Deserialize<CaseRow>("{\"instrumentid\":7,\"PRICE\":1.5}");
+    check(row.InstrumentId == 7 && row.Price == 1.5, "keys read case-insensitively");
+    check(Tools::Json::SerializeToLine(row) == "{\"InstrumentId\":7,\"Price\":1.5}", "keys written canonically");
+
+    // C11-null and the DoubleJsonConverter: null throws, "NaN" is C#'s NaN, "" and whitespace are 0, quoted numbers read
+    check(Throws([] { Tools::Json::Deserialize<CaseRow>("{\"Price\":null}"); }), "double null throws");
+    check(std::bit_cast<uint64_t>(Tools::Json::Deserialize<CaseRow>("{\"Price\":\"NaN\"}").Price) == 0xFFF8000000000000ULL, "\"NaN\" reads as C#'s NaN bits");
+    check(Tools::Json::Deserialize<CaseRow>("{\"Price\":\"\"}").Price == 0.0, "\"\" reads as 0");
+    check(Tools::Json::Deserialize<CaseRow>("{\"Price\":\" \"}").Price == 0.0, "whitespace reads as 0");
+    check(Tools::Json::Deserialize<CaseRow>("{\"Price\":\"2.25\"}").Price == 2.25, "a quoted number reads");
+
+    // B13: Tools::NaN is C#'s double.NaN
+    check(std::bit_cast<uint64_t>(Tools::NaN) == 0xFFF8000000000000ULL && std::isnan(Tools::NaN), "Tools::NaN bits");
+
+    // A11: the index is masked to 0..63, as C#'s shift
+    Tools::Bitset64 bits;
+    bits.Set(64);
+    check(bits.Raw() == 1 && bits[0] && bits[64] && bits[-64], "Bitset64 index 64 is bit 0");
+    bits.Set(-1);
+    check(bits[63] && bits.Raw() == 0x8000000000000001ULL, "Bitset64 index -1 is bit 63");
+    bits.Clear(128);
+    check(bits.Raw() == 0x8000000000000000ULL, "Bitset64 Clear(128) clears bit 0");
+
+    // B8: saturating casts, as .NET 9+
+    check(Tools::RoundToInt(std::nan("")) == 0 && Tools::RoundToInt(1e300) == std::numeric_limits<int>::max() && Tools::RoundToInt(-1e300) == std::numeric_limits<int>::min(), "RoundToInt saturates");
+    check(Tools::FloorToInt(-std::numeric_limits<double>::infinity()) == std::numeric_limits<int>::min() && Tools::CeilingToInt(std::numeric_limits<double>::infinity()) == std::numeric_limits<int>::max(), "Floor/CeilingToInt saturate");
+    check(Tools::RoundToInt(2.5) == 3 && Tools::RoundToInt(-2.5) == -3 && Tools::FloorToInt(-1.5) == -2 && Tools::CeilingToInt(1.25) == 2, "Round/Floor/CeilingToInt in range");
+    check(Tools::Duration::FromSeconds(1e300).TotalNanoseconds == std::numeric_limits<int64_t>::max() && Tools::Duration::FromSeconds(std::nan("")).TotalNanoseconds == 0, "Duration.FromSeconds saturates");
+
+    // B9: C#'s loop, no cap
+    check(Tools::GetNumberOfDecimalPlaces(0.25) == 2 && Tools::GetNumberOfDecimalPlaces(1.0 / 4096) == 12 && Tools::GetNumberOfDecimalPlaces(5.0) == 0, "GetNumberOfDecimalPlaces");
+
+    // B5: ReadLastLine as C#
+    std::filesystem::path directory = std::filesystem::temp_directory_path() / ("ToolsTests." + std::to_string(::getpid()));
+    std::filesystem::create_directories(directory);
+    auto lastLine = [&](const std::string& name, const std::string& content)
+    {
+        std::filesystem::path path = directory / name;
+        std::ofstream(path, std::ios::binary) << content;
+        return Tools::ReadLastLine(path.string());
+    };
+    check(!Tools::ReadLastLine((directory / "missing").string()).has_value(), "ReadLastLine missing file");
+    check(!lastLine("empty", "").has_value(), "ReadLastLine empty file");
+    check(lastLine("one", "a\nb\n") == std::optional<std::string>("b"), "ReadLastLine steps back over one final newline");
+    check(lastLine("two", "a\nb\n\n") == std::optional<std::string>(""), "ReadLastLine a final blank line is \"\"");
+    check(lastLine("newline", "\n") == std::optional<std::string>(""), "ReadLastLine of a lone newline");
+    check(lastLine("crlf", "a\r\nb\r\n") == std::optional<std::string>("b"), "ReadLastLine CRLF");
+    check(lastLine("noend", "a\nlast") == std::optional<std::string>("last"), "ReadLastLine without a final newline");
+    check(lastLine("bom", "\xEF\xBB\xBFonly\n") == std::optional<std::string>("only"), "ReadLastLine strips the BOM");
+    check(lastLine("long", std::string(10000, 'x') + "\n" + std::string(5000, 'y') + "\n") == std::optional<std::string>(std::string(5000, 'y')), "ReadLastLine across chunks");
+    std::filesystem::remove_all(directory);
+
+    return ok;
+}
+
 int main()
 {
     auto now = Tools::Timestamp::UtcNow();
@@ -343,6 +445,12 @@ int main()
         std::cout << "FAIL: String4 accepted 5 chars" << std::endl;
         return 1;
     }
+
+    if (!TestTelegram())
+        return 1;
+
+    if (!TestCSharpAlignment())
+        return 1;
 
     if (!TestClock())
         return 1;

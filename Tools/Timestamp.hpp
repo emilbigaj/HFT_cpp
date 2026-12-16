@@ -15,6 +15,7 @@
 #include <ctime>
 #include <time.h>
 #include <glaze/glaze.hpp>
+#include "Json.hpp"
 
 namespace Tools
 {
@@ -54,8 +55,8 @@ namespace Tools
         [[nodiscard]] static Duration FromDays(int64_t d) { return Duration(d * Nanoseconds::PerDay); }
 
         // Factories (Floating Point)
-        [[nodiscard]] static Duration FromMilliseconds(double ms) { return Duration(static_cast<int64_t>(ms * Nanoseconds::PerMillisecond)); }
-        [[nodiscard]] static Duration FromSeconds(double s) { return Duration(static_cast<int64_t>(s * Nanoseconds::PerSecond)); }
+        [[nodiscard]] static Duration FromMilliseconds(double ms) { return Duration(Tools::SaturatingCast<int64_t>(ms * Nanoseconds::PerMillisecond)); }   // C#'s (long) cast saturates
+        [[nodiscard]] static Duration FromSeconds(double s) { return Duration(Tools::SaturatingCast<int64_t>(s * Nanoseconds::PerSecond)); }
 
         // Totals
         [[nodiscard]] double GetTotalMicroseconds() const { return static_cast<double>(TotalNanoseconds) / Nanoseconds::PerMicrosecond; }
@@ -100,8 +101,8 @@ namespace Tools
         [[nodiscard]] Duration Abs() const { return Duration(TotalNanoseconds >= 0 ? TotalNanoseconds : -TotalNanoseconds); }
 
         // Scale
-        [[nodiscard]] Duration Multiply(double factor) const { return Duration(static_cast<int64_t>(static_cast<double>(TotalNanoseconds) * factor)); }
-        [[nodiscard]] Duration Divide(double divisor) const { return Duration(static_cast<int64_t>(static_cast<double>(TotalNanoseconds) / divisor)); }
+        [[nodiscard]] Duration Multiply(double factor) const { return Duration(Tools::SaturatingCast<int64_t>(static_cast<double>(TotalNanoseconds) * factor)); }
+        [[nodiscard]] Duration Divide(double divisor) const { return Duration(Tools::SaturatingCast<int64_t>(static_cast<double>(TotalNanoseconds) / divisor)); }
         [[nodiscard]] double Divide(Duration other) const { return static_cast<double>(TotalNanoseconds) / static_cast<double>(other.TotalNanoseconds); }
 
         // Rounding
@@ -203,7 +204,7 @@ namespace Tools
 
         struct glaze
         {
-            static constexpr auto value = glz::custom<&Duration::Set, &Duration::ToString>;
+            static constexpr auto value = Tools::JsonCustom<&Duration::Set, &Duration::ToString>;
         };
     };
 
@@ -430,7 +431,7 @@ namespace Tools
 
         struct glaze
         {
-            static constexpr auto value = glz::custom<&Timestamp::Set, &Timestamp::ToString>;
+            static constexpr auto value = Tools::JsonCustom<&Timestamp::Set, &Timestamp::ToString>;
         };
     };
 

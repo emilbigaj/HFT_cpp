@@ -119,6 +119,34 @@ namespace Data
 			return _bestTicks - bestOffset * (int32_t)_side;
 		}
 
+		// The best level once these quantities are taken out at their prices; false when they cover the whole side (C# TryGetBestLevelExcluding).
+		bool TryGetBestLevelExcluding(std::span<const Level> excludedLevels, Level& bestLevel) const
+		{
+			uint64_t unreadLevelBits = _bitset.RotateRight(_bestIndex).Raw();
+			while (unreadLevelBits != 0ULL)
+			{
+				// Step 1: the next active level, best first
+				int32_t bestOffset = std::countr_zero(unreadLevelBits);
+				unreadLevelBits &= unreadLevelBits - 1;
+				int32_t levelTicks = MapBestOffsetToTicks(bestOffset);
+				int32_t levelQuantity = _quantities[MapBestOffsetToRingIndex(bestOffset)];
+
+				// Step 2: take out the excluded quantity at this price
+				for (const Level& excludedLevel : excludedLevels)
+				{
+					if (excludedLevel.Ticks == levelTicks)
+						levelQuantity -= excludedLevel.Quantity;
+				}
+				if (levelQuantity > 0)
+				{
+					bestLevel = Level{ .Ticks = levelTicks, .Quantity = levelQuantity };
+					return true;
+				}
+			}
+			bestLevel = Level{};
+			return false;
+		}
+
 		int32_t GetQuantity(int32_t ticks) const
 		{
 			int32_t bestOffset = MapTicksToBestOffset(ticks);

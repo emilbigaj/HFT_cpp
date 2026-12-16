@@ -61,6 +61,7 @@ public:
         Data::InstrumentHeader instrumentHeader = GetInstrumentHeader();
 
         Data::Instrument& instrument = _client.GetInstrument(instrumentHeader.State.InstrumentHeaderId);
+        _client.GetPosition(instrument.InstrumentId);   // the strategy trades it: its position, apart from its instrument (as C#)
 
         _strategy = std::make_unique<Strategy>(_client, instrument);
     }

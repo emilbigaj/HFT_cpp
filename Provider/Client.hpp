@@ -41,6 +41,8 @@ private:
 
     // CoreGroupIds of the instruments this client has allocated => which execution channels ReadSocket drains.
     Tools::Bitset64 _coreGroupIds;
+    Tools::Bitset64 _positionIds;
+    Execution::CMEGetWeightedMessage _cmeGetWeightedMessage;   // the positions this client got with GetPosition (C# Client._positionIds)
     // Instruments touched in phase 1 of the current ReadSocket pass; phase 2 pops them (ascending
     // id, books before positions) and raises once per changed object on the final state.
     Tools::Bitset64 _dirtyBooks = Tools::Bitset64(0ULL);
@@ -89,11 +91,6 @@ public:
 private:
     // Bound to ClientContext: a client's WorkingRisks are its own rows; its OrderRisk rows live in the RiskLayer itself.
     Provider::RiskLayer _riskLayer;
-    // Read-only view of the server's authoritative book (serverName-keyed), used to seed each
-    // instrument's replica once on subscription. The strategy process does not init ContextManager,
-    // so we open the server's book directly here rather than via ContextManager::ServerContextInstance.
-    Socket::SharedArray<Data::MarketByPrice64> _serverMarketsByPrice;
-
     // Per-instrument broadcast ring readers (live deltas + trades), indexed by instrumentId.
     std::vector<std::unique_ptr<Socket::ReadOnlySocket>> _instrumentData;
 
@@ -102,9 +99,6 @@ public:
     std::function<void(const Execution::OrderRejected&)> OrderRejected;
     std::function<void(const Execution::Fill&)> Fill;
     std::function<void(const Execution::PositionHeader&)> Position;
-    // C++-only market-data surface (the C# strategy applies these via Instrument methods instead). A trade comes with its
-    // message's bytes, which hold its levels (see Data::Trade); it is raised before the trade moves this client's book.
-    std::function<void(const Data::Trade&, std::span<const uint8_t>)> Trade;
 
     Client(const std::string& clientName, const std::string& serverName)
         : ClientName(Provider::ClientContext::GetDirectoryPath(clientName)),
@@ -115,8 +109,7 @@ public:
           ClientId(_socket.Connect()),
           _closeOnThrow{ _socket },
           ClientContext(ClientName, ServerName, Tools::Access::Write),
-          _riskLayer(ClientContext, Execution::OrderRejectedSource::Client),
-          _serverMarketsByPrice(ServerName / "MarketsByPrice", ClientContext.ServerHeader().GetReadonlyRef().InstrumentIds.Length(), Tools::Access::Read)
+          _riskLayer(ClientContext, Execution::OrderRejectedSource::Client)
     {
         _instrumentData.resize(static_cast<size_t>(ClientContext.ServerHeader().GetReadonlyRef().InstrumentIds.Length()));
         ExchangeTimestamp = Tools::Clock::UtcNow();
@@ -199,35 +192,56 @@ public:
             instrumentId = allocateInstrument.InstrumentId;
         }
 
-        // A position is asked for apart from its instrument (see Spec.md). Why here, for every instrument: this client trades
-        // what it reads, and without the position the server refuses its orders with PositionNotAllocated.
-        if (!ClientContext.PositionIds()[instrumentId])
-        {
-            Provider::AllocatePosition allocatePosition;
-            allocatePosition.ClientId = ClientId;
-            allocatePosition.InstrumentHeaderId = instrumentHeaderId;
-            allocatePosition.InstrumentId = instrumentId;
-
-            _socket.Write(Socket::SocketChannel::Admin, allocatePosition);
-            ReadAdmin();   // the echo: the rows are written before it is sent
-        }
-
         return OnInstrumentAllocated(instrumentId);
     }
 
     Data::Instrument& OnInstrumentAllocated(int32_t instrumentId)
     {
         Data::Instrument& instrument = ClientContext.GetInstrument(instrumentId);
-        ClientContext.GetPosition(instrumentId);   // ensure the position is created
-
-        // RiskLayer starts from this strategy's own position, every process: the region can outlive one (the GUI maps it).
-        // A spread's legs come through here themselves before the spread (GetInstrument onboards them first).
-        ClientContext.GetWorkingRisk(instrumentId).Write(Execution::WorkingRisk{ .Position = ClientContext.GetPositionHeader(instrumentId).GetReadonlyRef().Quantity });
-
         OpenInstrumentDataSocket(instrumentId, instrument.Symbol());
-        _coreGroupIds.Set(instrument.Header().State.CoreGroupId);
         return instrument;
     }
+
+    /// This client's position in an instrument it got with GetInstrument. The first time, the server allocates it (the position,
+    /// risk-limit and working-risk rows, and the instrument's execution channel); until then the instrument is data only and an
+    /// order on it is refused. A spread's legs first. Blocks on the admin echo: startup or a roll, never the hot path.
+    Provider::Position& GetPosition(int32_t instrumentId)
+    {
+        if (_positionIds[instrumentId])
+            return ClientContext.GetPosition(instrumentId);
+
+        Data::Instrument& instrument = ClientContext.GetInstrument(instrumentId);
+        if (instrument.Header().Definition.InstrumentType == Data::InstrumentType::Spread)
+        {
+            Data::LeggedHeader leggedHeader = ClientContext.GetInstrumentHeader(instrument.Header().State.InstrumentHeaderId).GetReadonlyRef().AsLegged();
+            for (const Data::LegHeader& legHeader : leggedHeader.Legs())
+                GetPosition(ClientContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId);
+        }
+
+        if (!ClientContext.PositionIds()[instrumentId])
+        {
+            Provider::AllocatePosition allocatePosition;
+            allocatePosition.ClientId = ClientId;
+            allocatePosition.InstrumentHeaderId = instrument.Header().State.InstrumentHeaderId;
+            allocatePosition.InstrumentId = instrumentId;
+            _socket.Write(Socket::SocketChannel::Admin, allocatePosition);
+            ReadAdmin();
+        }
+        return OnPositionAllocated(instrument);
+    }
+
+private:
+    Provider::Position& OnPositionAllocated(Data::Instrument& instrument)
+    {
+        int32_t instrumentId = instrument.InstrumentId;
+        Provider::Position& position = ClientContext.GetPosition(instrumentId);
+        _riskLayer.OnPosition(position, /*isAlgoClient*/ true);   // C++ models only C#'s AlgoClient
+        _coreGroupIds.Set(instrument.Header().State.CoreGroupId);
+        _positionIds.Set(instrumentId);
+        return position;
+    }
+
+public:
 
     // Strategy: open the per-instrument ring, drain stale frames (protect against lapping), and seed
     // the replica from the server's authoritative book once (idempotent).
@@ -249,9 +263,9 @@ public:
         do
         {
             while (reader->TryRead(bytes) == Socket::ReadStatus::New) { }
-            snapshot = _serverMarketsByPrice[instrumentId].Read();
+            snapshot = ClientContext.GetMarketByPrice64(instrumentId).Read();   // the server's book (C# InstrumentFeed.Subscribe)
         } while (reader->TryRead(bytes) == Socket::ReadStatus::New);
-        ClientContext.GetMarketByPrice64(instrumentId).Write(snapshot);
+        ClientContext.GetClientMarketByPrice64(instrumentId).Write(snapshot);
     }
 
     // A saturated ring must not keep phase 1 busy forever and starve the strategy: at most this
@@ -298,10 +312,8 @@ public:
             case static_cast<uint8_t>(Data::TickType::GenericTick):
             {
                 const Data::Tick& tick = *reinterpret_cast<const Data::Tick*>(bytes.data());
+                // A status change reaches the RiskLayer through the instrument's TradingStatusUpdateEvent (RiskLayer::OnPosition)
                 ClientContext.GetInstrument(instrumentId).OnGenericTick(tick);
-                // As on the server: any closed state starts the instrument's fills count again in this client's copy
-                if (tick.TickHeader.GenericTickType == Data::GenericTickType::TradingStatus)
-                    _riskLayer.OnTradingStatusUpdate(tick.As<Data::TradingStatusUpdate>());
                 break;
             }
             default:
@@ -315,10 +327,9 @@ public:
         NicTimestamp = trade.TickHeader.NicTimestamp;
         ExchangeTimestamp = trade.TickHeader.ExchangeTimestamp;
 
-        if (Trade)
-            Trade(trade, bytes);
+        ClientContext.GetInstrument(instrumentId).OnTrade(trade, bytes);
 
-        Socket::SharedArrayEntry<Data::MarketByPrice64>& entry = ClientContext.GetMarketByPrice64(instrumentId);
+        Socket::SharedArrayEntry<Data::MarketByPrice64>& entry = ClientContext.GetClientMarketByPrice64(instrumentId);
         alignas(Data::MarketByPrice) uint8_t deltaBuffer[Data::Trade::s_maxSizeOfDelta];
         std::span<uint8_t> deltaSpan(deltaBuffer, static_cast<size_t>(trade.SizeOfDelta()));
 
@@ -337,7 +348,7 @@ public:
     // no level stops here. The instrument then refreshes its quote and fires MarketByPriceDelta with the delta.
     void ApplyMarketByPrice(int32_t instrumentId, std::span<const uint8_t> bytes)
     {
-        Socket::SharedArrayEntry<Data::MarketByPrice64>& entry = ClientContext.GetMarketByPrice64(instrumentId);
+        Socket::SharedArrayEntry<Data::MarketByPrice64>& entry = ClientContext.GetClientMarketByPrice64(instrumentId);
         Data::MarketByPrice64& mbp64 = entry.GetRef();
         const Data::MarketByPrice& mbp = *reinterpret_cast<const Data::MarketByPrice*>(bytes.data());
 
@@ -407,18 +418,19 @@ public:
         orderTarget.OrderHeader.NicTimestamp = Tools::Clock::UtcNow();
         orderTarget.OrderHeader.ExchangeTimestamp = ExchangeTimestamp;
 
+        bool sent = false;
         if (orderTarget.OrderTargetAction == Execution::OrderTargetAction::Create)
-        {
-            bool sent = Create(orderTarget);
-            Targets += sent ? 1ULL : 0ULL;
-            return sent;
-        }
+            sent = Create(orderTarget);
         else
+            sent = Amend(orderTarget);
+        if (sent)
         {
-            bool sent = Amend(orderTarget);
-            Targets += sent ? 1ULL : 0ULL;
-            return sent;
+            Targets += 1ULL;
+            // Strategies count into the server's row; the server never does (see Spec.md "The server owns message efficiency")
+            Data::Instrument& instrument = ClientContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId());
+            ClientContext.GetMessageEfficiency(instrument.ProductGroupId()).GetRef().Send(orderTarget.OrderTargetAction, instrument.IsFrontMonthOutright(), _cmeGetWeightedMessage);
         }
+        return sent;
     }
 
     bool Create(Execution::OrderTarget& orderTarget)
@@ -569,6 +581,9 @@ private:
         ExchangeTimestamp = fill.OrderHeader.ExchangeTimestamp;
         // Every fill on this channel is this strategy's and moves its position; only this client's own orders were reserved here.
         _riskLayer.OnFill(fill, fill.OrderHeader.OrderId.ClientId() == ClientId);
+        // Why not a transfer's: the server moved a position between books, the exchange traded nothing (see Spec.md "Position transfer")
+        if (fill.FillType != Execution::FillType::Transfer)
+            ClientContext.GetMessageEfficiency(ClientContext.GetInstrument(fill.OrderHeader.OrderId.InstrumentId()).ProductGroupId()).GetRef().OnFill(fill.Quantity);
         if (Fill)
             Fill(fill);
     }

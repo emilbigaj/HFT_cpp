@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <glaze/glaze.hpp>
+#include "Json.hpp"
 #include <string>
 
 namespace Tools
@@ -91,6 +92,7 @@ struct alignas(1) StringN
 
 	// Ordering, and with it <, >, <= and >=. Fixed width and zero padded, so the bytes compare in
 	// alphabetical order and a shorter string's padding sorts ahead of any character: "ES" before "ESZ".
+	// C++ only (C# StringN has no ordering): CME's SecDef sorts its definitions by Exchange and Root with it.
 	std::strong_ordering operator<=>(const StringN& other) const
 	{
 		return std::memcmp(Chars, other.Chars, N) <=> 0;
@@ -108,8 +110,7 @@ struct alignas(1) StringN
         using T = StringN<N>;
         using SetMethodPtr = void (T::*)(const std::string&);
         
-        static constexpr decltype(glz::custom<static_cast<SetMethodPtr>(&T::Set), &T::ToString>) value = 
-            glz::custom<static_cast<SetMethodPtr>(&T::Set), &T::ToString>;
+        static constexpr auto value = Tools::JsonCustom<static_cast<SetMethodPtr>(&T::Set), &T::ToString>;
     };
 };
 

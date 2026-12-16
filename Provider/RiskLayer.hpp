@@ -338,6 +338,19 @@ public:
             : _context.IsAlgoReduceOnly(orderId.StrategyId(), orderId.InstrumentId()));
     }
 
+    // A client took a position: its working risk starts from the position it holds, and an algo client's fills count starts again at
+    // each close of the instrument (C# RiskLayer.OnPosition). Why an algo client only: manual fills never count. Startup.
+    void OnPosition(Provider::Position& position, bool isAlgoClient)
+    {
+        // RiskLayer starts from this strategy's own position, every process: the region can outlive one (the GUI maps it).
+        int32_t instrumentId = position.Instrument.InstrumentId;
+        _context.GetWorkingRisk(instrumentId).Write(Execution::WorkingRisk{ .Position = _context.GetPositionHeader(instrumentId).GetReadonlyRef().Quantity });
+
+        // As C#'s event: the instrument raises it only when its status changes (Instrument::OnTradingStatusUpdate)
+        if (isAlgoClient)
+            position.Instrument.TradingStatusUpdateEvent = [this](const Data::TradingStatusUpdate& tradingStatusUpdate) { OnTradingStatusUpdate(tradingStatusUpdate); };
+    }
+
     // An algo client's subscription to each of its instruments' status: as on the server, any closed state starts its fills count again.
     void OnTradingStatusUpdate(const Data::TradingStatusUpdate& tradingStatusUpdate)
     {
@@ -576,10 +589,16 @@ public:
                 ApplyWorstQuantityDelta(orderTarget.OrderHeader.OrderId, orderTarget.OrderProfile.Sign(), worstMagnitudeDelta);
             }
         }
+        // As C#'s catch (Exception): every throw refuses the order, and is printed to stdout
         catch (const std::exception& ex)
         {
             orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ExceptionThrownByRiskLayer));
-            std::cerr << "Exception in RiskLayer: " << ex.what() << std::endl;
+            std::cout << "Exception in RiskLayer: " << ex.what() << std::endl;
+        }
+        catch (...)
+        {
+            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ExceptionThrownByRiskLayer));
+            std::cout << "Exception in RiskLayer: unknown exception" << std::endl;
         }
 
         return orderRejectedReasons.IsEmpty();

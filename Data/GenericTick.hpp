@@ -141,7 +141,8 @@ namespace Data
 	};
 
 	// Databento's stat_flags byte, stored as it comes on every statistic; CME sets it on a settlement (tag 731 SettlPriceType). Bits,
-	// written in JSON as C#'s [Flags] enum is: "None", one name, or the names joined by ", ". A file and wire value: never renumber.
+	// written in JSON as C#'s [Flags] enum is: "None", one name, the names joined by ", ", or the number when a bit has no name. A
+	// file and wire value: never renumber.
 	enum class StatisticFlags : uint8_t
 	{
 		None = 0,
@@ -150,6 +151,14 @@ namespace Data
 		TradingTick = 4,    // rounded to the trading tick where it differs from the clearing tick
 		Intraday = 8,       // an intraday settlement, before the official end-of-day one
 	};
+}
+
+// C#'s [Flags]: JSON and ToString write a combination as "Final, Actual", an unnamed bit as the number
+template <>
+inline constexpr bool Tools::IsFlagsEnum<Data::StatisticFlags> = true;
+
+namespace Data
+{
 
 	// Whether a stock may be sold short now (SEC Rule 201). A file and wire value: never renumber.
 	enum class ShortSaleStatus : uint8_t
@@ -292,49 +301,13 @@ namespace Data
 		bool IsDeleted = false;                                             // @41: the exchange withdrew it
 		uint8_t _reserved[6] = {};                                          // @42..@47
 
-		// The flags as C#'s [Flags] enum prints them: "None", or each set flag's name, lowest bit first, joined by ", "
-		std::string GetStatisticFlagsText() const
-		{
-			uint8_t bits = static_cast<uint8_t>(StatisticFlags);
-			if (bits == 0)
-				return "None";
-			static constexpr std::pair<uint8_t, std::string_view> s_names[] = { { 1, "Final" }, { 2, "Actual" }, { 4, "TradingTick" }, { 8, "Intraday" } };
-			std::string text;
-			for (auto [bit, name] : s_names)
-				if ((bits & bit) != 0)
-					text += (text.empty() ? "" : ", ") + std::string(name);
-			if ((bits & ~0x0F) != 0)   // a bit with no name: .NET prints the whole value as a number
-				return std::to_string(bits);
-			return text;
-		}
-
-		void SetStatisticFlagsText(const std::string& text)
-		{
-			uint8_t bits = 0;
-			size_t start = 0;
-			while (start <= text.size())
-			{
-				size_t end = text.find(',', start);
-				std::string name = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
-				name.erase(0, name.find_first_not_of(' '));
-				name.erase(name.find_last_not_of(' ') + 1);
-				int bit = name == "Final" ? 1 : name == "Actual" ? 2 : name == "TradingTick" ? 4 : name == "Intraday" ? 8 : name == "None" || name.empty() ? 0
-					: std::stoi(name);
-				bits = static_cast<uint8_t>(bits | bit);
-				if (end == std::string::npos)
-					break;
-				start = end + 1;
-			}
-			StatisticFlags = static_cast<Data::StatisticFlags>(bits);
-		}
-
 		struct glaze
 		{
 			using T = StatisticHeader;
 			static constexpr auto value = glz::object(
 				"TickHeader", &T::TickHeader,
 				"TradingDate", &T::TradingDate,
-				"StatisticFlags", glz::custom<&T::SetStatisticFlagsText, &T::GetStatisticFlagsText>,
+				"StatisticFlags", &T::StatisticFlags,
 				"IsDeleted", &T::IsDeleted
 			);
 		};

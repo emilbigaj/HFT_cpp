@@ -229,7 +229,7 @@ namespace Provider
 		int32_t FromStrategyId = -1;    // 0 the ServerStrategy
 		int32_t ToStrategyId = -1;
 		int32_t Quantity = 0;           // the part of the from book's position that moves, signed as that position
-		double Price = std::numeric_limits<double>::quiet_NaN();
+		double Price = Tools::NaN;      // C#'s double.NaN bits (0xFFF8...)
 
 		// The Transfer fill that books quantity to this strategy at the transfer's price; both fills of a transfer share its FillId.
 		Execution::Fill NewTransferFill(int32_t strategyId, int32_t quantity, Tools::Timestamp timestamp) const

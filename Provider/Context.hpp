@@ -49,8 +49,9 @@ public:
 	// Servers/<ClockMode>/, so a simulation never attaches to a live server or the reverse.
 	static inline void ThrowIfInvalidServerName(const std::filesystem::path& serverName)
 	{
+		// As C#'s GetDirectoryPath(""): Path.Combine(DirectoriesPath, "") adds no separator
 		std::string modeStr = Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime";
-		std::filesystem::path validDirectoryPath = RootDirectoryPath / "Servers" / modeStr / "";
+		std::filesystem::path validDirectoryPath = RootDirectoryPath / "Servers" / modeStr;
 		if (!serverName.string().starts_with(validDirectoryPath.string()))
 			throw std::invalid_argument("ServerContext.ThrowIfInvalidServerName(" + serverName.string() + "), serverName is invalid, must start with: " + validDirectoryPath.string());
 	}
@@ -126,13 +127,19 @@ public:
 
 	static std::filesystem::path GetExchangeRateFilePath(const std::filesystem::path& directoryPath, Data::Currency currency)
 	{
-		return directoryPath / "ExchangeRates" / (std::string(magic_enum::enum_name(currency)) + ".exchangerate");
+		return directoryPath / "ExchangeRates" / (Tools::EnumName(currency) + ".exchangerate");
 	}
 
 	// One file per product: every expiry and spread of an exchange's root pays the same fees.
 	static std::filesystem::path GetFeesFilePath(const std::filesystem::path& directoryPath, const std::string& exchange, const std::string& root)
 	{
 		return directoryPath / "Fees" / (exchange + " " + root + ".fees");
+	}
+
+	// A Telegram channel's bot config, JSON {ApiToken, ChatId}; the server's Alert is the only one read today, by C# Logging (C# Context.GetTelegramFilePath)
+	static std::filesystem::path GetTelegramFilePath(const std::filesystem::path& directoryPath, const std::string& channelName)
+	{
+		return directoryPath / "Telegram" / (channelName + ".telegramconfig");
 	}
 
 	static std::filesystem::path GetCoreGroupFilePath(const std::filesystem::path& directoryPath, const std::string& coreGroupName)
@@ -150,8 +157,11 @@ public:
 	static std::filesystem::path GetStrategyDirectoryPath(const std::string& clientName)
 	{
 		std::string modeStr = Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime";
-		// Why the leaf: as C#'s Path.GetFileName, so a full path or a nested name names the same folder on both sides
-		return RootDirectoryPath / "Strategies" / modeStr / std::filesystem::path(clientName).filename();
+		// Why the leaf: as C#'s Path.GetFileName, so a full path or a nested name names the same folder on both sides;
+		// an empty leaf adds no separator, as C#'s Path.Combine(DirectoriesPath, "")
+		std::filesystem::path leaf = std::filesystem::path(clientName).filename();
+		std::filesystem::path directoriesPath = RootDirectoryPath / "Strategies" / modeStr;
+		return leaf.empty() ? directoriesPath : directoriesPath / leaf;
 	}
 
 	const std::filesystem::path FillsDirectoryPath;
@@ -183,10 +193,32 @@ protected:
 	// Per client: its position ids. A position id IS its instrument's id (one position per client and instrument), so a subset of the instruments it reads
 	Socket::SharedArray<Tools::Bitset64> _positionIdsByClientId;
 	Socket::SharedArray<Tools::Bitset64> _clientIdsByInstrumentId;
+	// The server's book, which the server writes and every other process reads; a strategy's own book is in its process (_clientBooks)
 	Socket::SharedArray<Data::MarketByPrice64> _marketsByPrice;
 
-	// execution
+	// Declared, so created, in C#'s order: creation order is each array's id in the Mirror (C# Context.cs)
+	// Per instrument: every strategy's fills summed; its AlgoStatus is the master switch every algo on the instrument checks.
+	Socket::SharedArray<Execution::PositionHeader> _serverPositionHeaders;
+	Socket::SharedArray<Execution::PositionHeader> _localPositionHeaders;
 	Socket::SharedArray<Execution::RiskLimit> _serverRiskLimits;   // per instrument: the firm's limit, every order the server reads
+	// Per strategy and instrument: the strategy's limit, its own RiskLayer's. The server loads and edits every row.
+	Socket::SharedArray<Execution::RiskLimit> _localRiskLimits;
+	// Per strategy and instrument: its waiting request for new limits, strategy 0's for the firm's. The server's CoreGroup thread writes.
+	Socket::SharedArray<Provider::RiskLimitRequest> _riskLimitRequests;
+	// Per instrument: every order on it, written by the server's RiskLayer (the firm's exposure).
+	Socket::SharedArray<Execution::WorkingRisk> _serverWorkingRisks;
+	// Per strategy and instrument: its own orders, written by that strategy's RiskLayer. Under the server's name so the Mirror
+	// copies them to a remote desk.
+	Socket::SharedArray<Execution::WorkingRisk> _localWorkingRisks;
+
+	Socket::SharedArray<Execution::OrderState> _orderStates;
+	Socket::SharedArray<Execution::OrderTarget> _orderTargets;
+	// Per strategy and instrument (P72, P75): the server's CoreGroup thread writes the targets; the strategy's algo writes the states
+	// and its behaviours, the server resetting each row at allocation. C++ has no algo: it creates, resets and writes the targets only.
+	Socket::SharedArray<Execution::PositionOrderTarget> _positionOrderTargets;
+	Socket::SharedArray<Execution::PositionOrderState> _positionOrderStates;
+	Socket::SharedArray<Execution::AlgoState> _algoStates;
+
 	// One row per product group (index == InstrumentState::ProductGroupId): the server claims, loads and ends each
 	// group's day; strategies count into it.
 	Socket::SharedArray<Execution::MessageEfficiency> _messageEfficiency;
@@ -195,33 +227,17 @@ protected:
 	Socket::SharedArray<Execution::RollingRateLimit> _rateLimits;
 	// One row per CoreGroup, server-written from its .coregroup file: the name and the core ids.
 	Socket::SharedArray<Provider::CoreGroup> _coreGroups;
-	Socket::SharedArray<Execution::OrderState> _orderStates;
-	Socket::SharedArray<Execution::OrderTarget> _orderTargets;
-	// Per strategy and instrument (P72, P75): the server's CoreGroup thread writes the targets; the strategy's algo writes the states
-	// and its behaviours, the server resetting each row at allocation. C++ has no algo: it creates, resets and writes the targets only.
-	Socket::SharedArray<Execution::PositionOrderTarget> _positionOrderTargets;
-	Socket::SharedArray<Execution::PositionOrderState> _positionOrderStates;
-	Socket::SharedArray<Execution::AlgoState> _algoStates;
-	
-	// positions
-	Socket::SharedArray<Execution::PositionHeader> _localPositionHeaders;
-
-	// Per instrument: every order on it, written by the server's RiskLayer (the firm's exposure).
-	Socket::SharedArray<Execution::WorkingRisk> _serverWorkingRisks;
-
-	// Per instrument: every strategy's fills summed; its AlgoStatus is the master switch every algo on the instrument checks.
-	Socket::SharedArray<Execution::PositionHeader> _serverPositionHeaders;
-	// Per strategy and instrument: the strategy's limit, its own RiskLayer's. The server loads and edits every row.
-	Socket::SharedArray<Execution::RiskLimit> _localRiskLimits;
-	// Per strategy and instrument: its waiting request for new limits, strategy 0's for the firm's. The server's CoreGroup thread writes.
-	Socket::SharedArray<Provider::RiskLimitRequest> _riskLimitRequests;
-	// Per strategy and instrument: its own orders, written by that strategy's RiskLayer. Under the server's name so the Mirror
-	// copies them to a remote desk.
-	Socket::SharedArray<Execution::WorkingRisk> _localWorkingRisks;
+	// One row per CoreGroup's link; below 0: disconnected. The C# Mirror writes it.
+	Socket::SharedArray<Tools::Duration> _latencies;
 	// Per Currency: dollars for one of its units, server-written at startup.
 	Socket::SharedArray<double> _exchangeRates;
 	// Per TickRuleType: a rule's bands, shared by every instrument on it, server-written at startup.
 	Socket::SharedArray<Data::TickBands> _tickBands;
+
+	// A client's own books, one per instrument id, in this process's memory (C#: a field of each Instrument, see Spec.md
+	// "One feed per process"); empty in a server context, whose instruments read the server's rows.
+	std::unique_ptr<uint8_t[], void(*)(uint8_t*)> _clientBooksMemory{ nullptr, [](uint8_t* p) { ::operator delete[](p, std::align_val_t{ Tools::Memory::CacheLine }); } };
+	std::vector<Socket::SharedArrayEntry<Data::MarketByPrice64>> _clientBooks;
 
 	// The allocation ThrowIfInstrumentIdOutOfRange tests: ServerHeader.InstrumentIds for the server,
 	// InstrumentIdsByClientId[ClientId] for a client (C# overrides it per context). Set by each derived
@@ -237,7 +253,8 @@ protected:
 	Context(const std::filesystem::path& serverName, const std::filesystem::path& directoryPath, Tools::Access serverAccess, Tools::Access clientAccess)
     :
     // First initialiser, ahead of every shared array: a wrong-mode server name throws before anything is opened.
-    ServerName((ThrowIfInvalidServerName(serverName), serverName)),
+    // First initialiser, ahead of every shared array: the banner, then a wrong-mode server name throws before anything is opened (as C#)
+    ServerName((PrintContext(serverName, directoryPath, serverAccess, clientAccess), ThrowIfInvalidServerName(serverName), serverName)),
     LoggingServerName(GetLoggingServerDirectoryPath(ServerName)),
     DirectoryPath(directoryPath),
     ServerAccess(serverAccess),
@@ -255,7 +272,9 @@ protected:
     AuditDirectoryPath(GetAuditDirectoryPath(directoryPath)),
     SeriesDirectoryPath(directoryPath / "Series"),
     WorkspaceDirectoryPath(directoryPath / "Workspaces"),
-    _serverHeaderBox(serverName / "ServerHeader", ServerAccess),
+    // As C#: the folders exist before the server header is opened, even when no server is running yet
+    _serverHeaderBox((CreateDirectories(), serverName / "ServerHeader"), ServerAccess),
+    // Creation order is each array's id in the Mirror (C# Context.cs); keep the declarations above in this order
     _clientSocketHeaders((EnsureConnected(), serverName / "ClientHeaders"), ServerHeader().GetReadonlyRef().ClientIds.Length(), ServerAccess),
     _instrumentHeaders(serverName / "InstrumentHeaders", ServerHeader().GetReadonlyRef().InstrumentsCapacity, ServerAccess),
     _instrumentHeaderIdByInstrumentId(serverName / "InstrumentHeaderIdByInstrumentId", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess),
@@ -263,65 +282,59 @@ protected:
     // Beside the set it is a subset of: a position id is its instrument's id
     _positionIdsByClientId(serverName / "PositionIdsByClientId", ServerHeader().GetReadonlyRef().ClientIds.Length(), ServerAccess),
     _clientIdsByInstrumentId(serverName / "ClientIdsByInstrumentId", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess),
-    _marketsByPrice(directoryPath / "MarketsByPrice", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), (directoryPath == serverName) ? serverAccess : clientAccess),
+    _marketsByPrice(serverName / "MarketsByPrice", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess),
+    // Why every context maps the server's: its AlgoStatus is the master switch each algo checks
+    _serverPositionHeaders(serverName / "ServerPositionHeaders", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess),
+    _localPositionHeaders(serverName / "LocalPositionHeaders", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess, false),
     _serverRiskLimits(serverName / "ServerRiskLimits", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess),
-    // Why writable on both sides: the server claims, loads and ends each group's day; strategies count into it
-    _messageEfficiency(serverName / "MessageEfficiency", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess == Tools::Access::Write ? Tools::Access::Write : ClientAccess),
-    _rateLimits(serverName / "RateLimits", ServerHeader().GetReadonlyRef().CoreGroupIds.Length(), ServerAccess),
-    _coreGroups(serverName / "CoreGroups", ServerHeader().GetReadonlyRef().CoreGroupIds.Length(), ServerAccess),
+    _localRiskLimits(serverName / "LocalRiskLimits", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess, false),
+    _riskLimitRequests(serverName / "RiskLimitRequests", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess, false),
+    _serverWorkingRisks(serverName / "ServerWorkingRisks", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess),
+    // Why writable on both sides: the server seeds each row at allocation, the strategy moves it
+    _localWorkingRisks(serverName / "LocalWorkingRisks", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess == Tools::Access::Write ? Tools::Access::Write : ClientAccess, false),
     _orderStates(serverName / "OrderStates", ServerHeader().GetReadonlyRef().OrdersCapacity(), ServerAccess, false),
     _orderTargets(serverName / "OrderTargets", ServerHeader().GetReadonlyRef().OrdersCapacity(), ClientAccess, false),
     _positionOrderTargets(serverName / "PositionOrderTargets", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess, false),
     // Why writable on both sides: the server resets each row at allocation, the algo moves it
     _positionOrderStates(serverName / "PositionOrderStates", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess == Tools::Access::Write ? Tools::Access::Write : ClientAccess, false),
     _algoStates(serverName / "AlgoStates", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess == Tools::Access::Write ? Tools::Access::Write : ClientAccess, false),
-    _localPositionHeaders(serverName / "LocalPositionHeaders", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess, false),
-    _serverWorkingRisks(serverName / "ServerWorkingRisks", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess),
-    // Why every context: its AlgoStatus is the master switch each algo checks
-    _serverPositionHeaders(serverName / "ServerPositionHeaders", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess),
-    _localRiskLimits(serverName / "LocalRiskLimits", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess, false),
-    _riskLimitRequests(serverName / "RiskLimitRequests", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess, false),
-    // Why writable on both sides: the server seeds each row at allocation, the strategy moves it
-    _localWorkingRisks(serverName / "LocalWorkingRisks", ServerHeader().GetReadonlyRef().LocalPositionsCapacity(), ServerAccess == Tools::Access::Write ? Tools::Access::Write : ClientAccess, false),
+    // Why writable on both sides: the server claims, loads and ends each group's day; strategies count into it
+    _messageEfficiency(serverName / "MessageEfficiency", ServerHeader().GetReadonlyRef().InstrumentIds.Length(), ServerAccess == Tools::Access::Write ? Tools::Access::Write : ClientAccess),
+    _rateLimits(serverName / "RateLimits", ServerHeader().GetReadonlyRef().CoreGroupIds.Length(), ServerAccess),
+    _coreGroups(serverName / "CoreGroups", ServerHeader().GetReadonlyRef().CoreGroupIds.Length(), ServerAccess),
+    _latencies(serverName / "Latency", ServerHeader().GetReadonlyRef().CoreGroupIds.Length(), ServerAccess),
     // Dollars for one unit of each currency, by Currency value. The server loads it at startup; the Mirror copies it to every desk.
     _exchangeRates(serverName / "ExchangeRates", Data::Currencies::s_capacity, ServerAccess),
     // One row per tick rule, by TickRuleType: every instrument on a rule reads its bands here (see Spec.md "Tick bands")
     _tickBands(serverName / "TickBands", Data::TickRule::s_capacity, ServerAccess)
 	{
-        std::cout << Tools::GetTypeName(typeid(*this)) << "(" << serverName << ", " << directoryPath.string() << ", "
-                  << static_cast<int>(serverAccess) << ", " << static_cast<int>(clientAccess) << ")" << std::endl;
-
-        std::filesystem::create_directories(FillsDirectoryPath);
-        std::filesystem::create_directories(PositionsDirectoryPath);
-        std::filesystem::create_directories(AlertsDirectoryPath);
-        std::filesystem::create_directories(RiskLimitsDirectoryPath);
-        std::filesystem::create_directories(MessageEfficiencyDirectoryPath);
-        std::filesystem::create_directories(RateLimitsDirectoryPath);
-        std::filesystem::create_directories(CoreGroupsDirectoryPath);
-        std::filesystem::create_directories(ExchangeRatesDirectoryPath);
-        std::filesystem::create_directories(FeesDirectoryPath);
-        std::filesystem::create_directories(TickRulesDirectoryPath);
-        std::filesystem::create_directories(AuditDirectoryPath);
-        std::filesystem::create_directories(SeriesDirectoryPath);
-        std::filesystem::create_directories(WorkspaceDirectoryPath);
-
 		_instruments.resize(static_cast<size_t>(ServerHeader().GetReadonlyRef().InstrumentIds.Length()));
 		_positions.resize(static_cast<size_t>(ServerHeader().GetReadonlyRef().InstrumentIds.Length()));
+	}
 
-		// A legged header's symbology resolves its legs through sibling headers; hook it up to this
-		// context's header array (matches C# LeggedHeader.GetLegHeader). SET ONCE: std::function
-		// assignment is not atomic, so a context built at runtime (a GUI attaching mid-session)
-		// must not rebind the hook while another thread is calling it. Every context reads the
-		// same server-owned array, so first-writer-wins is as good - and it pins the capture to
-		// the longest-lived context (the first one built).
-		if (!Data::LeggedHeader::GetLegHeader)
-		{
-			Data::LeggedHeader::GetLegHeader = [this](int32_t instrumentHeaderId)
-			{
-				return _instrumentHeaders[instrumentHeaderId].GetReadonlyRef();
-			};
-			_isLegHeaderOwner = true;
-		}
+	// C#'s first line: Console.WriteLine($"{GetType().Name}({serverName}, {directoryPath}, {serverAccess}, {clientAccess})")
+	static void PrintContext(const std::filesystem::path& serverName, const std::filesystem::path& directoryPath, Tools::Access serverAccess, Tools::Access clientAccess)
+	{
+		std::cout << (serverName == directoryPath ? "ServerContext" : "ClientContext") << "(" << serverName.string() << ", " << directoryPath.string() << ", "
+		          << Tools::EnumName(serverAccess) << ", " << Tools::EnumName(clientAccess) << ")" << std::endl;
+	}
+
+	// As C#, in its order: every folder of this context's directory, before the server header is opened
+	void CreateDirectories()
+	{
+		std::filesystem::create_directories(FillsDirectoryPath);
+		std::filesystem::create_directories(PositionsDirectoryPath);
+		std::filesystem::create_directories(RiskLimitsDirectoryPath);
+		std::filesystem::create_directories(MessageEfficiencyDirectoryPath);
+		std::filesystem::create_directories(RateLimitsDirectoryPath);
+		std::filesystem::create_directories(CoreGroupsDirectoryPath);
+		std::filesystem::create_directories(ExchangeRatesDirectoryPath);
+		std::filesystem::create_directories(FeesDirectoryPath);
+		std::filesystem::create_directories(TickRulesDirectoryPath);
+		std::filesystem::create_directories(AlertsDirectoryPath);
+		std::filesystem::create_directories(AuditDirectoryPath);
+		std::filesystem::create_directories(SeriesDirectoryPath);
+		std::filesystem::create_directories(WorkspaceDirectoryPath);
 	}
 
 	void EnsureConnected()
@@ -593,6 +606,30 @@ public:
 		return _marketsByPrice[instrumentId];
 	}
 
+	// The instrument's quote as this context sees it: in a strategy's own context (open for writing, the only one fed) its own
+	// book; in any other (a GUI, the server) the server's book, read in place between two reads of the row's sequence (no copy).
+	// False while there is no quote, or the server's row is unwritten, mid-write or changes under the read (C# Context.TryGetQuote).
+	// Why no spin: a writer that died mid-write leaves the row odd forever; a caller just asks again on its next refresh.
+	bool TryGetQuote(int32_t instrumentId, Data::Quote& quote)
+	{
+		if (ClientAccess == Tools::Access::Write)
+			return GetInstrument(instrumentId).TryGetQuote(quote);
+		Socket::SharedArrayEntry<Data::MarketByPrice64>& marketByPriceEntry = GetMarketByPrice64(instrumentId);
+		uint64_t sequenceBefore = marketByPriceEntry.GetSeq();
+		quote = Data::Quote{};
+		if (sequenceBefore == 0ULL || Socket::Protocol::IsWriteInProgress(sequenceBefore))
+			return false;
+		bool isQuotable = GetInstrument(instrumentId).TryGetQuote(marketByPriceEntry.GetReadonlyRef(), quote);
+		std::atomic_thread_fence(std::memory_order_seq_cst);   // Why: the field reads above must complete before the sequence is read again
+		return isQuotable && marketByPriceEntry.GetSeq() == sequenceBefore;
+	}
+
+	// Per CoreGroup's link, written by the C# Mirror; below 0: disconnected (C# Context.GetLatency)
+	Socket::SharedArrayEntry<Tools::Duration>& GetLatency(int32_t coreGroupId)
+	{
+		return _latencies[coreGroupId];
+	}
+
 	// Common shared memory accessors
 	Socket::SharedArrayEntry<Data::InstrumentHeader>& GetInstrumentHeader(int32_t instrumentHeaderId)
 	{
@@ -711,7 +748,8 @@ protected:
 		const Data::InstrumentDefinition definition = instrumentHeaderEntry.GetReadonlyRef().Definition;
 		Socket::SharedArrayEntry<double>& exchangeRateEntry = GetExchangeRate(definition.Currency);
 
-		Socket::SharedArrayEntry<Data::MarketByPrice64>& mbpEntry = _marketsByPrice[instrumentId];
+		// A client's instrument holds its own book (C#: a field of the Instrument); a server's reads the server's row
+		Socket::SharedArrayEntry<Data::MarketByPrice64>& mbpEntry = _clientBooks.empty() ? _marketsByPrice[instrumentId] : _clientBooks.at(static_cast<size_t>(instrumentId));
 		std::unique_ptr<Data::Instrument> instrument = nullptr;
 
 		switch (definition.InstrumentType)
@@ -825,12 +863,19 @@ public:
 	{
 		_instrumentIds = &ServerHeader().GetReadonlyRef().InstrumentIds;
 
+		// As C# (GetLegHeader ??= ...): a ServerContext installs the lookup, as it lives as long as its process; it reads through
+		// the seqlock and throws on an empty row. SET ONCE: std::function assignment is not atomic.
+		if (!Data::LeggedHeader::GetLegHeader)
+		{
+			Data::LeggedHeader::GetLegHeader = [this](int32_t instrumentHeaderId)
+			{
+				return GetInstrumentHeader(instrumentHeaderId).Read();
+			};
+			_isLegHeaderOwner = true;
+		}
+
 		std::filesystem::create_directories(ClientsDirectoryPath);
 		std::filesystem::create_directories(InstrumentsDirectoryPath);
-
-		int32_t cliCapacity = ServerHeader().GetReadonlyRef().ClientIds.Length();
-		if (cliCapacity > 64)
-			throw std::runtime_error(std::string(typeid(*this).name()) + ".ServerContext(), ClientsCapacity (" + std::to_string(cliCapacity) + ") must be less than or equal to 64.");
 
 		// Write mode: the server names its CoreGroups in files, one static JSON CoreGroup each, and each group's rate
 		// limit follows by name from its .ratelimit file, static JSON too; Max in simulation and Min in realtime without one, like .risklimit.
@@ -845,8 +890,7 @@ public:
 
 				Provider::CoreGroup coreGroup = Tools::Json::Deserialize<Provider::CoreGroup>(Tools::ReadAllText(entry.path()));
 				int32_t coreGroupId = coreGroup.CoreGroupId;
-				// Out-of-range folds into the same throw: C#'s indexer is bounds-checked, Bitset64's shift is not.
-				if (coreGroupId < 0 || coreGroupId >= serverHeader.CoreGroupIds.Length() || !serverHeader.CoreGroupIds[coreGroupId])
+				if (!serverHeader.CoreGroupIds[coreGroupId])
 					throw std::runtime_error(std::string(typeid(*this).name()) + "(" + ServerName.string() + "), " + entry.path().string() + ": CoreGroupId " + std::to_string(coreGroupId) + " is not set in ServerHeader.CoreGroupIds");
 				_coreGroups[coreGroupId].Write(coreGroup);
 
@@ -871,7 +915,7 @@ public:
 					continue;
 				Data::Currency currency = Data::Currencies::FromString(entry.path().stem().string());
 				std::optional<std::string> exchangeRateLine = Tools::ReadLastLine(entry.path().string());
-				double usdRate = exchangeRateLine ? Tools::Json::Deserialize<Data::ExchangeRate>(exchangeRateLine.value()).UsdRate : std::numeric_limits<double>::quiet_NaN();
+				double usdRate = exchangeRateLine ? Tools::Json::Deserialize<Data::ExchangeRate>(exchangeRateLine.value()).UsdRate : Tools::NaN;
 				ThrowIfExchangeRateIsNotValid(currency, usdRate);
 				_exchangeRates[static_cast<int32_t>(currency)].Write(usdRate);
 			}
@@ -893,8 +937,8 @@ public:
 	{
 		// Why not <= 0: every comparison against NaN is false, so a missing rate would walk straight past that test
 		if (!(usdRate > 0))
-			throw std::runtime_error("ServerContext::ThrowIfExchangeRateIsNotValid(" + std::string(magic_enum::enum_name(currency)) + "): rate is " + std::to_string(usdRate)
-				+ ", must be greater than 0; add " + std::string(magic_enum::enum_name(currency)) + ".exchangerate to the server's ExchangeRates folder and restart.");
+			throw std::runtime_error("ServerContext::ThrowIfExchangeRateIsNotValid(" + Tools::EnumName(currency) + "): rate is " + std::to_string(usdRate)
+				+ ", must be greater than 0; add " + Tools::EnumName(currency) + ".exchangerate to the server's ExchangeRates folder and restart.");
 	}
 
 	// What the server can price: a point value above 0 for every traded type (0 means whoever built its header did not stamp it), and
@@ -913,14 +957,15 @@ public:
 
 	static inline std::filesystem::path DirectoriesPath()
 	{
-		return RootDirectoryPath / "Servers";
+		return RootDirectoryPath / "Servers" / (Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime");
 	}
 
 	static inline std::filesystem::path GetDirectoryPath(const std::string& serverName)
 	{
-		std::string modeStr = Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime";
-		// Why the leaf: as C#'s Path.GetFileName, so a full path or a nested name names the same folder on both sides
-		return DirectoriesPath() / modeStr / std::filesystem::path(serverName).filename();
+		// Why the leaf: as C#'s Path.GetFileName, so a full path or a nested name names the same folder on both sides;
+		// an empty leaf adds no separator, as C#'s Path.Combine(DirectoriesPath, "")
+		std::filesystem::path leaf = std::filesystem::path(serverName).filename();
+		return leaf.empty() ? DirectoriesPath() : DirectoriesPath() / leaf;
 	}
 
 	// The ServerStrategy's directory: the Strategies tree under the server's leaf name. Strategy 0 has no
@@ -1126,7 +1171,7 @@ public:
 		}
 
 		if (serverHeader.InstrumentIds.IsFull())
-			throw std::runtime_error(std::string(typeid(*this).name()) + ".AllocateInstrument(" + std::to_string(instrumentHeaderId) + "), InstrumentIds is Full.");
+			throw std::runtime_error(std::string(typeid(*this).name()) + ".AllocateInstrument(" + std::to_string(instrumentHeaderId) + "), InstrumentIds is Full. InstrumentIds.Length: " + std::to_string(serverHeader.InstrumentIds.Length()));
 		// The server refuses an instrument it cannot price. Why before the lock: a throw past AcquireLock leaves the ServerHeader row odd for every reader
 		ThrowIfExchangeRateIsNotValid(instrumentHeader.Definition.Currency, GetExchangeRate(instrumentHeader.Definition.Currency).GetReadonlyRef());
 		ThrowIfNotPriceable(instrumentHeader);
@@ -1282,21 +1327,54 @@ public:
 	std::string ClientName;
 	const int32_t ClientId;
 
+	// As C#, in its order: the name checks, then the id lookup
 	ClientContext(const std::filesystem::path& clientName, const std::filesystem::path& serverName, Tools::Access access) 
-        : Context(serverName.string(), clientName, Tools::Access::Read, access), ClientId(GetClientIdFromMap(clientName.string()))
+        : Context(serverName.string(), clientName, Tools::Access::Read, access),
+          ClientName((ThrowIfInvalidNames(clientName, serverName), clientName.string())),
+          ClientId(GetClientIdFromMap(ClientName))
 	{
 		_instrumentIds = &_instrumentIdsByClientId[ClientId].GetReadonlyRef();
+		AllocateClientBooks();
+	}
 
+	// A client's own book for an instrument, in this process (C#: Instrument.MarketByPrice); GetMarketByPrice64 is the server's
+	Socket::SharedArrayEntry<Data::MarketByPrice64>& GetClientMarketByPrice64(int32_t instrumentId)
+	{
+		ThrowIfInstrumentIdOutOfRange(instrumentId);
+		return _clientBooks.at(static_cast<size_t>(instrumentId));
+	}
+
+private:
+	static void ThrowIfInvalidNames(const std::filesystem::path& clientName, const std::filesystem::path& serverName)
+	{
 		if (clientName.string().find(serverName.string()) != std::string::npos)
 			ServerContext::ThrowIfInvalidServerName(clientName);
 		else
 			ThrowIfInvalidClientName(clientName);
 
-		if (clientName.empty())
-			throw std::invalid_argument(std::string(typeid(*this).name()) + ".ClientContext(), Client name must be non-empty.");
-
-		ClientName = clientName.string();
+		// As C#'s string.IsNullOrWhiteSpace
+		if (clientName.string().find_first_not_of(" \t\n\v\f\r") == std::string::npos)
+			throw std::invalid_argument("Provider.ClientContext.ClientContext(), Client name must be non-empty.");
 	}
+
+	// One framed row per instrument id, in private memory: what C# keeps as a field of each Instrument
+	void AllocateClientBooks()
+	{
+		const int32_t capacity = ServerHeader().GetReadonlyRef().InstrumentIds.Length();
+		const int32_t entryLength = Socket::Protocol::GetAlignedEntryLength(static_cast<int32_t>(sizeof(Data::MarketByPrice64)));
+		const size_t total = static_cast<size_t>(entryLength) * static_cast<size_t>(capacity);
+		_clientBooksMemory.reset(static_cast<uint8_t*>(::operator new[](total, std::align_val_t{ Tools::Memory::CacheLine })));
+		std::memset(_clientBooksMemory.get(), 0, total);
+		_clientBooks.reserve(static_cast<size_t>(capacity));
+		for (int32_t index = 0; index < capacity; index++)
+		{
+			uint8_t* entryPtr = _clientBooksMemory.get() + static_cast<size_t>(index) * static_cast<size_t>(entryLength);
+			Socket::Protocol::Stamp(reinterpret_cast<Socket::Protocol::Header64*>(entryPtr), static_cast<int32_t>(sizeof(Data::MarketByPrice64)));
+			_clientBooks.emplace_back(entryPtr, Tools::Access::Write);
+		}
+	}
+
+public:
 
 	static inline void ThrowIfInvalidClientName(const std::filesystem::path& clientName)
 	{
@@ -1307,7 +1385,7 @@ public:
 
 	static inline std::filesystem::path DirectoriesPath()
 	{
-		return RootDirectoryPath / "Strategies";
+		return RootDirectoryPath / "Strategies" / (Tools::Clock::Mode() == Tools::ClockMode::Simulation ? "Simulation" : "Realtime");
 	}
 
 	static inline std::filesystem::path GetDirectoryPath(const std::string& clientName)
@@ -1438,7 +1516,7 @@ inline void Context::CreatePosition(Data::Instrument& instrument)
 inline Profit Position::GetProfit()
 {
 	if (_headerEntry.IsEmpty())
-		return Profit(Tools::Clock::UtcNow(), std::nan(""), std::nan(""), 0.0, 0, std::nan(""), std::nan(""));
+		return Profit(Tools::Clock::UtcNow(), Tools::NaN, Tools::NaN, 0.0, 0, Tools::NaN, Tools::NaN);
 
 	Execution::PositionHeader positionHeader = _headerEntry.Read();
 	Data::Quote quote
@@ -1449,92 +1527,85 @@ inline Profit Position::GetProfit()
 	};
 
 	// No quote (the instrument is not Open, or a side is empty) marks at NaN, which GetProfit turns into 0 for a flat row: nothing to revalue.
-	double midPrice = Instrument.TryGetQuote(quote) ? quote.MidPrice() : std::nan("");
+	double midPrice = _context.TryGetQuote(Instrument.InstrumentId, quote) ? quote.MidPrice() : Tools::NaN;
 	double floating = Instrument.GetProfit(positionHeader.AvgPrice, midPrice, positionHeader.Quantity);
 	return Profit(Tools::Clock::UtcNow(), floating + positionHeader.RealizedProfit, floating, positionHeader.RealizedProfit, positionHeader.Quantity, positionHeader.AvgPrice, midPrice);
 }
 
 inline bool Position::TryGetQuote(Data::Quote& quote)
 {
-	Data::MarketByPrice64 mbp = Instrument.MarketByPriceCopy();
-	Tools::Bitset64 isOrderActive = _isOrderActive;
-
-	while (!isOrderActive.IsEmpty())
+	// Step 1: no quote while the instrument is not open, and none held across a close
+	const Data::MarketByPrice64& marketByPrice = Instrument.MarketByPriceRef();
+	if (Instrument.Header().State.TradingStatus != Data::TradingStatus::Open)
 	{
-		int32_t localOrderIndex = 0;
-		isOrderActive.TryPopLowest(localOrderIndex);
-
-		Socket::SharedArrayEntry<Execution::OrderState>& stateEntry = _context.GetOrderState(GetOrderId(localOrderIndex));
-
-		int32_t ticks = 0;
-		int32_t working = 0;
-		Data::Side side = Data::Side::Buy;
-
-		uint64_t seq0 = 0;
-		uint64_t seq1 = 0;
-
-		while(true)
-		{
-			seq0 = stateEntry.GetSeq();
-			if (Socket::Protocol::IsWriteInProgress(seq0))
-			{
-				_mm_pause();
-				continue;
-			}
-
-			const Execution::OrderState& state = stateEntry.GetReadonlyRef();
-
-			if (state.OrderStateStatus == Execution::OrderStateStatus::Done)
-            {
-                seq1 = stateEntry.GetSeq();
-                if (seq0 != seq1) continue;
-				goto NextOrder;
-            }
-
-			ticks = state.OrderProfile.Ticks;
-			side = state.OrderProfile.Side();
-			working = std::abs(state.OrderProfile.Quantity - state.QuantityFilled);
-
-			seq1 = stateEntry.GetSeq();
-			if (seq0 == seq1) break;
-		}
-
-		{
-			int32_t dummyDelta;
-			if (side == Data::Side::Buy)
-			{
-				int32_t total = mbp.Bids.GetQuantity(ticks);
-				int32_t quantity = std::max(total - working, 0);
-				mbp.Bids.TrySetQuantity(ticks, quantity, dummyDelta);
-			}
-			else
-			{
-				int32_t total = mbp.Asks.GetQuantity(ticks);
-				int32_t quantity = std::max(total - working, 0);
-				mbp.Asks.TrySetQuantity(ticks, quantity, dummyDelta);
-			}
-		}
-	NextOrder:;
-	}
-
-	if (Instrument.Header().State.TradingStatus != Data::TradingStatus::Open || mbp.BidsCount() == 0 || mbp.AsksCount() == 0)
-	{
-		quote = Data::Quote
-		{
-			.TickSize = Instrument.TickSize(),
-			.Bid = Data::Level { .Ticks = 0, .Quantity = 0 },
-			.Ask = Data::Level { .Ticks = 0, .Quantity = 0 }
-		};
+		_isReconciledQuoteValid = false;
+		quote = Data::Quote{};
 		return false;
 	}
 
-	quote = Data::Quote
+	// Step 2: our resting levels per side, while the book shows every order's latest state
+	bool isBookCaughtUp = true;
+	Tools::Bitset64 isOrderActive = _isOrderActive;
+	std::array<Data::Level, 64> userBids;
+	std::array<Data::Level, 64> userAsks;
+	size_t userBidsCount = 0;
+	size_t userAsksCount = 0;
+	while (isBookCaughtUp && !isOrderActive.IsEmpty())
 	{
-		.TickSize = Instrument.TickSize(),
-		.Bid = mbp.BestBid(),
-		.Ask = mbp.BestAsk()
-	};
-	return true;
+		int32_t localOrderIndex = 0;
+		isOrderActive.TryPopLowest(localOrderIndex);
+		Data::Side side = Data::Side::Buy;
+		Data::Level level{};
+		isBookCaughtUp = TryGetActiveLevel(localOrderIndex, marketByPrice.ExchangeTimestamp, side, level);
+		if (level.Quantity == 0)
+			continue;
+		if (side == Data::Side::Buy)
+			userBids[userBidsCount++] = level;
+		else
+			userAsks[userAsksCount++] = level;
+	}
+
+	// Step 3: a caught-up book gives a fresh quote; otherwise hold the last one
+	if (isBookCaughtUp)
+	{
+		Data::Level bestBid{};
+		Data::Level bestAsk{};
+		bool hasBestBid = marketByPrice.Bids.TryGetBestLevelExcluding(std::span<const Data::Level>(userBids.data(), userBidsCount), bestBid);
+		bool hasBestAsk = marketByPrice.Asks.TryGetBestLevelExcluding(std::span<const Data::Level>(userAsks.data(), userAsksCount), bestAsk);
+		_isReconciledQuoteValid = hasBestBid && hasBestAsk;
+		_reconciledQuote = _isReconciledQuoteValid ? Data::Quote{ .TickSize = Instrument.TickSize(), .Bid = bestBid, .Ask = bestAsk } : Data::Quote{};
+	}
+	quote = _reconciledQuote;
+	return _isReconciledQuoteValid;
+}
+
+inline bool Position::TryGetActiveLevel(int32_t localOrderIndex, Tools::Timestamp bookExchangeTimestamp, Data::Side& side, Data::Level& level)
+{
+	// Step 1: an IOC never rests
+	Execution::OrderId orderId = GetOrderId(localOrderIndex);
+	const Execution::OrderTarget& target = _context.GetOrderTarget(orderId).GetReadonlyRef();
+	side = target.OrderProfile.Side();
+	level = Data::Level{};
+	if (target.TimeInForce == Execution::TimeInForce::ImmediateOrCancel)
+		return true;
+
+	// Step 2: read the state under its seqlock and compare its exchange time with the book's
+	Socket::SharedArrayEntry<Execution::OrderState>& stateEntry = _context.GetOrderState(orderId);
+	const Execution::OrderState& state = stateEntry.GetReadonlyRef();
+	while (true)
+	{
+		uint64_t seq0 = stateEntry.GetSeq();
+		if (Socket::Protocol::IsWriteInProgress(seq0))
+		{
+			_mm_pause();
+			continue;
+		}
+		bool isStateInBook = target.IsConfirmedBy(state) && state.OrderHeader.ExchangeTimestamp <= bookExchangeTimestamp;
+		bool isDone = state.OrderStateStatus == Execution::OrderStateStatus::Done;
+		level = isDone ? Data::Level{} : Data::Level{ .Ticks = state.OrderProfile.Ticks, .Quantity = std::abs(state.WorkingQuantity()) };
+		if (seq0 == stateEntry.GetSeq())
+			return isStateInBook;
+	}
 }
 
 }
