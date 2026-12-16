@@ -11,6 +11,8 @@
 
 namespace Socket
 {
+	// Window into a shared memory region. Holds only a pointer + length; the underlying mapping is owned by Tools::Memory and lives
+	// for the life of the parent SharedMemory.
 	struct SharedMemoryView
 	{
 	private:
@@ -38,6 +40,8 @@ namespace Socket
 
 		void Dispose()
 		{
+			// The underlying mapping is owned by Tools::Memory (via SharedMemory). Disposing a view doesn't free anything, only
+			// marks it logically unusable.
 			if (_isDisposed) return;
 			_isDisposed = true;
 		}

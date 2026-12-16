@@ -137,8 +137,8 @@ public:
           _riskLayer(ClientContext, Execution::OrderRejectedSource::Client)
     {
         _instrumentData.resize(static_cast<size_t>(ClientContext.ServerHeader().GetReadonlyRef().InstrumentIds.Length()));
-        ExchangeTimestamp = Tools::Clock::UtcNow();
-        NicTimestamp = Tools::Clock::UtcNow();
+        ExchangeTimestamp = Tools::Clock::Now();
+        NicTimestamp = Tools::Clock::Now();
 
         // The server admitted this process only once every previous order was Done (Server::IsClientReady): skip what is queued for them.
         _socket.Recover();
@@ -470,7 +470,7 @@ public:
     bool OnOrderTarget(Execution::OrderTarget& orderTarget)
     {
         orderTarget.TriggerTimestamp = NicTimestamp;
-        orderTarget.OrderHeader.NicTimestamp = Tools::Clock::UtcNow();
+        orderTarget.OrderHeader.NicTimestamp = Tools::Clock::Now();
         orderTarget.OrderHeader.ExchangeTimestamp = ExchangeTimestamp;
 
         bool sent = false;

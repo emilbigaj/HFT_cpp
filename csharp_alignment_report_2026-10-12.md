@@ -1560,3 +1560,20 @@ cases); CME's default and test targets build in a scratch copy.
 - **`Tools/Telegram.hpp`, as C# `547bd50`:** a delivery failure with no Logger is printed to the console ("<Type>: <what>"),
   where it was dropped. A Logger that throws also falls back to the console.
 - **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME builds in a scratch copy.
+
+## 49. 2026-12-16: the audit's last C++ items (MEM-6, MEM-7, S-SM-C1, Clock C1); FillType alias dropped; J4 recorded
+
+- **MEM-6, `Tools/Memory.hpp`:** the orphan sweep skips directories, and only directories, as C#'s `Directory.EnumerateFiles`
+  (d_type, or stat when the file system reports DT_UNKNOWN). A directory named `HFT_*` no longer gets a lock file.
+- **MEM-7:** `AlignLength` is `AlignLengthForPage`; the descriptor is the private `_backingFileDescriptor`; the constants are in
+  C#'s order.
+- **S-SM-C1, `Socket/SharedMemory.hpp`:** C#'s class and Dispose comments on `SharedMemoryView`.
+- **Clock C1:** `Clock::UtcNow()` is `Clock::Now()`, as C#'s `Clock.Now`, so it is no longer confused with
+  `Timestamp::UtcNow()`, the wall clock. CME never called it.
+- **`Execution/Order.hpp`:** the `Execution::FillType` alias is gone; CME uses `Data::FillType`.
+- **J4, recorded difference:** C++ `OmitEmpty` leaves out an empty string where C# leaves out only null. The output differs only
+  for a C# member holding "", which no alert sets.
+- **C# confirmed (HFT_csharp, 40 runs on .NET 10):** C# has no exit status race. .NET's CancelKeyPress never lets Main's return
+  beat the re-raise. The exit status 1 seen early on 2026-12-16 came from a stalled process that had to be killed.
+- **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass; CME's default and test targets build in a
+  scratch copy.

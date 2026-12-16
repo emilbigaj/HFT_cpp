@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## The audit's last C++ items; Clock::UtcNow is Clock::Now (report 2026-10-12 §49)
+
+- `Tools/Memory.hpp`: the orphan sweep skips directories; names and constant order as C#.
+- `Tools/Clock.hpp`: `Clock::UtcNow()` renamed `Clock::Now()`, as C#.
+- `Execution/Order.hpp`: the `Execution::FillType` alias is gone.
+- **Breaks:** code calling `Tools::Clock::UtcNow()` or `Execution::FillType`; CME calls neither.
+
+---
+
 ## A Ctrl+C stop always exits 130; Telegram failures go to the console (report 2026-10-12 §48)
 
 - `Tools/Application.hpp`: after a signal-started exit chain, a later `OnExit` caller never returns, so the signal thread alone

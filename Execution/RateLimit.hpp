@@ -67,7 +67,7 @@ namespace Execution
 
 		bool IsRegularTradingHours() const
 		{
-			return Tools::Clock::IsRunning() && RegularTradingHours.Contains(Tools::Clock::UtcNow());
+			return Tools::Clock::IsRunning() && RegularTradingHours.Contains(Tools::Clock::Now());
 		}
 
 		// The MEP's weight, and in emtWeightedMessage the EMT's (Excessive Messaging Threshold's): a new order 0, a cancel 3, an

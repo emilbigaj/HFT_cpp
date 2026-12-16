@@ -87,7 +87,7 @@ static bool TestClock()
         reset();
         Clock::SetBegin(begin);
         Clock::SetEnd(begin + second * 10);
-        if (Clock::UtcNow() != begin)
+        if (Clock::Now() != begin)
             return fail("SetBegin did not move UtcNow");
 
         auto add = [&](const std::string& name, Timestamp at)
@@ -95,7 +95,7 @@ static bool TestClock()
             Clock::AddReminder(Reminder(at, [&, name](Timestamp timestamp)
             {
                 fired.push_back(name);
-                if (Clock::UtcNow() != timestamp)
+                if (Clock::Now() != timestamp)
                     fired.push_back("UtcNow mismatch at " + name);
             }, name));
         };
@@ -120,7 +120,7 @@ static bool TestClock()
             return fail("Started/Stopped count " + std::to_string(started) + "/" + std::to_string(stopped));
         if (tickTocks != std::vector<Timestamp>{ begin + second, begin + second * 2, begin + second * 10 })
             return fail("TickTock sequence");
-        if (Clock::IsRunning() || Clock::UtcNow() != begin + second * 10 || Clock::RemindersQueued() != 0)
+        if (Clock::IsRunning() || Clock::Now() != begin + second * 10 || Clock::RemindersQueued() != 0)
             return fail("state after simulation");
     }
 
@@ -283,7 +283,7 @@ static bool TestClock()
     {
         Clock::SetMode(ClockMode::Realtime);
         Timestamp before = Timestamp::UtcNow();
-        Timestamp now = Clock::UtcNow();
+        Timestamp now = Clock::Now();
         Timestamp after = Timestamp::UtcNow();
         Clock::SetMode(ClockMode::Simulation);
         if (now < before || now > after)
@@ -304,7 +304,7 @@ static bool TestClock()
 
         if (fired != std::vector<std::string>{ "stop", "next" } || !Clock::IsStopping() || Clock::IsRunning())
             return fail("Stop() from a callback did not end Start()");
-        if (Clock::UtcNow() != begin + second * 2 || Clock::RemindersQueued() != 1 || started != 1 || stopped != 1)
+        if (Clock::Now() != begin + second * 2 || Clock::RemindersQueued() != 1 || started != 1 || stopped != 1)
             return fail("state after Stop()");
     }
 

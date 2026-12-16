@@ -63,16 +63,15 @@ namespace Tools
 		// App-owned tag on every NAMED file we create — region files (HFT_<name>) and lock
 		// files (HFT_Lock_<name>) — so a startup sweep can tell our segments apart from any
 		// other process's in /dev/shm or /dev/hugepages. Anonymous mappings have no file.
-		static constexpr std::string_view Namespace = "HFT_";
-		static constexpr std::string_view LockInfix = "Lock_";
-
 		static constexpr int32_t HugePageLength = 2 * 1024 * 1024;   // default x86 huge page
 		static constexpr int32_t SmallPageLength = 4 * 1024;
 		static constexpr int32_t CacheLine = 64;
+		static constexpr std::string_view Namespace = "HFT_";
+		static constexpr std::string_view LockInfix = "Lock_";
 
 		// Rounds `length` up to a multiple of `alignment` (which must be a power of two). The
 		// single rounding primitive reused by ByteQueue, Protocol, and the factories below.
-		// In int64, as C#'s long. Callers that accept arbitrary lengths (AlignLength) guard the upper bound once, on their cold
+		// In int64, as C#'s long. Callers that accept arbitrary lengths (AlignLengthForPage) guard the upper bound once, on their cold
 		// path, so the add can't overflow.
 		[[nodiscard]] ALWAYS_INLINE static int64_t GetAlignedLength(int64_t length, int32_t alignment)
 		{
@@ -80,7 +79,7 @@ namespace Tools
 		}
 
 	private:
-		int32_t FileDescriptor;   // -1 for anonymous; holds the LOCK_SH of a named region (C#'s _backingFs)
+		int32_t _backingFileDescriptor;   // -1 for anonymous; holds the LOCK_SH of a named region (C#'s _backingFs)
 
 	public:
 		uint8_t* Ptr;
@@ -91,7 +90,7 @@ namespace Tools
 		std::string Path;   // full path, e.g. /dev/hugepages/HFT_<name>; empty if anonymous
 		std::string Name;   // sanitised logical name; keys the MutexFlock (HFT_Lock_<Name>)
 
-		Memory() : FileDescriptor(-1), Ptr(nullptr), Length(0), Huge(false) {}
+		Memory() : _backingFileDescriptor(-1), Ptr(nullptr), Length(0), Huge(false) {}
 
 		// ---- factories ----
 
@@ -99,7 +98,7 @@ namespace Tools
 		{
 			EnsureMLocked();
 			bool useHugePages = length >= HugePageLength;
-			length = AlignLength(length, useHugePages);
+			length = AlignLengthForPage(length, useHugePages);
 
 			int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE;
 			if (useHugePages) flags |= MAP_HUGETLB;
@@ -127,7 +126,7 @@ namespace Tools
 
 			EnsureMLocked();
 			bool useHugePages = length >= HugePageLength;
-			length = AlignLength(length, useHugePages);
+			length = AlignLengthForPage(length, useHugePages);
 
 			std::string fileName = std::string(Namespace) + lockName;
 			std::string fullPath = std::string(useHugePages ? "/dev/hugepages/" : "/dev/shm/") + fileName;
@@ -192,7 +191,7 @@ namespace Tools
 			}
 
 			Memory memory;
-			memory.FileDescriptor = fileDescriptor;
+			memory._backingFileDescriptor = fileDescriptor;
 			memory.Ptr = static_cast<uint8_t*>(ptr);
 			memory.Length = length;
 			memory.Huge = useHugePages;
@@ -236,7 +235,7 @@ namespace Tools
 		// never does, because the inode keeps the pages pinned).
 		void Dispose()
 		{
-			if (Ptr == nullptr && FileDescriptor == -1 && Path.empty())
+			if (Ptr == nullptr && _backingFileDescriptor == -1 && Path.empty())
 				return;
 
 			// Grab identity locally and blank the members so a second Dispose() is a no-op.
@@ -250,8 +249,8 @@ namespace Tools
 			// descriptions independently even within one process, so our own LOCK_SH would
 			// otherwise block our own exclusive probe.
 			if (Ptr && Ptr != MAP_FAILED) munmap(Ptr, static_cast<size_t>(Length));
-			if (FileDescriptor != -1) close(FileDescriptor);
-			Ptr = nullptr; FileDescriptor = -1; Length = 0;
+			if (_backingFileDescriptor != -1) close(_backingFileDescriptor);
+			Ptr = nullptr; _backingFileDescriptor = -1; Length = 0;
 
 			if (path.empty()) return;   // anonymous -> nothing to reclaim
 
@@ -274,10 +273,10 @@ namespace Tools
 		Memory& operator=(const Memory&) = delete;
 
 		Memory(Memory&& other) noexcept
-			: FileDescriptor(other.FileDescriptor), Ptr(other.Ptr), Length(other.Length), Huge(other.Huge),
+			: _backingFileDescriptor(other._backingFileDescriptor), Ptr(other.Ptr), Length(other.Length), Huge(other.Huge),
 			  Path(std::move(other.Path)), Name(std::move(other.Name))
 		{
-			other.FileDescriptor = -1;
+			other._backingFileDescriptor = -1;
 			other.Ptr = nullptr;
 			other.Length = 0;
 			other.Huge = false;
@@ -290,13 +289,13 @@ namespace Tools
 			if (this != &other)
 			{
 				Dispose();
-				FileDescriptor = other.FileDescriptor;
+				_backingFileDescriptor = other._backingFileDescriptor;
 				Ptr = other.Ptr;
 				Length = other.Length;
 				Huge = other.Huge;
 				Path = std::move(other.Path);
 				Name = std::move(other.Name);
-				other.FileDescriptor = -1;
+				other._backingFileDescriptor = -1;
 				other.Ptr = nullptr;
 				other.Length = 0;
 				other.Huge = false;
@@ -362,7 +361,7 @@ namespace Tools
 		// C#'s AlignLengthForPage. Cold path (region allocation): validate the caller-supplied length here — once —
 		// so the rounded result always fits int64 and GetAlignedLength stays branchless.
 		// Huge regions round to a whole 2 MB page, small regions to a cache line.
-		static int64_t AlignLength(int64_t length, bool useHugePages)
+		static int64_t AlignLengthForPage(int64_t length, bool useHugePages)
 		{
 			int32_t alignment = useHugePages ? HugePageLength : CacheLine;
 			if (length <= 0 || length > INT64_MAX - alignment)
@@ -373,6 +372,14 @@ namespace Tools
 		// Sweep one directory: probe-and-unlink every orphan whose name matches `prefix`.
 		// Skips the lock files (HFT_Lock_*) — they must never be unlinked out from under a
 		// live region's lock.
+		static bool IsDirectory(const std::string& directory, const struct dirent& entry)
+		{
+			if (entry.d_type != DT_UNKNOWN)
+				return entry.d_type == DT_DIR;
+			struct stat status{};
+			return stat((directory + "/" + entry.d_name).c_str(), &status) == 0 && S_ISDIR(status.st_mode);
+		}
+
 		static void ReclaimOrphansIn(const std::string& directory, std::string_view prefix)
 		{
 			DIR* directoryStream = opendir(directory.c_str());
@@ -387,6 +394,7 @@ namespace Tools
 			{
 				std::string fileName = entry->d_name;
 				if (fileName == "." || fileName == "..") continue;
+				if (IsDirectory(directory, *entry)) continue;                     // as C#'s Directory.EnumerateFiles, which skips only directories
 				if (fileName.rfind(lockPrefix, 0) == 0) continue;                 // never our own locks
 				if (!prefixString.empty() && fileName.rfind(prefixString, 0) != 0) continue;
 				if (fileName.rfind(namespacePrefix, 0) != 0) continue;            // only HFT_ region files

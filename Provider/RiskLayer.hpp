@@ -133,7 +133,7 @@ public:
     // The reason a session refusal of this instrument carries: in flight within the window of its last status change, else NotInSession.
     ALWAYS_INLINE static Execution::OrderRejectedReason GetNotInSessionReason(const Data::InstrumentHeader& instrumentHeader)
     {
-        bool isWithinWindow = Tools::Clock::UtcNow() - instrumentHeader.State.TradingStatusTimestamp <= NotInSessionInFlightWindow;
+        bool isWithinWindow = Tools::Clock::Now() - instrumentHeader.State.TradingStatusTimestamp <= NotInSessionInFlightWindow;
         return isWithinWindow ? Execution::OrderRejectedReason::NotInSessionInFlight : Execution::OrderRejectedReason::NotInSession;
     }
 
@@ -527,9 +527,9 @@ public:
                 bool isReduce = orderTarget.OrderTargetAction == Execution::OrderTargetAction::Reduce && orderTarget.OrderProfile.IsReduceOf(orderState.OrderProfile);
                 if (isCancel || isReduce)
                 {
-                    rollingRateLimit.SendOrder(Tools::Clock::UtcNow());
+                    rollingRateLimit.SendOrder(Tools::Clock::Now());
                 }
-                else if (!rollingRateLimit.TrySendOrder(Tools::Clock::UtcNow()))
+                else if (!rollingRateLimit.TrySendOrder(Tools::Clock::Now()))
                 {
                     orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::TooManyOrdersPerSecond));
                     return false;

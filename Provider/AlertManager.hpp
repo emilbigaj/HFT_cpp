@@ -48,7 +48,7 @@ namespace Provider
 	struct Alert
 	{
 		Data::Header<AlertType> Header;
-		Tools::Timestamp Timestamp; // Tools::Clock::UtcNow() (C#'s Clock.Now) at construction, on the raising thread
+		Tools::Timestamp Timestamp; // Tools::Clock::Now() at construction, on the raising thread
 
 		// OrderRejected only; resolved by AlertManager (header path), carried on the wire as String64.
 		std::string Symbol;
@@ -73,21 +73,21 @@ namespace Provider
 
 		// Message-only (e.g. pre-resolved text alerts).
 		Alert(AlertType type, std::string message)
-			: Header(type), Timestamp(Tools::Clock::UtcNow()), Object(std::monostate{}), Message(std::move(message)) {}
+			: Header(type), Timestamp(Tools::Clock::Now()), Object(std::monostate{}), Message(std::move(message)) {}
 
 		// Object + message.
 		template <typename T> requires Tools::PlainOldData<T>
 		Alert(AlertType type, const T& object, std::string message)
-			: Header(type), Timestamp(Tools::Clock::UtcNow()), Object(object), Message(std::move(message)) {}
+			: Header(type), Timestamp(Tools::Clock::Now()), Object(object), Message(std::move(message)) {}
 
 		// Deferred-exception alert: its text is rendered by ToBytes from Exception + Location.
 		Alert(std::exception_ptr exception, std::source_location location)
-			: Header(AlertType::Exception), Timestamp(Tools::Clock::UtcNow()), Object(std::monostate{}),
+			: Header(AlertType::Exception), Timestamp(Tools::Clock::Now()), Object(std::monostate{}),
 			  Exception(std::move(exception)), Location(location) {}
 
 		// Deferred-exception alert from outside the handler: its text is rendered by ToBytes from what is copied here.
 		Alert(const std::exception& exception, std::source_location location)
-			: Header(AlertType::Exception), Timestamp(Tools::Clock::UtcNow()), Object(std::monostate{}),
+			: Header(AlertType::Exception), Timestamp(Tools::Clock::Now()), Object(std::monostate{}),
 			  ExceptionType(&typeid(exception)), ExceptionWhat(exception.what()), Location(location)
 		{
 			if (const std::nested_exception* nested = dynamic_cast<const std::nested_exception*>(&exception))

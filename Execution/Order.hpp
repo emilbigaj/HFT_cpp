@@ -227,9 +227,6 @@ inline constexpr bool Tools::IsFlagsEnum<Execution::OrderFlags> = true;
 namespace Execution
 {
 
-	// Why: FillType is Data's, as C#'s (Data/Series.cs); this name stays only until CME's InstrumentRouter.hpp says Data::FillType
-	using Data::FillType;
-
 #pragma pack(push, 1)
 	// What the RiskLayer has applied for an instrument: its fills and worst-case working reservations.
 	// Never persisted or audited; always written seq-bumped, so a reader and the TCP mirror see untorn rows.
@@ -298,7 +295,7 @@ namespace Execution
 			maxLimit.MaxOrderQuantity = std::numeric_limits<int32_t>::max();
 			maxLimit.MaxPositionQuantity = std::numeric_limits<int32_t>::max();
 			maxLimit.MaxFillsPerSession = std::numeric_limits<int32_t>::max();
-			maxLimit.Timestamp = Tools::Clock::UtcNow();
+			maxLimit.Timestamp = Tools::Clock::Now();
 			return maxLimit;
 		}
 
@@ -308,7 +305,7 @@ namespace Execution
 			minLimit.MaxOrderQuantity = 0;
 			minLimit.MaxPositionQuantity = 0;
 			minLimit.MaxFillsPerSession = 0;
-			minLimit.Timestamp = Tools::Clock::UtcNow();
+			minLimit.Timestamp = Tools::Clock::Now();
 			return minLimit;
 		}
 

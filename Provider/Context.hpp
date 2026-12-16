@@ -1337,7 +1337,7 @@ private:
 			messageEfficiency.TradeDate = Tools::DateTime::MinValue();
 		messageEfficiency.ProductGroupRoot = productGroupRoot;
 		messageEfficiency.ProductGroupId = productGroupId;
-		messageEfficiency.Reset(Tools::Session::CME().ConvertToLocal(Tools::Clock::UtcNow()));
+		messageEfficiency.Reset(Tools::Session::CME().ConvertToLocal(Tools::Clock::Now()));
 		_messageEfficiency.GetEntry(productGroupId).Write(messageEfficiency);
 		return productGroupId;
 	}
@@ -1665,7 +1665,7 @@ inline bool Position::CanAlgoTrade() const
 inline Profit Position::GetProfit()
 {
 	if (_headerEntry.IsEmpty())
-		return Profit(Tools::Clock::UtcNow(), Tools::NaN, Tools::NaN, 0.0, 0, Tools::NaN, Tools::NaN);
+		return Profit(Tools::Clock::Now(), Tools::NaN, Tools::NaN, 0.0, 0, Tools::NaN, Tools::NaN);
 
 	Execution::PositionHeader positionHeader = _headerEntry.Read();
 	Data::Quote quote{};
@@ -1673,7 +1673,7 @@ inline Profit Position::GetProfit()
 	// No quote (the instrument is not Open, or a side is empty) marks at NaN, which GetProfit turns into 0 for a flat row: nothing to revalue.
 	double midPrice = _context.TryGetQuote(Instrument.InstrumentId, quote) ? quote.MidPrice() : Tools::NaN;
 	double floating = Instrument.GetProfit(positionHeader.AvgPrice, midPrice, positionHeader.Quantity);
-	return Profit(Tools::Clock::UtcNow(), floating + positionHeader.RealizedProfit, floating, positionHeader.RealizedProfit, positionHeader.Quantity, positionHeader.AvgPrice, midPrice);
+	return Profit(Tools::Clock::Now(), floating + positionHeader.RealizedProfit, floating, positionHeader.RealizedProfit, positionHeader.Quantity, positionHeader.AvgPrice, midPrice);
 }
 
 inline bool Position::TryGetQuote(Data::Quote& quote)

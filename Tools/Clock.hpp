@@ -66,7 +66,7 @@ namespace Tools
 
 		static inline ClockMode s_mode = ClockMode::Simulation;
 
-		// Atomic because UtcNow() reads them from any thread while the clock thread advances them.
+		// Atomic because Now() reads them from any thread while the clock thread advances them.
 		static inline std::atomic<Tools::Timestamp> s_simulationNow{ Tools::Timestamp::MinValue };
 		static inline std::atomic<Tools::Timestamp> s_interjection{ Tools::Timestamp::MinValue };
 		static inline Tools::Timestamp s_begin = Tools::Timestamp::MinValue;
@@ -285,7 +285,7 @@ namespace Tools
 
 		static int32_t RemindersQueued() { return s_reminders.Count(); }
 
-		static Tools::Timestamp UtcNow()
+		static Tools::Timestamp Now()
 		{
 			return Mode() == ClockMode::Simulation ? s_simulationNow.load(std::memory_order_relaxed) : Tools::Timestamp::UtcNow();
 		}
@@ -317,7 +317,7 @@ namespace Tools
 			{
 				try
 				{
-					Started.Invoke(UtcNow());
+					Started.Invoke(Now());
 
 					if (Mode() == ClockMode::Simulation)
 						RunSimulation();
@@ -334,11 +334,11 @@ namespace Tools
 				// C#'s finally: however Start exits (a Started or Exception handler that throws skips the Run* epilogue), or the
 				// "Stop Clock" exit action waits forever.
 				s_isRunning = false;
-				Stopped.Invoke(UtcNow());
+				Stopped.Invoke(Now());
 				throw;
 			}
 			s_isRunning = false;
-			Stopped.Invoke(UtcNow());
+			Stopped.Invoke(Now());
 		}
 
 		static void Stop() { s_isStopping = true; }

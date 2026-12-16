@@ -430,7 +430,7 @@ public:
         if (riskLimitRequest.State == Provider::RiskLimitRequestState::Requested)
         {
             Provider::RiskLimitRequest stampedRequest = riskLimitRequest;
-            stampedRequest.RiskLimit.Timestamp = Tools::Clock::UtcNow();
+            stampedRequest.RiskLimit.Timestamp = Tools::Clock::Now();
             pendingEntry.Write(stampedRequest);
             return;
         }
@@ -464,7 +464,7 @@ private:
         riskLimit.MaxOrderQuantity = limits.MaxOrderQuantity;
         riskLimit.MaxPositionQuantity = limits.MaxPositionQuantity;
         riskLimit.MaxFillsPerSession = limits.MaxFillsPerSession;
-        riskLimit.Timestamp = Tools::Clock::UtcNow();
+        riskLimit.Timestamp = Tools::Clock::Now();
         riskLimitEntry.ReleaseLock();
 
         // Step 3: on record, where its file is read back at allocation
@@ -493,7 +493,7 @@ public:
         Socket::SharedArrayEntry<Execution::PositionHeader>& positionEntry = isMasterSwitch ? _serverContext.GetPositionHeader(instrumentId) : _serverContext.GetPositionHeader(strategyId, instrumentId);
 
         // Step 2: the row with its new status
-        Tools::Timestamp now = Tools::Clock::UtcNow();
+        Tools::Timestamp now = Tools::Clock::Now();
         Execution::PositionHeader positionHeader = positionEntry.GetReadonlyRef();
         positionHeader.OrderHeader.ExchangeTimestamp = now;
         positionHeader.OrderHeader.NicTimestamp = now;
@@ -515,7 +515,7 @@ public:
             return;
 
         // Step 2: one fill out of the from book, one into the to book, at one price and time
-        Tools::Timestamp now = Tools::Clock::UtcNow();
+        Tools::Timestamp now = Tools::Clock::Now();
         int32_t quantity = controlTransferPosition.Quantity;
         Execution::Fill fromFill = controlTransferPosition.NewTransferFill(controlTransferPosition.FromStrategyId, -quantity, now);
         Execution::Fill toFill = controlTransferPosition.NewTransferFill(controlTransferPosition.ToStrategyId, quantity, now);
@@ -564,7 +564,7 @@ public:
         int32_t strategyId = positionOrderTarget.OrderHeader.OrderId.StrategyId();
         int32_t instrumentId = positionOrderTarget.OrderHeader.OrderId.InstrumentId();
         Socket::SharedArrayEntry<Execution::PositionOrderTarget>& positionOrderTargetEntry = _serverContext.GetPositionOrderTarget(strategyId, instrumentId);
-        Tools::Timestamp now = Tools::Clock::UtcNow();
+        Tools::Timestamp now = Tools::Clock::Now();
         Execution::PositionOrderTarget acceptedPositionOrderTarget = positionOrderTarget;
         acceptedPositionOrderTarget.OrderHeader.Seq = positionOrderTargetEntry.GetReadonlyRef().OrderHeader.Seq + 1;
         acceptedPositionOrderTarget.OrderHeader.ExchangeTimestamp = now;
@@ -590,7 +590,7 @@ private:
             // Step 2: a cancel numbered past the algo's own seqs, as a GUI's cancel of an algo order is (see Spec.md "Manual orders")
             Execution::OrderTarget cancelOrderTarget = orderState.NewCancel();
             cancelOrderTarget.OrderHeader.Seq = orderTarget.OrderHeader.Seq + Execution::OrderTarget::s_foreignCancelSeqJump;
-            cancelOrderTarget.OrderHeader.NicTimestamp = Tools::Clock::UtcNow();
+            cancelOrderTarget.OrderHeader.NicTimestamp = Tools::Clock::Now();
             SendServerOrderTarget(cancelOrderTarget);
         });
     }
@@ -636,7 +636,7 @@ public:
             orderTarget.OrderTargetStatus = isAwaitingExchange ? Execution::OrderStateStatus::Active : Execution::OrderStateStatus::Done;
             orderTarget.OrderTargetAction = Execution::OrderTargetAction::Cancel;
             orderTarget.OrderHeader.Seq += Execution::OrderTarget::s_foreignCancelSeqJump;
-            orderTarget.OrderHeader.NicTimestamp = Tools::Clock::UtcNow();
+            orderTarget.OrderHeader.NicTimestamp = Tools::Clock::Now();
             orderTargetEntry.RecoveryWrite(orderTarget);
             // Only a working slot's cancel is sent: a torn idle row's id may name no instrument, and the lookup would throw
             if (isWorking)
@@ -791,7 +791,7 @@ public:
             orderStateEntry.AcquireLock();
             Execution::OrderState::NewInFlight(orderTarget, orderState);
             orderState.QuantityAhead = quantityAhead;
-            orderState.OrderHeader.NicTimestamp = Tools::Clock::UtcNow();
+            orderState.OrderHeader.NicTimestamp = Tools::Clock::Now();
             orderStateEntry.ReleaseLock();
             WriteToExecution(orderState);
         }
@@ -806,7 +806,7 @@ public:
 		{
 			Execution::OrderRejected orderRejected;
 			orderTarget.NewOrderRejected(orderRejectedReasons, Execution::OrderRejectedSource::Server, orderRejected);
-			orderRejected.OrderHeader.NicTimestamp = Tools::Clock::UtcNow();   // Why: the server's own refusal is made now; the header it copied carries the client's send time
+			orderRejected.OrderHeader.NicTimestamp = Tools::Clock::Now();   // Why: the server's own refusal is made now; the header it copied carries the client's send time
 			OnOrderRejected(orderRejected, "Rejected by Server Risk Layer");
 		}
     }
