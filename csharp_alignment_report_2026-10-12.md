@@ -1589,3 +1589,17 @@ cases); CME's default and test targets build in a scratch copy.
   (A30 was fixed at its root in C# `2c2e258`).
 - **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass. ProviderTests isn't run, as before (§ line 970):
   it needs a live server folder.
+
+## 51. 2026-12-17: PositionOrderTarget's reference and remaining quantity, and ControlRiskLimit.FromRiskLimit (C# `4d6733a`, P93)
+
+- **Ported (P93, structure only):** `PositionOrderTarget::GetRemainingQuantity(position, maxPosition)` is the clipped target minus the
+  position, and `IsReached` is now that equal to 0. `TryGetReferenceTicks(sign, marketByPrice64, referenceTicks)` gives our side's
+  best price, or the mid rounded away from crossing (`(bid + ask + (sign > 0 ? 0 : 1)) >> 1`), and is false while that side is empty
+  (both sides for Mid). C++ has no algo and no order widget, which are C#'s two callers. The method is mirrored so the struct
+  matches C#'s.
+- **Ported, not listed in the P93 message:** `ControlRiskLimit::FromRiskLimit(riskLimit)`, from the same commit's
+  `Provider/Allocate.cs`. It copies the row's instrument and limits, and leaves the client and strategy for the sender to stamp.
+  C++ has `ControlRiskLimit`, so it matches C#.
+- **Nothing to port:** Mirror's zlib link, the desk widgets, DataGrid headers and Publish.ps1 are C#-only.
+- **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass, with new checks for GetRemainingQuantity and
+  for TryGetReferenceTicks on Best, Mid (a buy rounds down, a sell rounds up) and one-sided books.

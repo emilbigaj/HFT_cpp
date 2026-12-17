@@ -4,6 +4,15 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## PositionOrderTarget reference and remaining quantity; ControlRiskLimit.FromRiskLimit (report 2026-10-12 §51, C# 4d6733a P93)
+
+- `Execution/Order.hpp`: `PositionOrderTarget::GetRemainingQuantity` and `TryGetReferenceTicks`, as C#; `IsReached` goes through
+  `GetRemainingQuantity`. No behaviour change.
+- `Provider/Allocate.hpp`: `ControlRiskLimit::FromRiskLimit`, as C#.
+- **Breaks:** nothing; additions only.
+
+---
+
 ## The calendar check names its environment's CalendarPublisher (report 2026-10-12 §50, C# a1a2365 P92)
 
 - `Provider/Context.hpp`: `ThrowIfCalendarNotRunning` gives C#'s new text (Production for CME_Production, NewRelease for

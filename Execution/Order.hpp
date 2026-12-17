@@ -823,8 +823,29 @@ namespace Execution
 		// The target within the strategy's position limit: one past it trades to the limit and ends there (see Spec.md "Position orders").
 		int32_t GetTargetPositionQuantity(int32_t maxPositionQuantity) const { return std::clamp(TargetPositionQuantity, -maxPositionQuantity, maxPositionQuantity); }
 
+		// The signed lots still to trade to the target within the limit: positive buys, negative sells, 0 at it.
+		int32_t GetRemainingQuantity(int32_t positionQuantity, int32_t maxPositionQuantity) const { return GetTargetPositionQuantity(maxPositionQuantity) - positionQuantity; }
+
 		// True once the position stands at the target within the limit: the order ends and the strategy trades again.
-		bool IsReached(int32_t positionQuantity, int32_t maxPositionQuantity) const { return positionQuantity == GetTargetPositionQuantity(maxPositionQuantity); }
+		bool IsReached(int32_t positionQuantity, int32_t maxPositionQuantity) const { return GetRemainingQuantity(positionQuantity, maxPositionQuantity) == 0; }
+
+		// The reference a ladder on this side (sign +1 buys, -1 sells) pegs to: our side's best price, or the mid rounded away from
+		// crossing; false while that side is empty. C#'s algo and order widget call it; C++ has neither, the method is mirrored (P93).
+		bool TryGetReferenceTicks(int32_t sign, const Data::MarketByPrice64& marketByPrice64, int32_t& referenceTicks) const
+		{
+			const bool isMid = ReferencePriceType == Execution::ReferencePriceType::Mid;
+			const bool hasReference = isMid ? marketByPrice64.BidsCount() > 0 && marketByPrice64.AsksCount() > 0
+			                                : sign > 0 ? marketByPrice64.BidsCount() > 0 : marketByPrice64.AsksCount() > 0;
+			if (!hasReference)
+			{
+				referenceTicks = 0;
+				return false;
+			}
+			const int32_t bestBidTicks = marketByPrice64.BestBid().Ticks;
+			const int32_t bestAskTicks = marketByPrice64.BestAsk().Ticks;
+			referenceTicks = isMid ? (bestBidTicks + bestAskTicks + (sign > 0 ? 0 : 1)) >> 1 : sign > 0 ? bestBidTicks : bestAskTicks;
+			return true;
+		}
 
 		// The algo's acknowledgement of this revision: its header, written now, with whether it still trades toward the target.
 		void NewPositionOrderState(OrderStateStatus positionOrderStateStatus, Tools::Timestamp now, PositionOrderState& positionOrderState) const;

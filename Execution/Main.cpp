@@ -479,6 +479,26 @@ int main()
         CHECK(!positionOrderTarget.IsConfirmedBy(positionOrderState) && positionOrderTarget.IsReached(-3, 10) && !positionOrderTarget.IsReached(3, 10));
         // P81: the target within the strategy's position limit; one past it trades to the limit and ends there
         CHECK(positionOrderTarget.GetTargetPositionQuantity(2) == -2 && positionOrderTarget.IsReached(-2, 2) && !positionOrderTarget.IsReached(-3, 2) && positionOrderTarget.GetTargetPositionQuantity(0) == 0);
+        // P93: the lots still to trade, signed, within the limit; IsReached is it at 0
+        CHECK(positionOrderTarget.GetRemainingQuantity(1, 10) == -4 && positionOrderTarget.GetRemainingQuantity(-5, 2) == 3 && positionOrderTarget.GetRemainingQuantity(-3, 10) == 0);
+        // P93: the reference a ladder pegs to: our side's best, or the mid rounded away from crossing; false while that side is empty
+        {
+            Data::MarketByPrice64 book;
+            int32_t referenceTicks = -1;
+            Execution::PositionOrderTarget reference;
+            CHECK(!reference.TryGetReferenceTicks(1, book, referenceTicks) && referenceTicks == 0);
+            int32_t delta = 0;
+            CHECK(book.TrySetBidQuantity(100, 5, delta) && book.TrySetAskQuantity(103, 5, delta));
+            CHECK(reference.TryGetReferenceTicks(1, book, referenceTicks) && referenceTicks == 100);
+            CHECK(reference.TryGetReferenceTicks(-1, book, referenceTicks) && referenceTicks == 103);
+            reference.ReferencePriceType = Execution::ReferencePriceType::Mid;
+            CHECK(reference.TryGetReferenceTicks(1, book, referenceTicks) && referenceTicks == 101);    // (100 + 103) >> 1: a buy rounds down
+            CHECK(reference.TryGetReferenceTicks(-1, book, referenceTicks) && referenceTicks == 102);   // (100 + 103 + 1) >> 1: a sell rounds up
+            Data::MarketByPrice64 bidsOnly;
+            CHECK(bidsOnly.TrySetBidQuantity(100, 5, delta) && !reference.TryGetReferenceTicks(1, bidsOnly, referenceTicks));   // Mid needs both sides
+            reference.ReferencePriceType = Execution::ReferencePriceType::Best;
+            CHECK(reference.TryGetReferenceTicks(1, bidsOnly, referenceTicks) && referenceTicks == 100 && !reference.TryGetReferenceTicks(-1, bidsOnly, referenceTicks));
+        }
         positionOrderState.OrderHeader.Seq = 5;
         CHECK(positionOrderTarget.IsConfirmedBy(positionOrderState));
         Execution::PositionOrderTarget readBack = Tools::Json::Deserialize<Execution::PositionOrderTarget>(Tools::Json::SerializeToLine(positionOrderTarget));

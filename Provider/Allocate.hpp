@@ -169,6 +169,17 @@ namespace Provider
 		int32_t MaxPositionQuantity = 0;
 		int32_t MaxFillsPerSession = 0;
 
+		// A limit row's limits for its instrument, with no client or strategy yet: the sender stamps those.
+		static ControlRiskLimit FromRiskLimit(const Execution::RiskLimit& riskLimit)
+		{
+			ControlRiskLimit controlRiskLimit;
+			controlRiskLimit.InstrumentId = riskLimit.InstrumentId;
+			controlRiskLimit.MaxOrderQuantity = riskLimit.MaxOrderQuantity;
+			controlRiskLimit.MaxPositionQuantity = riskLimit.MaxPositionQuantity;
+			controlRiskLimit.MaxFillsPerSession = riskLimit.MaxFillsPerSession;
+			return controlRiskLimit;
+		}
+
 		// These limits as an unstamped limit row for the instrument.
 		Execution::RiskLimit NewRiskLimit() const
 		{
