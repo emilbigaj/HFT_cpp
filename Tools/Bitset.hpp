@@ -1,8 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <concepts>
 #include <cstdint>
 #include <bit>
+#include <limits>
 #include <glaze/core/common.hpp>
 #include <string>
 #include <sstream>
@@ -10,13 +12,19 @@
 
 namespace Tools
 {
-    /// <summary>
-    /// Fixed-width 64-bit bitset optimized for ultra-low-latency operations.
-    /// </summary>
-    class Bitset64
+    /// A fixed-width bitset over one unsigned integer: Bitset64, Bitset32, Bitset16 and Bitset8 are its four widths, named once
+    /// below, as C#'s Bitset<T> and its global aliases in HFT.targets. Hot path: every member is a few instructions, no allocation
+    /// (ToString and ToBitString excepted, which are cold). Share one across threads only through the Atomic members.
+    template <typename T>
+        requires std::unsigned_integral<T> && (!std::same_as<T, bool>)
+    class Bitset
     {
     private:
-        alignas(8) uint64_t _bits;
+        alignas(sizeof(T)) T _bits;
+
+        // Every T result is cast back: a 16- or 8-bit operand is promoted to int, so ~ and << would otherwise leave T's width.
+        static constexpr T AllBits = std::numeric_limits<T>::max();
+        static constexpr int32_t BitLength = static_cast<int32_t>(sizeof(T) * 8);
 
     public:
 
@@ -24,70 +32,71 @@ namespace Tools
         // Construction
         // ─────────────────────────────────────────────────────────────────────────
 
-        Bitset64() : _bits(0ULL)
+        Bitset() : _bits(0)
         {
         }
 
-        Bitset64(uint64_t initial) : _bits(initial)
+        Bitset(T initial) : _bits(initial)
         {
         }
 
-        uint64_t Raw() const
+        T Raw() const
         {
             return _bits;
         }
 
+        /// The number of bits: 64, 32, 16 or 8.
         int32_t Length() const
         {
-            return 64;
+            return BitLength;
         }
 
-        void Raw(uint64_t value)
+        void Raw(T value)
         {
             _bits = value;
         }
 
-        // A bare JSON number, as C#'s Bitset64JsonConverter reads and writes it.
+        // A bare JSON number, as C#'s BitsetJsonConverter<T> reads and writes it.
         struct glaze
         {
-            static constexpr auto value = &Bitset64::_bits;
+            static constexpr auto value = &Bitset::_bits;
         };
 
         // ─────────────────────────────────────────────────────────────────────────
         // Bit access
         // ─────────────────────────────────────────────────────────────────────────
 
-        // Every shift by an index masks it to 0..63 (index & 63), as C#'s 1UL << index does: 64 is bit 0, -1 bit 63. Unmasked it
-        // would be undefined behaviour.
-        static constexpr uint64_t Bit(int32_t index)
+        // Every shift by an index masks it to 0..Length-1, as C#'s T.One << index does (index & 63 for 64 bits, & 15 for 16):
+        // 64 is bit 0 of a Bitset64, -1 its bit 63. Unmasked it would be undefined behaviour.
+        static constexpr T Bit(int32_t index)
         {
-            return 1ULL << (index & 63);
+            return static_cast<T>(T{1} << (index & (BitLength - 1)));
         }
 
         bool operator[](int32_t index) const
         {
-            return (_bits & Bit(index)) != 0ULL;
+            return (_bits & Bit(index)) != 0;
         }
 
         // ─────────────────────────────────────────────────────────────────────────
         // Mutations
         // ─────────────────────────────────────────────────────────────────────────
 
-        uint64_t AtomicLoad() const
+        T AtomicLoad() const
         {
-            return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(_bits)).load(std::memory_order_acquire);
+            return std::atomic_ref<T>(const_cast<T&>(_bits)).load(std::memory_order_acquire);
         }
 
+        // C# Interlocked.Or/And for 64 and 32 bits, a compare-exchange loop for 16 and 8 (Interlocked has no narrower Or); either
+        // way one atomic read-modify-write with a full fence, which std::atomic_ref's fetch_or/fetch_and is at every width.
         void AtomicSet(int32_t index)
         {
-            uint64_t mask = Bit(index);
-            std::atomic_ref<uint64_t>(_bits).fetch_or(mask, std::memory_order_seq_cst);   // C# Interlocked.Or: a full fence
+            std::atomic_ref<T>(_bits).fetch_or(Bit(index), std::memory_order_seq_cst);
         }
 
         void AtomicClear(int32_t index)
         {
-            uint64_t mask = ~Bit(index);
-            std::atomic_ref<uint64_t>(_bits).fetch_and(mask, std::memory_order_seq_cst);   // C# Interlocked.And: a full fence
+            std::atomic_ref<T>(_bits).fetch_and(static_cast<T>(~Bit(index)), std::memory_order_seq_cst);
         }
 
         void Set(int32_t index)
@@ -97,16 +106,16 @@ namespace Tools
 
         void Clear(int32_t index)
         {
-            _bits &= ~Bit(index);
+            _bits &= static_cast<T>(~Bit(index));
         }
 
         // Moves a set bit: when fromIndex is set it is cleared and toIndex set; otherwise nothing changes.
         void Replace(int32_t fromIndex, int32_t toIndex)
         {
-            uint64_t fromBit = Bit(fromIndex);
-            if ((_bits & fromBit) == 0ULL)
+            T fromBit = Bit(fromIndex);
+            if ((_bits & fromBit) == 0)
                 return;
-            _bits = (_bits & ~fromBit) | Bit(toIndex);
+            _bits = static_cast<T>((_bits & static_cast<T>(~fromBit)) | Bit(toIndex));
         }
 
         void Toggle(int32_t index)
@@ -116,17 +125,17 @@ namespace Tools
 
         void SetAll()
         {
-            _bits = ~0ULL;
+            _bits = AllBits;
         }
 
         void ClearAll()
         {
-            _bits = 0ULL;
+            _bits = 0;
         }
 
         void Fill(bool value)
         {
-            _bits = value ? ~0ULL : 0ULL;
+            _bits = value ? AllBits : T{0};
         }
 
         // ─────────────────────────────────────────────────────────────────────────
@@ -140,43 +149,43 @@ namespace Tools
 
         bool IsEmpty() const
         {
-            return _bits == 0ULL;
+            return _bits == 0;
         }
 
         bool IsFull() const
         {
-            return _bits == ~0ULL;
+            return _bits == AllBits;
         }
 
         /// <summary>Lowest set bit index or −1 if empty.</summary>
         int32_t LowestSet() const
         {
-            return _bits == 0ULL ? -1 : static_cast<int32_t>(std::countr_zero(_bits));
+            return _bits == 0 ? -1 : static_cast<int32_t>(std::countr_zero(_bits));
         }
 
         /// <summary>Highest set bit index or −1 if empty.</summary>
         int32_t HighestSet() const
         {
-            return _bits == 0ULL ? -1 : static_cast<int32_t>(63 - std::countl_zero(_bits));
+            return _bits == 0 ? -1 : BitLength - 1 - static_cast<int32_t>(std::countl_zero(_bits));
         }
 
         int32_t HighestClear() const
         {
-            uint64_t inverted = ~_bits;
-            
-            if (inverted == 0ULL) 
+            T inverted = static_cast<T>(~_bits);
+
+            if (inverted == 0)
                 return -1;
-                
-            return static_cast<int32_t>(63 - std::countl_zero(inverted));
+
+            return BitLength - 1 - static_cast<int32_t>(std::countl_zero(inverted));
         }
 
         int32_t LowestClear() const
         {
-            uint64_t inverted = ~_bits;
-            
-            if (inverted == 0ULL) 
+            T inverted = static_cast<T>(~_bits);
+
+            if (inverted == 0)
                 return -1;
-                
+
             return static_cast<int32_t>(std::countr_zero(inverted));
         }
 
@@ -186,38 +195,38 @@ namespace Tools
 
         void ClearAbove(int32_t maxIndexInclusive)
         {
-            if (maxIndexInclusive >= 63)
+            if (maxIndexInclusive >= BitLength - 1)
                 return;
 
             if (maxIndexInclusive < 0)
             {
-                _bits = 0ULL;
+                _bits = 0;
                 return;
             }
 
-            uint64_t keepMask = (1ULL << (maxIndexInclusive + 1)) - 1ULL;
+            T keepMask = static_cast<T>((T{1} << (maxIndexInclusive + 1)) - 1);
             _bits &= keepMask;
         }
 
-        // C#'s, except that from and to are clamped to 0..63: C# shifts by them unclamped (an accepted difference; the only caller
-        // passes 0..63)
-        static uint64_t MaskBetween(int32_t from, int32_t to)
+        // C#'s, except that from and to are clamped to 0..Length-1: C# shifts by them unclamped (an accepted difference; the only
+        // caller passes 0..63)
+        static T MaskBetween(int32_t from, int32_t to)
         {
             if (from < 0)
                 from = 0;
 
-            if (to >= 63)
-                to = 63;
+            if (to >= BitLength - 1)
+                to = BitLength - 1;
 
-            uint64_t upToTo = (to == 63) ? ~0ULL : ((1ULL << (to + 1)) - 1ULL);
-            uint64_t fromOn = (from == 0) ? ~0ULL : ~((1ULL << from) - 1ULL);
+            T upToTo = (to == BitLength - 1) ? AllBits : static_cast<T>((T{1} << (to + 1)) - 1);
+            T fromOn = (from == 0) ? AllBits : static_cast<T>(~static_cast<T>((T{1} << from) - 1));
 
-            return (from <= to) ? (upToTo & fromOn) : (fromOn | upToTo);
+            return (from <= to) ? static_cast<T>(upToTo & fromOn) : static_cast<T>(fromOn | upToTo);
         }
 
         void ClearOutside(int32_t from, int32_t to)
         {
-            uint64_t keepMask = MaskBetween(from, to);
+            T keepMask = MaskBetween(from, to);
             _bits &= keepMask;
         }
 
@@ -226,77 +235,80 @@ namespace Tools
             if (minIndexInclusive <= 0)
                 return;
 
-            if (minIndexInclusive >= 64)
+            if (minIndexInclusive >= BitLength)
             {
-                _bits = 0ULL;
+                _bits = 0;
                 return;
             }
 
-            _bits &= ~((1ULL << minIndexInclusive) - 1ULL);
+            _bits &= static_cast<T>(~static_cast<T>((T{1} << minIndexInclusive) - 1));
         }
 
         int32_t FirstSet(int32_t from) const
         {
-            if (from < 0 || from >= 64) return -1;
-            uint64_t shifted = _bits >> from;
-            return shifted == 0ULL ? -1 : from + static_cast<int32_t>(std::countr_zero(shifted));
+            if (from < 0 || from >= BitLength) return -1;
+            T shifted = static_cast<T>(_bits >> from);
+            return shifted == 0 ? -1 : from + static_cast<int32_t>(std::countr_zero(shifted));
         }
 
-        Bitset64 RotateRight(int32_t count) const
+        Bitset RotateRight(int32_t count) const
         {
-            return Bitset64(std::rotr(_bits, count));
+            return Bitset(std::rotr(_bits, count));
         }
 
         bool TryPopLowest(int32_t& index)
         {
-            uint64_t b = _bits;
-            if (b == 0ULL) { index = -1; return false; }
-            
+            T b = _bits;
+            if (b == 0) { index = -1; return false; }
+
             index = static_cast<int32_t>(std::countr_zero(b));
-            _bits = b & (b - 1ULL);
+            _bits = static_cast<T>(b & (b - 1));
             return true;
         }
 
         bool TryPopHighest(int32_t& index)
         {
-            uint64_t b = _bits;
-            if (b == 0ULL) { index = -1; return false; }
-            
-            index = static_cast<int32_t>(63 - std::countl_zero(b));
-            _bits &= ~Bit(index);
+            T b = _bits;
+            if (b == 0) { index = -1; return false; }
+
+            index = BitLength - 1 - static_cast<int32_t>(std::countl_zero(b));
+            _bits &= static_cast<T>(~Bit(index));
             return true;
         }
 
+        // One pdep: the 64-bit form for 64 bits, the 32-bit form for the narrower widths, zero-extended, as C#.
         int32_t GetNthSetBit(int32_t n) const
         {
-            uint64_t result = _pdep_u64(Bit(n), _bits);
-            return static_cast<int32_t>(std::countr_zero(result));
+            if constexpr (sizeof(T) == 8)
+                return static_cast<int32_t>(std::countr_zero(_pdep_u64(Bit(n), _bits)));
+            else
+                return static_cast<int32_t>(std::countr_zero(_pdep_u32(1U << (n & 31), static_cast<uint32_t>(_bits))));
         }
 
         // ─────────────────────────────────────────────────────────────────────────
         // Relations and operators
         // ─────────────────────────────────────────────────────────────────────────
 
-        bool Overlaps(Bitset64 other) const { return (_bits & other._bits) != 0ULL; }
+        bool Overlaps(Bitset other) const { return (_bits & other._bits) != 0; }
 
         /// A copy with the bit at index set, for a set of enum values: Bitset64().With((int)Commodity::Corn).With((int)Commodity::Wheat).
-        Bitset64 With(int32_t index) const { return Bitset64(_bits | Bit(index)); }
+        Bitset With(int32_t index) const { return Bitset(static_cast<T>(_bits | Bit(index))); }
 
         /// True when the set is empty (a filter's "any") or holds the bit at index.
-        bool IsEmptyOrContains(int32_t index) const { return _bits == 0ULL || (_bits & Bit(index)) != 0ULL; }
+        bool IsEmptyOrContains(int32_t index) const { return _bits == 0 || (_bits & Bit(index)) != 0; }
 
         /// True when the set is empty (a filter's "any") or shares a bit with other.
-        bool IsEmptyOrOverlaps(Bitset64 other) const { return _bits == 0ULL || (_bits & other._bits) != 0ULL; }
+        bool IsEmptyOrOverlaps(Bitset other) const { return _bits == 0 || (_bits & other._bits) != 0; }
 
-        bool IsSubsetOf(Bitset64 other) const { return (_bits & ~other._bits) == 0ULL; }
-        bool IsSupersetOf(Bitset64 other) const { return other.IsSubsetOf(*this); }
+        bool IsSubsetOf(Bitset other) const { return (_bits & static_cast<T>(~other._bits)) == 0; }
+        bool IsSupersetOf(Bitset other) const { return other.IsSubsetOf(*this); }
 
-        Bitset64 operator&(Bitset64 b) const { return Bitset64(_bits & b._bits); }
-        Bitset64 operator|(Bitset64 b) const { return Bitset64(_bits | b._bits); }
-        Bitset64 operator^(Bitset64 b) const { return Bitset64(_bits ^ b._bits); }
-        Bitset64 operator~() const { return Bitset64(~_bits); }
-        bool operator==(Bitset64 b) const { return _bits == b._bits; }
-        bool operator!=(Bitset64 b) const { return _bits != b._bits; }
+        Bitset operator&(Bitset b) const { return Bitset(static_cast<T>(_bits & b._bits)); }
+        Bitset operator|(Bitset b) const { return Bitset(static_cast<T>(_bits | b._bits)); }
+        Bitset operator^(Bitset b) const { return Bitset(static_cast<T>(_bits ^ b._bits)); }
+        Bitset operator~() const { return Bitset(static_cast<T>(~_bits)); }
+        bool operator==(Bitset b) const { return _bits == b._bits; }
+        bool operator!=(Bitset b) const { return _bits != b._bits; }
 
         // ─────────────────────────────────────────────────────────────────────────
         // Enumeration
@@ -305,20 +317,20 @@ namespace Tools
         class Enumerator
         {
         private:
-            uint64_t _remaining;
+            T _remaining;
             int32_t _current;
 
         public:
-            Enumerator(uint64_t bits) : _remaining(bits), _current(-1)
+            Enumerator(T bits) : _remaining(bits), _current(-1)
             {
-                if (_remaining != 0ULL)
+                if (_remaining != 0)
                 {
                     _current = static_cast<int32_t>(std::countr_zero(_remaining));
                 }
             }
 
             // End iterator state
-            Enumerator() : _remaining(0ULL), _current(-1)
+            Enumerator() : _remaining(0), _current(-1)
             {
             }
 
@@ -326,12 +338,12 @@ namespace Tools
 
             Enumerator& operator++()
             {
-                if (_remaining != 0ULL)
+                if (_remaining != 0)
                 {
                     // Clear the bit we just visited
-                    _remaining &= _remaining - 1ULL;
+                    _remaining = static_cast<T>(_remaining & (_remaining - 1));
 
-                    if (_remaining != 0ULL)
+                    if (_remaining != 0)
                     {
                         _current = static_cast<int32_t>(std::countr_zero(_remaining));
                     }
@@ -358,17 +370,17 @@ namespace Tools
 
         std::string ToString() const
         {
-            uint64_t b = _bits;
-            if (b == 0ULL) return "[]";
+            T b = _bits;
+            if (b == 0) return "[]";
 
             std::stringstream sb;
             sb << "[ ";
 
             bool first = true;
-            while (b != 0ULL)
+            while (b != 0)
             {
                 int32_t i = static_cast<int32_t>(std::countr_zero(b));
-                b &= b - 1ULL;
+                b = static_cast<T>(b & (b - 1));
 
                 if (!first) sb << ", ";
                 sb << i;
@@ -383,15 +395,21 @@ namespace Tools
         {
             std::stringstream sb;
             sb << '|';
-            for (int32_t i = 0; i < 64; i++)
+            for (int32_t i = 0; i < BitLength; i++)
             {
                 sb << ' ';
-                sb << (((_bits >> i) & 1ULL) != 0ULL ? '1' : '0');
+                sb << (((_bits >> i) & 1U) != 0U ? '1' : '0');
                 sb << " |";
             }
             return sb.str();
         }
     };
 
-    static_assert(sizeof(Bitset64) == 8);
+    using Bitset64 = Bitset<uint64_t>;
+    using Bitset32 = Bitset<uint32_t>;
+    using Bitset16 = Bitset<uint16_t>;
+    using Bitset8 = Bitset<uint8_t>;
+
+    static_assert(sizeof(Bitset64) == 8 && alignof(Bitset64) == 8);
+    static_assert(sizeof(Bitset32) == 4 && sizeof(Bitset16) == 2 && sizeof(Bitset8) == 1);
 }

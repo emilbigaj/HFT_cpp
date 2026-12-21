@@ -4,6 +4,16 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## Bitset<T>: Bitset64, Bitset32, Bitset16 and Bitset8 are one template's widths (report 2026-10-12 §52, C# 6973364 P94)
+
+- `Tools/Bitset.hpp`: `template <typename T> class Bitset` over an unsigned integer, with every member `Bitset64` had;
+  `Bitset64`/`32`/`16`/`8` are `using` aliases for `Bitset<uint64_t/uint32_t/uint16_t/uint8_t>`, as C#'s global aliases.
+  The index masks to the width, as C#'s `T.One << index`; GetNthSetBit uses 64-bit pdep, else 32-bit, as C#.
+- `Bitset64` is still one `uint64_t`, 8 bytes, 8-aligned: no row, wire or shared-memory change. Nothing uses a narrow width yet.
+- **Breaks:** nothing; code naming `Tools::Bitset64` compiles unchanged (CME's default and test targets build).
+
+---
+
 ## PositionOrderTarget reference and remaining quantity; ControlRiskLimit.FromRiskLimit (report 2026-10-12 §51, C# 4d6733a P93)
 
 - `Execution/Order.hpp`: `PositionOrderTarget::GetRemainingQuantity` and `TryGetReferenceTicks`, as C#; `IsReached` goes through

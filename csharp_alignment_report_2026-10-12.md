@@ -1603,3 +1603,23 @@ cases); CME's default and test targets build in a scratch copy.
 - **Nothing to port:** Mirror's zlib link, the desk widgets, DataGrid headers and Publish.ps1 are C#-only.
 - **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass, with new checks for GetRemainingQuantity and
   for TryGetReferenceTicks on Best, Mid (a buy rounds down, a sell rounds up) and one-sided books.
+
+## 52. 2026-12-21: Bitset<T>; Bitset64, Bitset32, Bitset16 and Bitset8 are its widths (C# `6973364`, P94)
+
+- **Ported (P94, structure only):** `Tools/Bitset.hpp` is `template <typename T> class Bitset` over an unsigned integer, with
+  every member `Bitset64` had. `Bitset64`, `Bitset32`, `Bitset16` and `Bitset8` are `using` aliases for
+  `Bitset<uint64_t>`, `<uint32_t>`, `<uint16_t>` and `<uint8_t>`, as C#'s global aliases (C# `f8f8558` moved them to
+  `Tools/Bitset.props`; build files only, nothing to port).
+- **Same behaviour at every width:** an index masks to the width, as C#'s `T.One << index` (`& 15` for 16 bits); results stay in T
+  (C++ promotes 16- and 8-bit operands to int, so every result is cast back); GetNthSetBit is the 64-bit pdep for 64 bits and the
+  32-bit pdep, zero-extended, for the rest; RotateRight wraps at the width; JSON is a bare number, as `BitsetJsonConverter<T>`;
+  `GetTypeName<Bitset64>()` is "Bitset`1", as C#'s `typeof(Bitset64).Name`.
+- **Atomics, same effect:** C# uses `Interlocked.Or/And` for 64 and 32 bits and a compare-exchange loop for 16 and 8 (Interlocked
+  has no narrower Or). C++ uses `std::atomic_ref<T>::fetch_or/fetch_and` at every width: one atomic read-modify-write with a full
+  fence, which is what C#'s loop achieves.
+- **Not lockstep:** `Bitset64` is still one `uint64_t`, 8 bytes, 8-aligned, so no row, wire or shared-memory layout changes. The
+  shrink of `AlgoState.ReasonsByBehaviour` to 16 × `Bitset32` isn't approved; it would come as its own P item.
+- **Nothing to port:** the `Logging/LoggingServer.cs` comments are C#-only.
+- **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass, with new checks for the 32-, 16- and 8-bit
+  widths (index masking, highest bit, all-bits tests, pdep, rotation, MaskBetween, ToBitString, atomics from four threads, JSON,
+  type name). CME builds against it in a scratch copy.

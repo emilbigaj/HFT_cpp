@@ -872,6 +872,39 @@ int main(int argc, char** argv)
         }
     }
 
+    // P94: Bitset<T> at the narrow widths, as C#'s Bitset<uint/ushort/byte>: the index masks to the width (T.One << index), the
+    // highest bit and every all-bits test stay in T, pdep zero-extends, rotation wraps at the width, JSON is a bare number.
+    {
+        Tools::Bitset16 bits16;
+        bits16.Set(16);
+        bits16.Set(-1);
+        Tools::Bitset8 bits8;
+        bits8.SetAll();
+        Tools::Bitset32 bits32 = Tools::Bitset32().With(0).With(5).With(31);
+        int32_t popped = 0;
+        Tools::Bitset16 rotated = Tools::Bitset16(1).RotateRight(1);
+        Tools::Bitset8 atomic8;
+        std::vector<std::thread> threads;
+        for (int32_t t = 0; t < 4; t++)
+            threads.emplace_back([&atomic8, t] { atomic8.AtomicSet(t); atomic8.AtomicSet(t + 4); });
+        for (std::thread& thread : threads)
+            thread.join();
+        atomic8.AtomicClear(2);
+        if (bits16.Raw() != 0x8001 || bits16.Length() != 16 || bits16.HighestSet() != 15 || bits16.LowestClear() != 1 || bits16.HighestClear() != 14
+            || !bits8.IsFull() || bits8.Count() != 8 || bits8.HighestClear() != -1 || (~bits8).Raw() != 0 || !(~bits8).IsEmpty()
+            || bits32.GetNthSetBit(1) != 5 || bits32.GetNthSetBit(2) != 31 || Tools::Bitset8(0b1010'0000).GetNthSetBit(1) != 7
+            || !bits32.TryPopHighest(popped) || popped != 31 || bits32.ToString() != "[ 0, 5 ]"
+            || rotated.Raw() != 0x8000 || Tools::Bitset16::MaskBetween(14, 1) != 0xC003 || Tools::Bitset8::MaskBetween(2, 5) != 0x3C
+            || Tools::Bitset8(0x0F).ToBitString() != "| 1 | 1 | 1 | 1 | 0 | 0 | 0 | 0 |"
+            || atomic8.Raw() != 0xFB || atomic8.AtomicLoad() != 0xFB
+            || Tools::Json::SerializeToLine(Tools::Bitset8(200)) != "200" || Tools::Json::Deserialize<Tools::Bitset16>("40000").Raw() != 40000
+            || Tools::GetTypeName<Tools::Bitset64>() != "Bitset`1")
+        {
+            std::cout << "FAIL: Bitset<T> narrow widths" << std::endl;
+            return 1;
+        }
+    }
+
     // Short formats after the caller's format fails; whitespace trimmed.
     Tools::Timestamp full = Tools::Timestamp::FromString("2026-10-04 09:30:00.123_456_789");
     Tools::Timestamp minute = Tools::Timestamp::FromString(" 2026-10-04 09:30 ");
