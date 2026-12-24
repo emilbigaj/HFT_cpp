@@ -1652,3 +1652,55 @@ cases); CME's default and test targets build in a scratch copy.
   fresh shared memory.
 - **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass, with new checks for the offsets, the JSON
   (IsOrderActive and 14 sets) and a byte-for-byte JSON read-back. CME builds against it in a scratch copy.
+
+## 54. 2026-12-24: position ids, order rows per position, one market-data ring per product group (C# `fd45387` and `f097416`, P96, P97, P98, lockstep L22)
+
+**Where:** branch `position-ids`, not main. It merges at the L22 weekend cutover, together with CME's side (ILink3, branch
+`position-ids` of CME). Main stays on P95 so CME's builds keep working.
+
+- **P96, ids and structs:** `OrderId`, `PositionHeader`, `ServerHeader`, `AllocatePosition`, `ControlAlgoStatus`,
+  `ControlRiskLimit`, `RiskLimitRequest` and `ControlTransferPosition` as P96 lists them, each pinned by static_asserts.
+  `GetFirstGeneration` takes a `Timestamp`.
+- **P96, tables:** the 26 tables in P96's order, by the `ServerHeader`'s capacities. `SharedArray` lost `isDense`, as C#'s.
+- **P96, behaviour:** allocation (`Server::AllocatePositionRows`, `ServerContext::AllocateServerPosition`,
+  `AllocateStrategyPosition`), the week's file, admission's reset, close-out by block, `OnFill`, the RiskLayer by position in its own
+  pool, transfers from and to the ServerStrategy as one fill, and `EnumerateOrders` (manual rows, then each governed block).
+- **P97:** one ring per product group and channel. The admin thread opens and recovers a ring, then stores its pointer with
+  release order; the market-data thread loads it with acquire order, so it never writes to a ring that is not ready.
+- **P98:** the `AllocatePosition` replies carry the symbol and strategy, each position made goes to the audit's admin channel, and
+  `LoadPositions` reads `ServerName` at the top level of the line.
+
+**Recorded differences (none in shared memory or on the wire):**
+
+- C++ still has one market-data reader and one book per client, not C#'s one `InstrumentFeed` per process (P55, A15). So `Client`
+  has the feed's `Subscribe`, `ReadToEnd` and per-ring read limit itself.
+- `Context::HasInstrument` is not virtual: a field says whose context it is, which keeps the book path free of an indirect call.
+- C++ has no ManualClient, Workspace, widgets, Mirror or `NewPositionOrderStatusText`, so their parts of P96 aren't here.
+- `ClientContext`'s position table is plain memory, read by its strategy thread alone; C#'s may be read by several.
+
+**Checked:**
+
+- Every changed struct and message, filled with values and at its defaults, printed by both languages from the C# source at
+  `f097416`: same size, same bytes, same JSON.
+- **Real C# clients on the C++ server**, in shared memory: an `AlgoClient`, its `ManualClient` and a server workspace's.
+  Allocation with 16 and 32 rows, a full block, a spread filling three positions, manual orders for the strategy and for the
+  server, a transfer from the ServerStrategy, a limit edit, a request approved, a master stop, and books off one shared ring.
+  22 of 22 checks, six runs of six.
+- C++ clients on the C++ server: 85 checks. They include a leg fill from slot 40 of a spread whose leg has 8 rows; a strategy that
+  goes with 40 orders working, is refused `NotReady` while they work and, once they are done, comes back stopped with a clean row; a restart that keeps
+  every id from the week's file whoever asks first; and a loaded position that has no order rows until its strategy asks.
+- The shared ring: 30 contracts subscribed while 60 were written flat out (about 400,000 messages a run). Every book's levels
+  ended as the server's, in every run. With the re-check removed on purpose, half the runs ended with a wrong book.
+- Debug and Release (-O3) builds are clean; ToolsTests, DataTests and ExecutionTests pass, with new checks for the ids and `IdSet`.
+- **Not run:** CME's adapter on this branch, a C++ client on a C# server, Logging and the Mirror, and any latency measurement.
+
+**For C# to look at (both sides behave the same today):**
+
+1. **A stray id stops the wrong algo.** `Client.Create` no longer stamps the strategy, so an order made from another strategy's
+   `Position.NewOrderId()` keeps that position. It is refused `StrategyIdIsWrong`, but the reject carries the other position's id, so
+   the server stops the other strategy's algo and leaves the one with the bug running (seen in the C++ rig: S2 sent on S1's
+   position; S1 was stopped, S2 stayed Live). Before P96 the sender's own strategy was stopped.
+2. **Subscribing from inside a Trade handler.** A ring's reader reuses one buffer. `InstrumentFeed.OnTrade` raises the instrument's
+   trade event and then applies the same message to the book. If the handler calls `GetInstrument` for a new contract of the same
+   group, `Subscribe` reads that ring to its end and overwrites the buffer, so the trade applied next is another message. Until P97
+   each instrument had its own reader, so this could not happen. Found by reading the code, not reproduced.

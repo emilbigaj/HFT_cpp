@@ -95,9 +95,8 @@ class ContextManager; // Forward declaration
 class Context
 {
 public:
-	// Root of every server and strategy directory: /mnt/S (C#'s S:\ on Windows). C# lets a program set it at startup (only
-	// Mirror does); no C++ program does, so it is const here.
-	static inline const std::filesystem::path DirectoriesRoot = "/mnt/S";
+	// Root of every server and strategy directory: /mnt/S (C#'s S:\ on Windows) unless a program sets it at startup, before any path is built.
+	static inline std::filesystem::path DirectoriesRoot = "/mnt/S";
 
 	// Every context, server or client, checks this before any shared memory is opened: a server lives under
 	// Servers/<ClockMode>/, so a simulation never attaches to a live server or the reverse.

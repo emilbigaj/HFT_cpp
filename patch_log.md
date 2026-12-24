@@ -4,6 +4,26 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## Positions have ids of their own, order rows belong to positions, one market-data ring per product group (report 2026-10-12 §54, C# f097416 P96 P97 P98, lockstep L22)
+
+On branch `position-ids` only: it merges to main at the L22 cutover, with CME's side.
+
+- `Execution/OrderIdAllocator.hpp`: an order id is `localArrayIndex 6 | positionId 18 | clientId 6 | isManual 1 |
+  isServerPosition 1 | generation 32`. StrategyId, InstrumentId, GlobalIndex, IsAllocated and NoInstrumentId are gone: the
+  position's row says the instrument and strategy (`Context::GetInstrumentId`, `GetStrategyId`).
+- `Execution/Order.hpp`, `Provider/Allocate.hpp`, `Data/Instrument.hpp`: `PositionHeader`, `ServerHeader` (321 bytes, capacities and
+  counts), `AllocatePosition` (360 bytes) and the four controls, `MarketDataChannelId`, `ProductGroupId` as int16.
+- `Provider/Context.hpp`: two pools of positions, the server's and the strategies'; manual and algo order rows; the server's
+  allocation of positions and order rows; `ResetStrategyPositions`. `DirectoriesRoot` can be set at startup, as C#'s.
+- `Provider/Server.hpp`: `LoadAllocatedPositions`, `SavePosition` and the `AllocatePosition` event; close-out by block; one ring per
+  product group and channel. The ServerStrategy has no rows and no socket.
+- `Provider/Client.hpp`, `Position.hpp`: `GetPosition(instrumentId, orderRowCount = 8)`; order slots and acked seqs on the position;
+  one ring reader per product group. `Tools/IdSet.hpp` is new.
+- **Breaks:** every process that maps the server's memory, CME's adapter, and position files written before the cutover (a
+  strategy's file needs its last line written again with a top-level `ServerName`).
+
+---
+
 ## AlgoState is 128 bytes, and holds the position's order slots (report 2026-10-12 §53, C# 7d9eee4 P95, lockstep L21)
 
 - `Execution/Order.hpp`: `AlgoState` is two cache lines: `Header` @0, `IsOrderActive` @8 (`Bitset64`), 48 reserved, `Timestamp`

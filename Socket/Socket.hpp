@@ -256,7 +256,7 @@ namespace Socket
 
 		// Takes ownership of `memory`: maps the whole region read-only and disposes the SharedMemory
 		// when this socket is disposed. Use this when the socket owns its backing region (e.g. a
-		// per-instrument broadcast ring); use the view ctor when the region is owned elsewhere.
+		// product group's broadcast ring); use the view ctor when the region is owned elsewhere.
 		ReadOnlySocket(std::string name, SharedMemory memory)
 			: ReadOnlySocket(std::move(name), memory.GetView(0, memory.Length(), Tools::Access::Read))
 		{
@@ -347,7 +347,7 @@ namespace Socket
 
 		// Takes ownership of `memory`: maps the whole region writable and disposes the SharedMemory
 		// when this socket is disposed. Use this when the socket owns its backing region (e.g. a
-		// per-instrument broadcast ring); use the view ctor when the region is owned elsewhere.
+		// product group's broadcast ring); use the view ctor when the region is owned elsewhere.
 		WriteOnlySocket(std::string name, SharedMemory memory)
 			: WriteOnlySocket(std::move(name), memory.GetView(0, memory.Length(), Tools::Access::Write))
 		{

@@ -266,7 +266,7 @@ namespace Execution
 	static_assert(Tools::PlainOldData<WorkingRisk>, "WorkingRisk must be unmanaged");
 
 	// Config, written on edits only: the firm's per instrument (ServerRiskLimits), checked by the server, and each strategy's
-	// per instrument (LocalRiskLimits), checked by that strategy's own RiskLayer. The live numbers are in WorkingRisk.
+	// per instrument (StrategyRiskLimits), checked by that strategy's own RiskLayer. The live numbers are in WorkingRisk.
 	struct RiskLimit
 	{
         Data::Header<OrderType> Header{};   // zero by default, as C#'s new RiskLimit() (its only constructor takes the id): so is a file line with no "Header"
