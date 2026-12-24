@@ -293,7 +293,8 @@ namespace Data
 		Tools::String8 Root;                     // @16: the product: ES, the option product EW1, a stock's ticker, an index's code, a pair BTC-USDT
 		Tools::String8 ProductGroupRoot;         // @24: the group CME counts message efficiency under (MDP3 SecurityGroup, tag 1151): ZC, SNVDA
 		int32_t ExchangeInstrumentId = 0;        // @32: the venue's own id; reused across years, never a catalog key (-1 none)
-		uint8_t _reserved1[4] = {};              // @36..@39
+		int16_t MarketDataChannelId = 0;         // @36: the exchange channel its data comes on (CME MDP3, tag 1180), stamped by the live feed's header; 0 in a backtest. Not in the JSON
+		uint8_t _reserved1[2] = {};              // @38..@39
 		double PointValue = 0;                   // @40: what a price move of 1.0 is worth, in Currency, on one contract (ES 50, ZC 50, BTC-USDT 0.00001)
 		double Multiplier = 0;                   // @48: one contract in its unit: 50 for ES, 5,000 bushels for ZC, 0.00001 BTC, 1,000,000 EUR, 1 share
 		double DisplayFactor = 0;                // @56: CME's display factor (tag 9787), which the C++ CME server reads; ends @63
@@ -329,7 +330,7 @@ namespace Data
 
 	static_assert(sizeof(InstrumentDefinition) == 64 && offsetof(InstrumentDefinition, Currency) == 4 && offsetof(InstrumentDefinition, TickRuleType) == 5);
 	static_assert(offsetof(InstrumentDefinition, Exchange) == 8 && offsetof(InstrumentDefinition, Root) == 16 && offsetof(InstrumentDefinition, ProductGroupRoot) == 24);
-	static_assert(offsetof(InstrumentDefinition, ExchangeInstrumentId) == 32 && offsetof(InstrumentDefinition, PointValue) == 40 && offsetof(InstrumentDefinition, Multiplier) == 48 && offsetof(InstrumentDefinition, DisplayFactor) == 56);
+	static_assert(offsetof(InstrumentDefinition, ExchangeInstrumentId) == 32 && offsetof(InstrumentDefinition, MarketDataChannelId) == 36 && offsetof(InstrumentDefinition, PointValue) == 40 && offsetof(InstrumentDefinition, Multiplier) == 48 && offsetof(InstrumentDefinition, DisplayFactor) == 56);
 
 	// What the server allocates or the feed moves on every row, @128: its ids, CoreGroup, trading status and price band, the price
 	// grid now and the fees. A value that changes over a contract's life holds its current value here: the tick size from a TickSize
@@ -341,8 +342,7 @@ namespace Data
 		int32_t InstrumentId = 0;                   // @4: -1 until a client allocates it
 		uint8_t CoreGroupId = 0;                    // @8
 		Data::TradingStatus TradingStatus{};        // @9
-		int8_t ProductGroupId = 0;                  // @10: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
-		bool IsImpliedMatching = false;             // @11: the exchange makes implied prices in this book now; false until the feed says. Server only
+		int16_t ProductGroupId = 0;                 // @10: its row in <server>/MessageEfficiency, set by the server at allocation; -1 until then
 		int32_t UpperTicksBound = std::numeric_limits<int32_t>::max();   // @12: the exchange's daily price band now, in grid ticks: nothing trades above it; INT32_MAX none. Server only (see Spec.md "Generic ticks")
 		int32_t LowerTicksBound = std::numeric_limits<int32_t>::min();   // @16: nothing trades below it; INT32_MIN none. Server only
 		Tools::Timestamp TradingStatusTimestamp = Tools::Timestamp(0);   // @20: exchange time TradingStatus last changed; MinValue never. Server only, written before TradingStatus
@@ -350,8 +350,8 @@ namespace Data
 		double InverseTickSize = 0;                 // @36: 1 / TickSize, written with it by SetTickSize only
 		Fee ExchangeMakerFee;                       // @44: the exchange's fee when our order was the passive one. The server's Fees file
 		Fee ExchangeTakerFee;                       // @53: the exchange's fee when our order took liquidity
-		Fee ClearingFee;                            // @62: the clearing fee; ends @70
-		uint8_t _reserved0 = 0;                     // @71
+		Fee ClearingFee;                            // @62: the clearing fee
+		bool IsImpliedMatching = false;             // @71: the exchange makes implied prices in this book now; false until the feed says. Server only; ends the 72 bytes
 
 		// Moves the price grid: TickSize and its inverse together, the inverse exact in decimal so RoundToTicks agrees with the grid.
 		void SetTickSize(double tickSize)
@@ -372,7 +372,6 @@ namespace Data
 				"CoreGroupId", &T::CoreGroupId,
 				"TradingStatus", &T::TradingStatus,
 				"ProductGroupId", &T::ProductGroupId,
-				"IsImpliedMatching", &T::IsImpliedMatching,
 				"UpperTicksBound", &T::UpperTicksBound,
 				"LowerTicksBound", &T::LowerTicksBound,
 				"TradingStatusTimestamp", &T::TradingStatusTimestamp,
@@ -380,14 +379,15 @@ namespace Data
 				"InverseTickSize", &T::InverseTickSize,
 				"ExchangeMakerFee", &T::ExchangeMakerFee,
 				"ExchangeTakerFee", &T::ExchangeTakerFee,
-				"ClearingFee", &T::ClearingFee
+				"ClearingFee", &T::ClearingFee,
+				"IsImpliedMatching", &T::IsImpliedMatching
 			);
 		};
 	};
 
 	static_assert(sizeof(InstrumentState) == 72, "InstrumentState size must be 72 bytes");
 	static_assert(offsetof(InstrumentState, InstrumentId) == 4 && offsetof(InstrumentState, CoreGroupId) == 8 && offsetof(InstrumentState, TradingStatus) == 9 && offsetof(InstrumentState, ProductGroupId) == 10);
-	static_assert(offsetof(InstrumentState, IsImpliedMatching) == 11 && offsetof(InstrumentState, UpperTicksBound) == 12 && offsetof(InstrumentState, LowerTicksBound) == 16);
+	static_assert(offsetof(InstrumentState, IsImpliedMatching) == 71 && offsetof(InstrumentState, UpperTicksBound) == 12 && offsetof(InstrumentState, LowerTicksBound) == 16);
 	static_assert(offsetof(InstrumentState, TradingStatusTimestamp) == 20 && offsetof(InstrumentState, TickSize) == 28 && offsetof(InstrumentState, InverseTickSize) == 36);
 	static_assert(offsetof(InstrumentState, ExchangeMakerFee) == 44 && offsetof(InstrumentState, ExchangeTakerFee) == 53 && offsetof(InstrumentState, ClearingFee) == 62);
 

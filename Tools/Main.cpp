@@ -2,6 +2,7 @@
 #include <cassert>
 #include "Timestamp.hpp"
 #include "Bitset.hpp"
+#include "IdSet.hpp"
 #include "Json.hpp"
 #include "String.hpp"
 #include "Clock.hpp"
@@ -24,6 +25,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <random>
+#include <set>
 #include <thread>
 #include <utility>
 #include <limits>
@@ -901,6 +904,63 @@ int main(int argc, char** argv)
             || Tools::GetTypeName<Tools::Bitset64>() != "Bitset`1")
         {
             std::cout << "FAIL: Bitset<T> narrow widths" << std::endl;
+            return 1;
+        }
+    }
+
+    // P96: IdSet, a Bitset64 for more than 64 ids: walked in order, against a std::set over random sets, clears and walks
+    {
+        bool isRight = true;
+        Tools::IdSet idSet(Tools::IdSet::s_maximumCapacity);
+        std::set<int32_t> expected;
+        auto matches = [&idSet, &expected]
+        {
+            std::vector<int32_t> walked;
+            for (int32_t id : idSet)
+                walked.push_back(id);
+            return walked == std::vector<int32_t>(expected.begin(), expected.end()) && idSet.IsEmpty() == expected.empty();
+        };
+        isRight &= idSet.IsEmpty() && matches() && idSet.IsEmptyOrContains(5);
+        std::mt19937 random(1);
+        for (int32_t step = 0; step < 20000; step++)
+        {
+            int32_t id = static_cast<int32_t>(random() % static_cast<uint32_t>(step % 3 == 0 ? Tools::IdSet::s_maximumCapacity : 300));
+            if (random() % 2 == 0)
+            {
+                idSet.Set(id);
+                expected.insert(id);
+            }
+            else
+            {
+                idSet.Clear(id);
+                expected.erase(id);
+            }
+            isRight &= idSet[id] == expected.contains(id);
+            if (step % 500 == 0)
+                isRight &= matches();
+        }
+        for (int32_t id : { 0, 63, 64, 4095, 4096, 262143 })
+        {
+            idSet.Set(id);
+            expected.insert(id);
+        }
+        isRight &= matches() && idSet[262143] && !idSet[262144] && !idSet[-1] && idSet.IsEmptyOrContains(64) && !idSet.IsEmptyOrContains(-1);
+        for (int32_t id : idSet)   // the id just returned may be cleared during the walk
+            idSet.Clear(id);
+        isRight &= idSet.IsEmpty();
+        idSet.Set(4097);
+        idSet.ClearAll();
+        expected.clear();
+        isRight &= matches();
+
+        int32_t thrownCount = 0;
+        for (int32_t capacity : { 0, -1, Tools::IdSet::s_maximumCapacity + 1 })
+            try { Tools::IdSet{ capacity }; } catch (const std::out_of_range&) { thrownCount++; }
+        for (int32_t id : { 64, -1 })
+            try { Tools::IdSet(64).Set(id); } catch (const std::out_of_range&) { thrownCount++; }
+        if (!isRight || thrownCount != 5)
+        {
+            std::cout << "FAIL: IdSet" << std::endl;
             return 1;
         }
     }

@@ -97,18 +97,32 @@ namespace Provider
 	};
 	static_assert(Tools::PlainOldData<AllocateInstrument>);
 
-	// A client's request for a position in an instrument it already reads: the server makes its position, risk-limit and
-	// working-risk rows and reads its orders on the instrument's CoreGroup. Sent on the admin channel and echoed back. A remote
-	// desk's GUI sends it to the Local Mirror with the header id alone, as it sends AllocateInstrument.
+	// A client's request to trade a position in an instrument it already reads, and the server's reply with the position's ids: an algo
+	// asks for its own strategy's, which the server makes the first time; a GUI for its principal's, or for any strategy's whose order
+	// it cancels. Either way the server then reads the client's orders on the instrument's CoreGroup. Sent on the admin channel and
+	// echoed back. The reply also tells Logging which symbol and strategy the position ids stand for, and the server keeps one line of
+	// it per position in the week's file (see Spec.md "Two pools of positions"). A remote desk's GUI sends it to the Local Mirror with
+	// the header id alone, as it sends AllocateInstrument.
 	struct AllocatePosition final
 	{
 		Data::Header<AllocateType> Header = Data::Header<AllocateType>(AllocateType::Position);
-		int32_t ClientId = -1;
+		int32_t ClientId = -1;             // who asks
+		int32_t StrategyId = -1;           // whose position: that strategy's client id, or 0 for the server's own
 		int32_t InstrumentHeaderId = -1;
 		int32_t InstrumentId = -1;
+		int32_t OrderRowCount = Execution::OrderIdAllocator::DefaultOrdersPerPosition;   // the working orders it may have at once, 1 to 64, 0 for none yet; the reply says how many it has
+		int32_t OrderRowStart = -1;        // the server's from here on
+		int32_t StrategyPositionId = -1;   // -1 for the server's own position
+		int32_t ServerPositionId = -1;
+		int32_t ExchangeInstrumentId = -1;
+		Tools::String64 Symbol;
+		Tools::String256 StrategyName;     // the strategy's name, its directory's last part; the server's for its own positions
 
 		// The reply to this request when the server refuses it: InstrumentId -1, on which the client throws.
 		AllocatePosition NewRefused() const { AllocatePosition refused = *this; refused.InstrumentId = -1; return refused; }
+
+		// A template order id of this position: no sender yet.
+		Execution::OrderId NewOrderId() const { return Execution::OrderId().PositionId(StrategyPositionId < 0 ? ServerPositionId : StrategyPositionId).IsServerPosition(StrategyPositionId < 0); }
 
 		std::string ToString() const
 		{
@@ -121,8 +135,16 @@ namespace Provider
 			static constexpr auto value = glz::object(
 				"Header", &T::Header,
 				"ClientId", &T::ClientId,
+				"StrategyId", &T::StrategyId,
 				"InstrumentHeaderId", &T::InstrumentHeaderId,
-				"InstrumentId", &T::InstrumentId
+				"InstrumentId", &T::InstrumentId,
+				"OrderRowCount", &T::OrderRowCount,
+				"OrderRowStart", &T::OrderRowStart,
+				"StrategyPositionId", &T::StrategyPositionId,
+				"ServerPositionId", &T::ServerPositionId,
+				"ExchangeInstrumentId", &T::ExchangeInstrumentId,
+				"Symbol", &T::Symbol,
+				"StrategyName", &T::StrategyName
 			);
 		};
 	};
@@ -131,9 +153,7 @@ namespace Provider
 	struct ControlAlgoStatus final
 	{
 		Data::Header<ControlType> Header = Data::Header<ControlType>(ControlType::AlgoStatus);
-		int32_t ClientId = -1;
-		int32_t StrategyId = -1;
-		int32_t InstrumentId = -1;
+		Execution::OrderId OrderId;   // a template: the GUI that sent it and the position whose switch it turns; the server's position is the master switch
 		Execution::AlgoStatus AlgoStatus = Execution::AlgoStatus::Stopped;
 
 		std::string ToString() const
@@ -146,44 +166,40 @@ namespace Provider
 			using T = ControlAlgoStatus;
 			static constexpr auto value = glz::object(
 				"Header", &T::Header,
-				"ClientId", &T::ClientId,
-				"StrategyId", &T::StrategyId,
-				"InstrumentId", &T::InstrumentId,
+				"OrderId", &T::OrderId,
 				"AlgoStatus", &T::AlgoStatus
 			);
 		};
 	};
 	static_assert(Tools::PlainOldData<ControlAlgoStatus>);
-	static_assert(sizeof(ControlAlgoStatus) == 17, "ControlAlgoStatus must be 17 bytes");
+	static_assert(sizeof(ControlAlgoStatus) == 13 && offsetof(ControlAlgoStatus, OrderId) == 4 && offsetof(ControlAlgoStatus, AlgoStatus) == 12);
 
-	// Operator request to change a risk limit: the firm's (StrategyId 0) or a strategy's. Sent on the instrument's CoreGroup
+	// Operator request to change a risk limit: the firm's (a server position's) or a strategy's. Sent on the instrument's CoreGroup
 	// EXECUTION channel (not admin), so the CoreGroup thread - every RiskLimit row's sole writer - applies it. The server owns
 	// every limit row and a client never sends one; the request carries only the config fields.
 	struct ControlRiskLimit final
 	{
 		Data::Header<ControlType> Header = Data::Header<ControlType>(ControlType::RiskLimit);
-		int32_t ClientId = -1;
-		int32_t StrategyId = -1;   // the row edited: 0 the firm's, otherwise that strategy's
-		int32_t InstrumentId = -1;
+		Execution::OrderId OrderId;   // a template: the GUI that sent it and the position whose limit it edits; a server position's is the firm's
 		int32_t MaxOrderQuantity = 0;
 		int32_t MaxPositionQuantity = 0;
 		int32_t MaxFillsPerSession = 0;
 
-		// A limit row's limits for its instrument, with no client or strategy yet: the sender stamps those.
-		static ControlRiskLimit FromRiskLimit(const Execution::RiskLimit& riskLimit)
+		// A limit row's limits for this position, from this sender.
+		static ControlRiskLimit FromRiskLimit(const Execution::RiskLimit& riskLimit, Execution::OrderId orderId)
 		{
 			ControlRiskLimit controlRiskLimit;
-			controlRiskLimit.InstrumentId = riskLimit.InstrumentId;
+			controlRiskLimit.OrderId = orderId;
 			controlRiskLimit.MaxOrderQuantity = riskLimit.MaxOrderQuantity;
 			controlRiskLimit.MaxPositionQuantity = riskLimit.MaxPositionQuantity;
 			controlRiskLimit.MaxFillsPerSession = riskLimit.MaxFillsPerSession;
 			return controlRiskLimit;
 		}
 
-		// These limits as an unstamped limit row for the instrument.
-		Execution::RiskLimit NewRiskLimit() const
+		// These limits as an unstamped limit row for the position's instrument.
+		Execution::RiskLimit NewRiskLimit(int32_t instrumentId) const
 		{
-			Execution::RiskLimit riskLimit(InstrumentId);
+			Execution::RiskLimit riskLimit(instrumentId);
 			riskLimit.MaxOrderQuantity = MaxOrderQuantity;
 			riskLimit.MaxPositionQuantity = MaxPositionQuantity;
 			riskLimit.MaxFillsPerSession = MaxFillsPerSession;
@@ -191,7 +207,7 @@ namespace Provider
 		}
 
 		// The same limits on the same row as a request, left waiting for an answer instead of applied.
-		struct RiskLimitRequest NewRiskLimitRequest() const;   // defined below RiskLimitRequest
+		struct RiskLimitRequest NewRiskLimitRequest(int32_t instrumentId) const;   // defined below RiskLimitRequest
 
 		std::string ToString() const
 		{
@@ -203,9 +219,7 @@ namespace Provider
 			using T = ControlRiskLimit;
 			static constexpr auto value = glz::object(
 				"Header", &T::Header,
-				"ClientId", &T::ClientId,
-				"StrategyId", &T::StrategyId,
-				"InstrumentId", &T::InstrumentId,
+				"OrderId", &T::OrderId,
 				"MaxOrderQuantity", &T::MaxOrderQuantity,
 				"MaxPositionQuantity", &T::MaxPositionQuantity,
 				"MaxFillsPerSession", &T::MaxFillsPerSession
@@ -223,23 +237,22 @@ namespace Provider
 		Denied = 3,
 	};
 
-	// GUI -> server: asks for new limits (Requested), or answers the waiting ask with a copy of it (Approved, Denied). Sent on the
-	// instrument's CoreGroup EXECUTION channel, like ControlRiskLimit. The server keeps one waiting ask per strategy and instrument in
-	// <server>/RiskLimitRequests, a new ask replacing it, and applies an answer only to the ask it copies (see Spec.md).
+	// GUI -> server: asks for new limits on a server position, the firm's (Requested), or answers the waiting ask with a copy of it
+	// (Approved, Denied). Sent on the instrument's CoreGroup EXECUTION channel, like ControlRiskLimit. The server keeps one waiting ask
+	// per server position in <server>/ServerRiskLimitRequests, a new ask replacing it, and applies an answer only to the ask it copies (see Spec.md).
 	struct RiskLimitRequest final
 	{
 		Data::Header<ControlType> Header = Data::Header<ControlType>(ControlType::RiskLimitRequest);
-		int32_t ClientId = -1;     // the GUI that sent it
-		int32_t StrategyId = -1;   // the limit asked for: 0 the firm's, otherwise that strategy's
+		Execution::OrderId OrderId;   // a template: the GUI that sent it and the server position whose limit it asks for
 		RiskLimitRequestState State = RiskLimitRequestState::None;
 		Execution::RiskLimit RiskLimit = Execution::RiskLimit(-1);   // the limits asked for: 0s and Timestamp MinValue until the server stamps it on arrival; an answer echoes that stamp
 
 		// This GUI's answer to the request: a copy of it in the given state.
-		RiskLimitRequest NewAnswer(RiskLimitRequestState state, int32_t clientId) const
+		RiskLimitRequest NewAnswer(RiskLimitRequestState state, Execution::OrderId orderId) const
 		{
 			RiskLimitRequest answer = *this;
 			answer.State = state;
-			answer.ClientId = clientId;
+			answer.OrderId = orderId;
 			return answer;
 		}
 
@@ -253,8 +266,7 @@ namespace Provider
 			using T = RiskLimitRequest;
 			static constexpr auto value = glz::object(
 				"Header", &T::Header,
-				"ClientId", &T::ClientId,
-				"StrategyId", &T::StrategyId,
+				"OrderId", &T::OrderId,
 				"State", &T::State,
 				"RiskLimit", &T::RiskLimit
 			);
@@ -262,36 +274,34 @@ namespace Provider
 	};
 	static_assert(Tools::PlainOldData<RiskLimitRequest>);
 
-	inline RiskLimitRequest ControlRiskLimit::NewRiskLimitRequest() const
+	inline RiskLimitRequest ControlRiskLimit::NewRiskLimitRequest(int32_t instrumentId) const
 	{
 		RiskLimitRequest riskLimitRequest;
-		riskLimitRequest.ClientId = ClientId;
-		riskLimitRequest.StrategyId = StrategyId;
+		riskLimitRequest.OrderId = OrderId;
 		riskLimitRequest.State = RiskLimitRequestState::Requested;
-		riskLimitRequest.RiskLimit = NewRiskLimit();
+		riskLimitRequest.RiskLimit = NewRiskLimit(instrumentId);
 		return riskLimitRequest;
 	}
 	static_assert(sizeof(Execution::RiskLimit) == 28);
-	static_assert(sizeof(RiskLimitRequest) == 41 && offsetof(RiskLimitRequest, ClientId) == 4 && offsetof(RiskLimitRequest, StrategyId) == 8
+	static_assert(sizeof(RiskLimitRequest) == 41 && offsetof(RiskLimitRequest, OrderId) == 4
 		&& offsetof(RiskLimitRequest, State) == 12 && offsetof(RiskLimitRequest, RiskLimit) == 13);
 
 	// Server workspace -> server request: moves Quantity of the from book's position into the to book at Price, as two Transfer fills;
-	// the firm's row does not move (see Spec.md "Position transfer").
+	// the firm's row does not move, so a transfer from or to the ServerStrategy, whose book is what the firm holds beyond its strategies,
+	// is one fill, in the other book (see Spec.md "Position transfer").
 	struct ControlTransferPosition final
 	{
 		Data::Header<ControlType> Header = Data::Header<ControlType>(ControlType::TransferPosition);
-		int32_t ClientId = -1;          // the requesting GUI's: each Transfer fill's order id carries it, so neither counts as an algo's
-		int32_t InstrumentId = -1;
-		int32_t FromStrategyId = -1;    // 0 the ServerStrategy
-		int32_t ToStrategyId = -1;
+		Execution::OrderId FromOrderId; // templates, one per book: the requesting GUI's client id and the book's position, the server's for the
+		Execution::OrderId ToOrderId;   // ServerStrategy. Each Transfer fill carries its book's; IsManual, so it never counts as an algo's
 		int32_t Quantity = 0;           // the part of the from book's position that moves, signed as that position
 		double Price = Tools::NaN;      // C#'s double.NaN bits (0xFFF8...)
 
-		// The Transfer fill that books quantity to this strategy at the transfer's price; both fills of a transfer share its FillId.
-		Execution::Fill NewTransferFill(int32_t strategyId, int32_t quantity, Tools::Timestamp timestamp) const
+		// The Transfer fill that books quantity to this position at the transfer's price; both fills of a transfer share its FillId.
+		Execution::Fill NewTransferFill(Execution::OrderId orderId, int32_t quantity, Tools::Timestamp timestamp) const
 		{
 			Execution::Fill fill;
-			fill.OrderHeader.OrderId = Execution::OrderId().ClientId(ClientId).StrategyId(strategyId).InstrumentId(InstrumentId);
+			fill.OrderHeader.OrderId = orderId;
 			fill.OrderHeader.ExchangeTimestamp = timestamp;
 			fill.OrderHeader.NicTimestamp = timestamp;
 			fill.FillId = static_cast<uint64_t>(timestamp.NanosSinceEpoch);
@@ -311,19 +321,18 @@ namespace Provider
 			using T = ControlTransferPosition;
 			static constexpr auto value = glz::object(
 				"Header", &T::Header,
-				"ClientId", &T::ClientId,
-				"InstrumentId", &T::InstrumentId,
-				"FromStrategyId", &T::FromStrategyId,
-				"ToStrategyId", &T::ToStrategyId,
+				"FromOrderId", &T::FromOrderId,
+				"ToOrderId", &T::ToOrderId,
 				"Quantity", &T::Quantity,
 				"Price", &T::Price
 			);
 		};
 	};
 	static_assert(Tools::PlainOldData<ControlTransferPosition>);
-	static_assert(sizeof(ControlTransferPosition) == 32 && offsetof(ControlTransferPosition, Quantity) == 20 && offsetof(ControlTransferPosition, Price) == 24);
-	static_assert(sizeof(ControlRiskLimit) == 28, "ControlRiskLimit must be 28 bytes");
-	static_assert(offsetof(ControlRiskLimit, StrategyId) == 8 && offsetof(ControlRiskLimit, MaxFillsPerSession) == 24);
+	static_assert(sizeof(ControlTransferPosition) == 32 && offsetof(ControlTransferPosition, FromOrderId) == 4 && offsetof(ControlTransferPosition, ToOrderId) == 12
+		&& offsetof(ControlTransferPosition, Quantity) == 20 && offsetof(ControlTransferPosition, Price) == 24);
+	static_assert(sizeof(ControlRiskLimit) == 24 && offsetof(ControlRiskLimit, OrderId) == 4 && offsetof(ControlRiskLimit, MaxOrderQuantity) == 12
+		&& offsetof(ControlRiskLimit, MaxPositionQuantity) == 16 && offsetof(ControlRiskLimit, MaxFillsPerSession) == 20);
 
 	// One row per CoreGroup in the server-written CoreGroups shared array (index == CoreGroupId):
 	// the group's name and the cores its threads pin to. Loaded from <server>/CoreGroups/
@@ -371,60 +380,66 @@ namespace Provider
 
 	struct ServerHeader final
 	{
-		Tools::String256 ServerName;   // 256 bytes since 2026-10-20 (was 128): names are full folder paths
-		Tools::Timestamp Timestamp;   // unused since 2026-11-04 (was the simulation clock); kept for the layout
-		int32_t InstrumentsCapacity = 4096;
-		int32_t InstrumentsCount = 0;
+		static constexpr int32_t s_defaultInstrumentIdsCapacity = 16'384;
 
-		Tools::Bitset64 InstrumentIds = Tools::Bitset64();
-		Tools::Bitset64 ClientIds = Tools::Bitset64();
-		// Which CoreGroups (trading segments) exist => the per-socket channel layout. Channel index
-		// == CoreGroupId: bit 0 = admin, bits 1..7 = execution. The client reads this at connect to
-		// size its channels. WIRE FIELD — the C# side must mirror it byte-for-byte.
+		Tools::String256 ServerName;                 // @0: a full folder path
+
+		// Each table's capacity, fixed while the server runs, and how many rows are in use: ids are handed out in order, so 0 to count - 1
+		int32_t InstrumentsCapacity = 16'384;        // @256: the instruments it knows (InstrumentHeaders)
+		int32_t InstrumentsCount = 0;                // @260
+		int32_t InstrumentIdsCapacity = s_defaultInstrumentIdsCapacity;   // @264: the instruments in use: a client reads their data
+		int32_t InstrumentIdsCount = 0;              // @268
+		int32_t StrategyPositionsCapacity = 8'192;   // @272: over all strategies
+		int32_t StrategyPositionsCount = 0;          // @276
+		int32_t ServerPositionsCapacity = 8'192;     // @280: the server's own positions, one per instrument some strategy or server workspace trades
+		int32_t ServerPositionsCount = 0;            // @284
+		int32_t AlgoOrderRowsCapacity = 65'536;      // @288: the strategy positions' order blocks, 8 to 64 rows each
+		int32_t AlgoOrderRowsCount = 0;              // @292
+		int32_t ProductGroupsCapacity = 1'024;       // @296: message-efficiency rows
+
+		Tools::Bitset64 ClientIds = Tools::Bitset64();      // @300
+		// @308: which CoreGroups (trading segments) exist => who reads which channel. Channel index == CoreGroupId: bit 0 = admin, bits 1..7 = execution.
 		Tools::Bitset64 CoreGroupIds = Tools::Bitset64();
-
-		int32_t OrdersPerClient = 64;
 
 		// Client sockets outlive their client process: a dropped client goes Detached instead of
 		// being disposed, so the server keeps writing into its ring and the audit tap keeps reading.
-		// WIRE FIELD — the C# side must mirror it byte-for-byte.
-		bool Persistance = true;
+		bool Persistance = true;                     // @316
 
-		// WIRE FIELD, offset 301: the publishing server's process id, stamped by ServerContext::Connect; a new value means the server restarted.
-		int32_t ServerProcessId = 0;
-
-		int32_t OrdersCapacity() const
-		{
-			return OrdersPerClient * ClientIds.Length();
-		}
-
-		int32_t LocalPositionsCapacity() const
-		{
-			return InstrumentIds.Length() * ClientIds.Length();
-		}
+		// The publishing server's process id, stamped by ServerContext::Connect; a new value means the server restarted.
+		int32_t ServerProcessId = 0;                 // @317
 
 		struct glaze
 		{
 			using T = ServerHeader;
 			static constexpr auto value = glz::object(
-				"OrdersCapacity", glz::custom<glz::skip{}, &T::OrdersCapacity>,
-				"LocalPositionsCapacity", glz::custom<glz::skip{}, &T::LocalPositionsCapacity>,
 				"ServerName", &T::ServerName,
-				"Timestamp", &T::Timestamp,
 				"InstrumentsCapacity", &T::InstrumentsCapacity,
 				"InstrumentsCount", &T::InstrumentsCount,
-				"InstrumentIds", &T::InstrumentIds,
+				"InstrumentIdsCapacity", &T::InstrumentIdsCapacity,
+				"InstrumentIdsCount", &T::InstrumentIdsCount,
+				"StrategyPositionsCapacity", &T::StrategyPositionsCapacity,
+				"StrategyPositionsCount", &T::StrategyPositionsCount,
+				"ServerPositionsCapacity", &T::ServerPositionsCapacity,
+				"ServerPositionsCount", &T::ServerPositionsCount,
+				"AlgoOrderRowsCapacity", &T::AlgoOrderRowsCapacity,
+				"AlgoOrderRowsCount", &T::AlgoOrderRowsCount,
+				"ProductGroupsCapacity", &T::ProductGroupsCapacity,
 				"ClientIds", &T::ClientIds,
 				"CoreGroupIds", &T::CoreGroupIds,
-				"OrdersPerClient", &T::OrdersPerClient,
 				"Persistance", &T::Persistance,
 				"ServerProcessId", &T::ServerProcessId
 			);
 		};
 	};
 	static_assert(Tools::PlainOldData<ServerHeader>);
-	// ServerProcessId is the newest wire field; C# asserts the same size at type-init.
-	static_assert(sizeof(ServerHeader) == 305 && offsetof(ServerHeader, Persistance) == 300 && offsetof(ServerHeader, ServerProcessId) == 301);
+	// The wire contract with C#, which asserts the same size at type-init.
+	static_assert(sizeof(ServerHeader) == 321 && offsetof(ServerHeader, InstrumentsCapacity) == 256 && offsetof(ServerHeader, InstrumentsCount) == 260
+		&& offsetof(ServerHeader, InstrumentIdsCapacity) == 264 && offsetof(ServerHeader, InstrumentIdsCount) == 268
+		&& offsetof(ServerHeader, StrategyPositionsCapacity) == 272 && offsetof(ServerHeader, StrategyPositionsCount) == 276
+		&& offsetof(ServerHeader, ServerPositionsCapacity) == 280 && offsetof(ServerHeader, ServerPositionsCount) == 284
+		&& offsetof(ServerHeader, AlgoOrderRowsCapacity) == 288 && offsetof(ServerHeader, AlgoOrderRowsCount) == 292
+		&& offsetof(ServerHeader, ProductGroupsCapacity) == 296 && offsetof(ServerHeader, ClientIds) == 300 && offsetof(ServerHeader, CoreGroupIds) == 308
+		&& offsetof(ServerHeader, Persistance) == 316 && offsetof(ServerHeader, ServerProcessId) == 317);
 
 	static_assert(offsetof(AllocateInstrument, ClientId) == 4
 		&& offsetof(AllocateInstrument, InstrumentHeaderId) == 8
@@ -432,10 +447,11 @@ namespace Provider
 		&& offsetof(AllocateInstrument, ExchangeInstrumentId) == 16
 		&& offsetof(AllocateInstrument, Symbol) == 20);
 	static_assert(sizeof(Data::Header<AllocateType>) == 4);
-	static_assert(sizeof(AllocatePosition) == sizeof(Data::Header<AllocateType>) + 12
-		&& offsetof(AllocatePosition, ClientId) == sizeof(Data::Header<AllocateType>)
-		&& offsetof(AllocatePosition, InstrumentHeaderId) == sizeof(Data::Header<AllocateType>) + 4
-		&& offsetof(AllocatePosition, InstrumentId) == sizeof(Data::Header<AllocateType>) + 8);
+	static_assert(sizeof(AllocatePosition) == 360 && offsetof(AllocatePosition, ClientId) == 4 && offsetof(AllocatePosition, StrategyId) == 8
+		&& offsetof(AllocatePosition, InstrumentHeaderId) == 12 && offsetof(AllocatePosition, InstrumentId) == 16
+		&& offsetof(AllocatePosition, OrderRowCount) == 20 && offsetof(AllocatePosition, OrderRowStart) == 24
+		&& offsetof(AllocatePosition, StrategyPositionId) == 28 && offsetof(AllocatePosition, ServerPositionId) == 32
+		&& offsetof(AllocatePosition, ExchangeInstrumentId) == 36 && offsetof(AllocatePosition, Symbol) == 40 && offsetof(AllocatePosition, StrategyName) == 104);
 
 #pragma pack(pop)
 }

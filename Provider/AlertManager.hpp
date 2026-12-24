@@ -499,7 +499,7 @@ namespace Provider
 		static void WriteToSocket(State& state, Alert alert)
 		{
 			if (const Execution::OrderRejected* orderRejected = std::get_if<Execution::OrderRejected>(&alert.Object))
-				alert.Symbol = GetSymbol(state.Context, orderRejected->OrderHeader.OrderId.InstrumentId());
+				alert.Symbol = GetSymbol(state.Context, state.Context.GetInstrumentId(orderRejected->OrderHeader.OrderId));
 			const int32_t length = alert.ToBytes(state.Buffer);
 			state.Logger->Write(std::span<const uint8_t>(state.Buffer.data(), static_cast<size_t>(length)));
 		}

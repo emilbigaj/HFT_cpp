@@ -43,6 +43,12 @@ int main()
         server.SaveInstrument(allocateInstrument, week);
     };
 
+    // The week's position ids and order rows as they were, then each new one appended
+    server.LoadAllocatedPositions(week);
+    server.AllocatePosition = [&server, week](const Provider::AllocatePosition& allocatePosition) {
+        server.SavePosition(allocatePosition, week);
+    };
+
     // Every position the server holds that is not flat, whether or not its strategy is started (see Spec.md)
     server.LoadPositions();
 

@@ -799,7 +799,7 @@ namespace Execution
 	struct PositionOrderTarget
 	{
 		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::PositionOrderTarget);   // @0: 4 bytes, the type in the first
-		Execution::OrderHeader OrderHeader;                                     // @4: a template OrderId; Seq +1 per accepted change and both timestamps = accepted at, by the server
+		Execution::OrderHeader OrderHeader;                                     // @4: a template OrderId (sender, position); Seq +1 per accepted change and both timestamps = accepted at, by the server
 		Execution::PositionOrderType PositionOrderType = Execution::PositionOrderType::Pegged;   // @32
 		Execution::ReferencePriceType ReferencePriceType = Execution::ReferencePriceType::Best;  // @33
 		Execution::OrderStateStatus PositionOrderTargetStatus = Execution::OrderStateStatus::Done;   // @34: Active: the algo works it; Done: none (a cancel writes Done)
@@ -901,16 +901,16 @@ namespace Execution
 		positionOrderState.PositionOrderStateStatus = positionOrderStateStatus;
 	}
 
-	// One client's row for one position: its active orders, and what its algo is doing because the strategy's code said so, and why
+	// One strategy position's algo: its active orders, and what its algo is doing because the strategy's code said so, and why
 	// (for each AlgoBehaviour, the reasons holding it on; several can hold at once, like a reject's reasons). Written only by that
-	// client's Position, on the strategy thread, when an order starts or ends or a reason changes (the server resets it at
+	// strategy's Position, on the strategy thread, when an order starts or ends or a reason changes (the server resets it at
 	// allocation); never on a channel (see Spec.md "Algo behaviours"). 128 bytes, packed: two cache lines, the orders in the first,
 	// the behaviours and their timestamp (read together) in the second; 192 bytes with 16 x Bitset64 before 2026-12-21.
 	struct AlgoState
 	{
 		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::AlgoState);   // @0
 		uint8_t _reserved4[4] = {};                                             // @4..@7
-		Tools::Bitset64 IsOrderActive;                                          // @8: the client's order slots working for this position, set at Create, cleared at Done
+		Tools::Bitset64 IsOrderActive;                                          // @8: the slots of the position's order block in use, set at Create, cleared at Done
 		uint8_t _reserved16[48] = {};                                           // @16..@63
 		Tools::Timestamp Timestamp;                                             // @64, the second line: when a reason last changed
 		std::array<Tools::Bitset32, 14> ReasonsByBehaviour{};                   // @72: indexed by AlgoBehaviour, bit n = AlgoBehaviourReason n holds it on
@@ -982,20 +982,36 @@ struct Tools::EnumJsonConverter<Execution::AlgoStatus>
 
 namespace Execution
 {
-	// Two cache lines: the first holds what the order path reads, the fee totals start the second
+	// One position: a strategy's in an instrument, or the server's own in it (every strategy's fills summed). The first cache line says
+	// which it is and never changes after its allocation, AlgoStatus apart (a user's click), so every process reads it without waiting
+	// for the core that books fills; the second is what a fill moves. Written by the server only: at allocation on its admin thread, then
+	// on the instrument's CoreGroup thread. Hot path (see Spec.md "Two pools of positions").
 	struct PositionHeader
 	{
-		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::Position);
-		Execution::OrderHeader OrderHeader;
-		int32_t Quantity = 0;
-		Tools::Nanouble AvgPrice = Tools::NaN;   // C#'s double.NaN bits (0xFFF8...), as every NaN this row holds
-		double RealizedProfit = 0.0;
-        int32_t QuantityTraded = 0;
-        Execution::AlgoStatus AlgoStatus = Execution::AlgoStatus::Stopped;
-		uint8_t _reserved0[7] = {};   // @57..@63: the first cache line ends here
-		double ExchangeFees = 0;      // @64: exchange fees paid on this book's fills, in dollars; negative is earned (rebates). Already taken out of RealizedProfit
-		double ClearingFees = 0;      // @72: clearing fees paid on this book's fills, in dollars. Already taken out of RealizedProfit
-		uint8_t _reserved1[48] = {};  // @80..@127
+		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::Position);   // @0
+		int32_t StrategyPositionId = -1;         // @4: its row in StrategyPositionHeaders; -1 for the server's own position
+		int32_t ServerPositionId = -1;           // @8: the server's position in the same instrument (its own row, for the server's)
+		int32_t InstrumentId = -1;               // @12
+		uint8_t StrategyId = 0;                  // @16: whose book: the strategy's client id, 0 for the server's
+		Execution::AlgoStatus AlgoStatus = Execution::AlgoStatus::Stopped;   // @17: the one field here that changes; the server's row holds the master switch
+		uint8_t _reserved18[2] = {};             // @18..@19
+		int32_t OrderRowStart = 0;               // @20: its block of algo order rows: the first,
+		uint8_t OrderRowCount = 0;               // @24: and how many (8 unless the strategy asked for more), set once by the strategy's first ask; 0 until then, and for the server's
+		uint8_t _reserved25[3] = {};             // @25..@27
+		std::array<int32_t, 6> LegPositionIds{}; // @28: a spread's legs' positions, in its instrument's leg order, from the same pool as itself; zeros for an outright
+		uint8_t _reserved52[12] = {};            // @52..@63
+		Execution::OrderId OrderId;              // @64, the second line: the last fill's order
+		Tools::Timestamp ExchangeTimestamp;      // @72: and its times; or a switch's
+		Tools::Timestamp NicTimestamp;           // @80
+		int32_t Quantity = 0;                    // @88
+		int32_t QuantityTraded = 0;              // @92
+		Tools::Nanouble AvgPrice = Tools::NaN;   // @96: C#'s double.NaN bits (0xFFF8...), as every NaN this row holds
+		double RealizedProfit = 0.0;             // @104
+		double ExchangeFees = 0;                 // @112: exchange fees paid on this book's fills, in dollars; negative is earned (rebates). Already taken out of RealizedProfit
+		double ClearingFees = 0;                 // @120: clearing fees paid on this book's fills, in dollars. Already taken out of RealizedProfit
+
+		// False for a row no position was ever written to. Why by the type byte: it is in the line that never changes, the row's sequence is not.
+		ALWAYS_INLINE bool IsAllocated() const { return Header.Type == OrderType::Position; }
 
 		// The tickSize parameter is gone: fill.Price is already a price (leg fills arrive at
 		// increments finer than the trading grid, so ticks cannot represent them).
@@ -1006,7 +1022,9 @@ namespace Execution
 		{
 			int32_t quantity = fill.Quantity;
 			double price = fill.Price;
-			OrderHeader = fill.OrderHeader;
+			OrderId = fill.OrderHeader.OrderId;
+			ExchangeTimestamp = fill.OrderHeader.ExchangeTimestamp;
+			NicTimestamp = fill.OrderHeader.NicTimestamp;
 
 			int32_t oldQty = Quantity;
 			int32_t newQty = oldQty + quantity;
@@ -1063,12 +1081,21 @@ namespace Execution
 			using T = PositionHeader;
 			static constexpr auto value = glz::object(
 				"Header", &T::Header,
-				"OrderHeader", &T::OrderHeader,
+				"StrategyPositionId", &T::StrategyPositionId,
+				"ServerPositionId", &T::ServerPositionId,
+				"InstrumentId", &T::InstrumentId,
+				"StrategyId", &T::StrategyId,
+				"AlgoStatus", &T::AlgoStatus,
+				"OrderRowStart", &T::OrderRowStart,
+				"OrderRowCount", &T::OrderRowCount,
+				"LegPositionIds", &T::LegPositionIds,
+				"OrderId", &T::OrderId,
+				"ExchangeTimestamp", &T::ExchangeTimestamp,
+				"NicTimestamp", &T::NicTimestamp,
 				"Quantity", &T::Quantity,
+				"QuantityTraded", &T::QuantityTraded,
 				"AvgPrice", &T::AvgPrice,
 				"RealizedProfit", &T::RealizedProfit,
-				"QuantityTraded", &T::QuantityTraded,
-				"AlgoStatus", &T::AlgoStatus,
 				"ExchangeFees", &T::ExchangeFees,
 				"ClearingFees", &T::ClearingFees
 			);
@@ -1076,7 +1103,12 @@ namespace Execution
 	};
 
 	static_assert(sizeof(PositionHeader) == 128, "PositionHeader must be 128 bytes");
-	static_assert(offsetof(PositionHeader, AlgoStatus) == 56 && offsetof(PositionHeader, ExchangeFees) == 64 && offsetof(PositionHeader, ClearingFees) == 72);
+	static_assert(offsetof(PositionHeader, StrategyPositionId) == 4 && offsetof(PositionHeader, ServerPositionId) == 8 && offsetof(PositionHeader, InstrumentId) == 12
+		&& offsetof(PositionHeader, StrategyId) == 16 && offsetof(PositionHeader, AlgoStatus) == 17 && offsetof(PositionHeader, OrderRowStart) == 20
+		&& offsetof(PositionHeader, OrderRowCount) == 24 && offsetof(PositionHeader, LegPositionIds) == 28);
+	static_assert(offsetof(PositionHeader, OrderId) == 64 && offsetof(PositionHeader, ExchangeTimestamp) == 72 && offsetof(PositionHeader, NicTimestamp) == 80
+		&& offsetof(PositionHeader, Quantity) == 88 && offsetof(PositionHeader, QuantityTraded) == 92 && offsetof(PositionHeader, AvgPrice) == 96
+		&& offsetof(PositionHeader, RealizedProfit) == 104 && offsetof(PositionHeader, ExchangeFees) == 112 && offsetof(PositionHeader, ClearingFees) == 120);
 
 	// Field offsets, not just sizes. Every divergence found against the C# side so far had the right
 	// total size and the wrong field order, which sizeof alone cannot catch.
@@ -1102,9 +1134,6 @@ namespace Execution
 		&& offsetof(OrderRejected, OrderRejectedSource) == 33
 		&& offsetof(OrderRejected, OrderProfile) == 36
 		&& offsetof(OrderRejected, OrderRejectedReasons) == 44);
-	static_assert(offsetof(PositionHeader, OrderHeader) == 4 && offsetof(PositionHeader, Quantity) == 32
-		&& offsetof(PositionHeader, AvgPrice) == 36 && offsetof(PositionHeader, RealizedProfit) == 44
-		&& offsetof(PositionHeader, QuantityTraded) == 52 && offsetof(PositionHeader, AlgoStatus) == 56);
 
 #pragma pack(pop)
 }

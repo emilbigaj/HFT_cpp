@@ -47,13 +47,15 @@ namespace Socket
 		// "The ring's channel layout is constant"). Who reads which channel is decided by allocation, not by the layout.
 		static inline const std::vector<int32_t> ChannelLengths = std::vector<int32_t>(static_cast<size_t>(ChannelCount), ChannelLength);
 
-		// Per-instrument broadcast ring: one writer (the server), many readers (subscribed clients).
-		// Named "{serverName}_{symbol}_data"; Tools::Memory sanitizes the name (spaces/dashes are fine).
-		static constexpr int32_t InstrumentDataChannelLength = Tools::Memory::HugePageLength;
+		// Broadcast ring of one product group's data on one exchange channel: one writer (the server's thread for that channel), many
+		// readers (subscribed processes). Every instrument of the group shares it, spreads included, so a thousand of them cost one ring.
+		// Named "{serverName}_{productGroupRoot}_{marketDataChannelId}_data"; Tools::Memory sanitizes the name (spaces/dashes are fine).
+		// Its length holds over a second of the busiest group's worst recorded burst: a reader never notices being lapped (see Spec.md "One ring per product group").
+		static constexpr int32_t MarketDataRingLength = 8 * Tools::Memory::HugePageLength;
 
-		static std::string GetInstrumentDataName(const std::string& serverName, const std::string& symbol)
+		static std::string GetMarketDataRingName(const std::string& serverName, const std::string& productGroupRoot, int32_t marketDataChannelId)
 		{
-			return serverName + "_" + symbol + "_data";
+			return serverName + "_" + productGroupRoot + "_" + std::to_string(marketDataChannelId) + "_data";
 		}
 	};
 

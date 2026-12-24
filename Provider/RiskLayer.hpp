@@ -27,9 +27,13 @@ enum class RiskRoom : uint8_t
 class RiskLayer
 {
 private:
-    // The server's context on the server, the client's own on a client: the WorkingRisk and RiskLimit rows checked are per context.
+    // The server's context on the server, the client's own on a client: the WorkingRisk and RiskLimit rows checked are its own pool's.
     Provider::Context& _context;
-    // Per order slot (OrderId::GlobalIndex): its in-flight quantities and worst case. Only this RiskLayer reads or writes them and
+    const bool _isServer;
+    Socket::SharedArray<Execution::PositionHeader>& _positionHeaders;
+    Socket::SharedArray<Execution::RiskLimit>& _riskLimits;
+    Socket::SharedArray<Execution::WorkingRisk>& _workingRisks;
+    // Per order row (Context::GetOrderRow): its in-flight quantities and worst case. Only this RiskLayer reads or writes them and
     // no other process needs them, so they live here, not in shared memory; allocated at startup, zero = nothing in flight.
     std::vector<Execution::OrderRisk> _orderRisks;
     // CLIENT-side only: the high-water mark of this client's own allocations. Valid there because
@@ -43,72 +47,58 @@ private:
 
 public:
     RiskLayer(Provider::Context& context, Execution::OrderRejectedSource orderRejectedSource)
-    : _context(context), _orderRisks(static_cast<size_t>(context.ServerHeader().GetReadonlyRef().OrdersCapacity())), _orderRejectedSource(orderRejectedSource)
+    : _context(context), _isServer(dynamic_cast<Provider::ServerContext*>(&context) != nullptr), _positionHeaders(*context._positionHeaders), _riskLimits(*context._riskLimits),
+      _workingRisks(*context._workingRisks), _orderRisks(static_cast<size_t>(context.OrderRowsCapacity())), _orderRejectedSource(orderRejectedSource)
     {
     }
 
 private:
     ALWAYS_INLINE Execution::OrderRisk& GetOrderRisk(Execution::OrderId orderId)
     {
-        return _orderRisks[static_cast<size_t>(orderId.GlobalIndex())];
+        // Why at: C#'s array checks its bounds, and a stray id's row may name any
+        return _orderRisks.at(static_cast<size_t>(static_cast<uint32_t>(_context.GetOrderRow(orderId))));
+    }
+
+    // The position in this RiskLayer's own pool that an order books to: on the server the server's position in the instrument, on a client the strategy's.
+    ALWAYS_INLINE const Execution::PositionHeader& GetRiskPositionHeader(Execution::OrderId orderId)
+    {
+        int32_t positionId = _isServer && !orderId.IsServerPosition() ? _context.GetStrategyPositionHeader(orderId.PositionId()).GetReadonlyRef().ServerPositionId : orderId.PositionId();
+        return _positionHeaders[positionId].GetReadonlyRef();
+    }
+
+    // Its id in that pool.
+    ALWAYS_INLINE int32_t GetRiskPositionId(const Execution::PositionHeader& positionHeader) const { return _isServer ? positionHeader.ServerPositionId : positionHeader.StrategyPositionId; }
+
+    // The position one leg of the instrument reserves on, in the same pool: the spread's row names them; an outright is its own single leg.
+    ALWAYS_INLINE int32_t GetLegPositionId(const Execution::PositionHeader& positionHeader, const Data::Instrument& instrument, size_t legIndex) const
+    {
+        return instrument.IsLegged() ? positionHeader.LegPositionIds.at(legIndex) : GetRiskPositionId(positionHeader);
     }
 
 public:
 
-    ALWAYS_INLINE Tools::Bitset64 ValidateClient(int32_t clientId, int32_t strategyId)
+    // A Create's sender and position: a client the server knows, a position it handed out (whose instrument and strategy it knows
+    // then too), and an algo only on its own strategy's.
+    ALWAYS_INLINE Tools::Bitset64 ValidatePosition(Execution::OrderId orderId, Data::Venue venue)
     {
         Tools::Bitset64 orderRejectedReasons;
-        const ServerHeader& serverHeader = _context.ServerHeader().GetReadonlyRef();
-
-        bool isClientIdValid = clientId >= 0 && clientId < serverHeader.ClientIds.Length();
-        if (!isClientIdValid)
-        {
-            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ClientIdNotValid));
-            return orderRejectedReasons;
-        }
-        if (!serverHeader.ClientIds[clientId])
-        {
-            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ClientIdNotAllocated));
-        }
-
-        bool isStrategyIdValid = strategyId >= 0 && strategyId < serverHeader.ClientIds.Length();
-        if (!isStrategyIdValid)
-        {
-            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::StrategyIdNotValid));
-            return orderRejectedReasons;
-        }
-        if (!serverHeader.ClientIds[strategyId])
-        {
-            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::StrategyIdNotAllocated));
-        }
-        return orderRejectedReasons;
-    }
-
-    ALWAYS_INLINE Tools::Bitset64 ValidateInstrument(int32_t strategyId, int32_t instrumentId, Data::Venue venue)
-    {
-        Tools::Bitset64 orderRejectedReasons;
-        bool isValidInstrumentId = instrumentId >= 0 && instrumentId < _context.InstrumentIds().Length();
-        if (!isValidInstrumentId)
-        {
-            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::InstrumentIdNotValid));
-            return orderRejectedReasons;
-        }
-
-        // Why the position alone: a position is never allocated before its instrument, so this is the stronger check (see Spec.md)
-        if (!_context.GetPositionIdsByClientId(strategyId).GetReadonlyRef()[instrumentId])
+        if (!_context.IsPositionAllocated(orderId))
         {
             orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::PositionNotAllocated));
+            return orderRejectedReasons;
         }
+        if (!_context.ServerHeader().GetReadonlyRef().ClientIds[orderId.ClientId()])
+            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ClientIdNotAllocated));
 
-        Data::Instrument& instrument = _context.GetInstrument(instrumentId);
+        const Execution::PositionHeader& positionHeader = _context.GetPositionHeader(orderId).GetReadonlyRef();
+        if (orderId.IsAlgoOrder() && positionHeader.StrategyId != orderId.ClientId())
+            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::StrategyIdIsWrong));
 
         // Session state IS the exchange's TradingStatus; Unknown counts as closed. The server must
         // publish each instrument's status at startup or nothing trades (see Spec.md).
+        Data::Instrument& instrument = _context.GetInstrument(positionHeader.InstrumentId);
         if (!MaySend(instrument.Header().State.TradingStatus, venue, Execution::OrderTargetAction::Create))
-        {
             orderRejectedReasons.Set(static_cast<int32_t>(GetNotInSessionReason(instrument.Header())));
-        }
-
         return orderRejectedReasons;
     }
 
@@ -177,15 +167,12 @@ public:
         {
             orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ClientIdIsWrong));
         }
-        if (stateOrderHeader.OrderId.StrategyId() != targetOrderHeader.OrderId.StrategyId())
-        {
-            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::StrategyIdIsWrong));
-        }
         if (stateOrderHeader.OrderId != targetOrderHeader.OrderId)
         {
             orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ClientOrderIdIsWrong));
         }
-        if (stateOrderHeader.OrderId.InstrumentId() != targetOrderHeader.OrderId.InstrumentId())
+        // Why this reason: a manual slot reused for another position, which is another instrument or another strategy's
+        if (!stateOrderHeader.OrderId.IsSamePosition(targetOrderHeader.OrderId))
         {
             orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::InstrumentIdIsWrong));
         }
@@ -203,12 +190,15 @@ private:
         if (magnitudeDelta == 0)
             return;
 
-        for (const Data::InstrumentLeg& leg : _context.GetInstrument(orderId.InstrumentId()).Legs())
+        const Execution::PositionHeader& positionHeader = GetRiskPositionHeader(orderId);
+        Data::Instrument& instrument = _context.GetInstrument(positionHeader.InstrumentId);
+        size_t legIndex = 0;
+        for (const Data::InstrumentLeg& leg : instrument.Legs())
         {
             int32_t legSide = orderSideSign * ((leg.Weight > 0) - (leg.Weight < 0));
             int32_t legMagnitudeDelta = magnitudeDelta * std::abs(leg.Weight);
             // Seq-bumped (single writer: two release stores) so Read() sees an untorn row and the TCP mirror ships the change.
-            Socket::SharedArrayEntry<Execution::WorkingRisk>& workingRiskEntry = _context.GetWorkingRisk(leg.InstrumentId);
+            Socket::SharedArrayEntry<Execution::WorkingRisk>& workingRiskEntry = _workingRisks[GetLegPositionId(positionHeader, instrument, legIndex++)];
             Execution::WorkingRisk& workingRisk = workingRiskEntry.GetRef();
             workingRiskEntry.AcquireLock();
             workingRisk.WorstWorkingLongQuantity += legSide > 0 ? legMagnitudeDelta : 0;
@@ -255,11 +245,11 @@ public:
     // Every fill moves Position; only an algo order's counts toward the session's fills, and only an outright fill of an order this RiskLayer reserved releases one.
     // Raw fill quantity, NOT a state delta: per-fill releases + the Done remainder telescope to
     // exactly the reserved worst, per leg. A leg fill IS an outright fill - its OrderId carries the
-    // leg's InstrumentId, whose single self-leg releases the leg's own reservation directly.
+    // leg's position, whose single self-leg releases the leg's own reservation directly.
     ALWAYS_INLINE void OnFill(const Execution::Fill& fill, bool isReserved = true)
     {
-        int32_t instrumentId = fill.OrderHeader.OrderId.InstrumentId();
-        Socket::SharedArrayEntry<Execution::WorkingRisk>& workingRiskEntry = _context.GetWorkingRisk(instrumentId);
+        const Execution::PositionHeader& positionHeader = GetRiskPositionHeader(fill.OrderHeader.OrderId);
+        Socket::SharedArrayEntry<Execution::WorkingRisk>& workingRiskEntry = _workingRisks[GetRiskPositionId(positionHeader)];
         Execution::WorkingRisk& workingRisk = workingRiskEntry.GetRef();
         workingRiskEntry.AcquireLock();
         workingRisk.Position += fill.Quantity;
@@ -268,7 +258,7 @@ public:
 
         // A legged instrument's own fill is accounting only (volume/position view on the spread row); risk lives on the
         // legs, so releasing it here would double-release the legs the leg fills already covered. Risk is an outright concept.
-        if (!isReserved || _context.GetInstrument(instrumentId).IsLegged())
+        if (!isReserved || _context.GetInstrument(positionHeader.InstrumentId).IsLegged())
             return;
 
         ApplyWorstQuantityDelta(fill.OrderHeader.OrderId, fill.Sign(), -std::abs(fill.Quantity));
@@ -303,12 +293,16 @@ public:
         int32_t sign = orderTarget.OrderProfile.Sign();
         int64_t absAllowedOrderQuantity = std::numeric_limits<int32_t>::max();
 
-        for (const Data::InstrumentLeg& leg : _context.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId()).Legs())
+        const Execution::PositionHeader& positionHeader = GetRiskPositionHeader(orderTarget.OrderHeader.OrderId);
+        Data::Instrument& instrument = _context.GetInstrument(positionHeader.InstrumentId);
+        size_t legIndex = 0;
+        for (const Data::InstrumentLeg& leg : instrument.Legs())
         {
             // legSide = orderSide * sign(weight), as in ApplyWorstQuantityDelta: a buy calendar reserves the back leg SHORT.
             int32_t legSide = sign * ((leg.Weight > 0) - (leg.Weight < 0));
-            const Execution::RiskLimit& riskLimit = _context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef();
-            const Execution::WorkingRisk& workingRisk = _context.GetWorkingRisk(leg.InstrumentId).GetReadonlyRef();
+            int32_t legPositionId = GetLegPositionId(positionHeader, instrument, legIndex++);
+            const Execution::RiskLimit& riskLimit = _riskLimits[legPositionId].GetReadonlyRef();
+            const Execution::WorkingRisk& workingRisk = _workingRisks[legPositionId].GetReadonlyRef();
             int64_t room = riskRoom == RiskRoom::Fills ? static_cast<int64_t>(riskLimit.MaxFillsPerSession) - workingRisk.FillsThisSession - workingRisk.WorstWorkingFills
                 : riskRoom == RiskRoom::Position ? (legSide > 0 ? static_cast<int64_t>(riskLimit.MaxPositionQuantity) - workingRisk.Position - workingRisk.WorstWorkingLongQuantity
                     : static_cast<int64_t>(riskLimit.MaxPositionQuantity) + workingRisk.Position + workingRisk.WorstWorkingShortQuantity)
@@ -335,15 +329,14 @@ private:
     {
         Execution::OrderId orderId = orderTarget.OrderHeader.OrderId;
         return orderId.IsAlgoOrder() && (_orderRejectedSource == Execution::OrderRejectedSource::Server
-            ? _context.GetPositionHeader(orderId.InstrumentId()).GetReadonlyRef().AlgoStatus == Execution::AlgoStatus::ReduceOnly
-            : _context.IsAlgoReduceOnly(orderId.StrategyId(), orderId.InstrumentId()));
+            ? GetRiskPositionHeader(orderId).AlgoStatus == Execution::AlgoStatus::ReduceOnly
+            : _context.IsAlgoReduceOnly(orderId.PositionId()));
     }
 
 public:
-    // A client took a position: its working risk starts from the position it holds, and an algo client's fills count starts again at
-    // each close of the instrument. Why an algo client only: manual fills never count, and a GUI hosted in a strategy's process
-    // shares that strategy's Instrument and must not be called on its thread. Startup.
-    void OnPosition(Provider::Position& position, bool isAlgoClient)
+    // An algo client took a position: its working risk starts from the position it holds, and its fills count starts again at each
+    // close of the instrument. A GUI's client holds none. Startup.
+    void OnPosition(Provider::Position& position)
     {
         // RiskLayer starts from this strategy's own position, every process: the region can outlive one (the GUI maps it).
         int32_t instrumentId = position.Instrument.InstrumentId;
@@ -351,8 +344,7 @@ public:
 
         // The instrument raises it only when its status changes (Instrument::OnTradingStatusUpdate). One slot, not C#'s multicast
         // event: only RiskLayer sets it (C# strategies add their own handlers; C++ has none), and Client clears it on Dispose
-        if (isAlgoClient)
-            position.Instrument.TradingStatusUpdateEvent = [this](const Data::TradingStatusUpdate& tradingStatusUpdate) { OnTradingStatusUpdate(tradingStatusUpdate); };
+        position.Instrument.TradingStatusUpdateEvent = [this](const Data::TradingStatusUpdate& tradingStatusUpdate) { OnTradingStatusUpdate(tradingStatusUpdate); };
     }
 
     // An algo client's subscription to each of its instruments' status: as on the server, the close starts its fills count again.
@@ -365,7 +357,10 @@ public:
     // The instrument's session closed: its fills count starts again, as message efficiency's day does. The WorkingRisk row's writer only.
     void OnSessionClosed(int32_t instrumentId)
     {
-        Socket::SharedArrayEntry<Execution::WorkingRisk>& workingRiskEntry = _context.GetWorkingRisk(instrumentId);
+        int32_t positionId = _context.GetPositionId(instrumentId);
+        if (positionId < 0)
+            return;   // an instrument only read: no position, no count
+        Socket::SharedArrayEntry<Execution::WorkingRisk>& workingRiskEntry = _workingRisks[positionId];
         workingRiskEntry.AcquireLock();
         workingRiskEntry.GetRef().FillsThisSession = 0;
         workingRiskEntry.ReleaseLock();
@@ -386,8 +381,11 @@ public:
         int64_t absAllowedOrderQuantity = std::min<int64_t>(std::min(GetAbsAllowedOrderQuantity(orderTarget, RiskRoom::Position, true), GetAbsAllowedOrderQuantity(orderTarget, RiskRoom::Fills, true)), Execution::OrderRisk::MaxOrderQuantity);
         if (IsReduceOnly(orderTarget))
             absAllowedOrderQuantity = std::min<int64_t>(absAllowedOrderQuantity, GetAbsAllowedOrderQuantity(orderTarget, RiskRoom::Reduce, true));
-        for (const Data::InstrumentLeg& leg : _context.GetInstrument(orderId.InstrumentId()).Legs())
-            absAllowedOrderQuantity = std::min<int64_t>(absAllowedOrderQuantity, absQuantityFilled + static_cast<int64_t>(_context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef().MaxOrderQuantity) / std::abs(leg.Weight));
+        const Execution::PositionHeader& positionHeader = GetRiskPositionHeader(orderId);
+        Data::Instrument& instrument = _context.GetInstrument(positionHeader.InstrumentId);
+        size_t legIndex = 0;
+        for (const Data::InstrumentLeg& leg : instrument.Legs())
+            absAllowedOrderQuantity = std::min<int64_t>(absAllowedOrderQuantity, absQuantityFilled + static_cast<int64_t>(_riskLimits[GetLegPositionId(positionHeader, instrument, legIndex++)].GetReadonlyRef().MaxOrderQuantity) / std::abs(leg.Weight));
 
         // Nothing left to work: an amend down to the filled quantity would be a cancel.
         if (absAllowedOrderQuantity <= absQuantityFilled)
@@ -402,25 +400,15 @@ public:
         orderRejectedReasons.ClearAll();
         try
         {
-            // 1. Basic Bounds Check
-            int32_t instrumentId = orderTarget.OrderHeader.OrderId.InstrumentId();
-            Data::Instrument& instrument = _context.GetInstrument(instrumentId);
-            int32_t strategyId = orderTarget.OrderHeader.OrderId.StrategyId();
-            int32_t clientId = orderTarget.OrderHeader.OrderId.ClientId();
-
-            const Execution::OrderTarget& existingTarget = _context.GetOrderTarget(orderTarget.OrderHeader.OrderId).GetReadonlyRef();
-            const Execution::OrderState& orderState = _context.GetOrderState(orderTarget.OrderHeader.OrderId).GetReadonlyRef();
+            // 1. The order's rows
+            Execution::OrderId orderId = orderTarget.OrderHeader.OrderId;
+            const Execution::OrderTarget& existingTarget = _context.GetOrderTarget(orderId).GetReadonlyRef();
+            const Execution::OrderState& orderState = _context.GetOrderState(orderId).GetReadonlyRef();
 
             // 3. Validate Creation Logic
             if (orderTarget.OrderTargetAction == Execution::OrderTargetAction::Create) // check slot is vacant
             {
-                orderRejectedReasons = ValidateInstrument(strategyId, instrumentId, orderTarget.Venue);
-                if (!orderRejectedReasons.IsEmpty())
-                {
-                    return false;
-                }
-
-                orderRejectedReasons = ValidateClient(clientId, strategyId);
+                orderRejectedReasons = ValidatePosition(orderId, orderTarget.Venue);
                 if (!orderRejectedReasons.IsEmpty())
                 {
                     return false;
@@ -500,18 +488,21 @@ public:
 
             // Why both switches: the strategy's own, and the server's master for the instrument (see Spec.md "Algo stop")
             bool isCancel = orderTarget.OrderTargetAction == Execution::OrderTargetAction::Cancel;
-            if (!isCancel && orderTarget.OrderHeader.OrderId.IsAlgoOrder() && !_context.CanAlgoTrade(orderTarget.OrderHeader.OrderId.StrategyId(), orderTarget.OrderHeader.OrderId.InstrumentId()))
+            if (!isCancel && orderId.IsAlgoOrder() && !_context.CanAlgoTrade(orderId.PositionId()))
             {
                 orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::AlgoIsStopped));
                 return false;
             }
 
             // The client checks only its own algo orders: a manual order's position sits on another strategy's row.
-            if (_orderRejectedSource == Execution::OrderRejectedSource::Client && !orderTarget.OrderHeader.OrderId.IsAlgoOrder())
+            if (_orderRejectedSource == Execution::OrderRejectedSource::Client && !orderId.IsAlgoOrder())
                 return orderRejectedReasons.IsEmpty();
 
             if (!orderRejectedReasons.IsEmpty())
                 return false;
+
+            const Execution::PositionHeader& positionHeader = GetRiskPositionHeader(orderId);
+            Data::Instrument& instrument = _context.GetInstrument(positionHeader.InstrumentId);
 
             // Order-entry throttle, one rolling window per CoreGroup (a CoreGroup maps to an iLink
             // session, which is the scope CME throttles). One combined window sized at the tighter
@@ -552,9 +543,10 @@ public:
                 }
 
                 // Max order quantity per leg, in LEG units - before TryAdd, so rejects need no back-out.
+                size_t legIndex = 0;
                 for (const Data::InstrumentLeg& leg : instrument.Legs())
                 {
-                    if (std::abs(workingQuantity * leg.Weight) > _context.GetRiskLimit(leg.InstrumentId).GetReadonlyRef().MaxOrderQuantity)
+                    if (std::abs(workingQuantity * leg.Weight) > _riskLimits[GetLegPositionId(positionHeader, instrument, legIndex++)].GetReadonlyRef().MaxOrderQuantity)
                     {
                         orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::QuantityExceedsRiskLimit));
                         return false;

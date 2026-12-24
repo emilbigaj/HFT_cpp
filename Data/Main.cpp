@@ -897,7 +897,7 @@ static void GenericTickTests()
     {
         Data::InstrumentState instrumentState;
         CHECK(instrumentState.UpperTicksBound == INT32_MAX && instrumentState.LowerTicksBound == INT32_MIN && !instrumentState.IsImpliedMatching);
-        CHECK(128 + offsetof(Data::InstrumentState, IsImpliedMatching) == 139 && 128 + offsetof(Data::InstrumentState, UpperTicksBound) == 140 && 128 + offsetof(Data::InstrumentState, LowerTicksBound) == 144);
+        CHECK(128 + offsetof(Data::InstrumentState, IsImpliedMatching) == 199 && 128 + offsetof(Data::InstrumentState, UpperTicksBound) == 140 && 128 + offsetof(Data::InstrumentState, LowerTicksBound) == 144);
         CHECK(128 + offsetof(Data::InstrumentState, TradingStatusTimestamp) == 148 && 128 + offsetof(Data::InstrumentState, TickSize) == 156 && 128 + offsetof(Data::InstrumentState, ExchangeMakerFee) == 172 && 128 + offsetof(Data::InstrumentState, ClearingFee) == 190);
     }
 

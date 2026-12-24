@@ -164,7 +164,6 @@ namespace Socket
 		const int32_t Capacity;
 		const Tools::Access Access;
         const int32_t TypeSize;
-        const bool IsDense;
 
 	private:
 		int32_t _entryLength;
@@ -174,13 +173,12 @@ namespace Socket
 		uint8_t* _basePtr;
 
 	public:
-		SharedArray(const std::string& name, int32_t capacity, Tools::Access access, bool isDense = true)
+		SharedArray(const std::string& name, int32_t capacity, Tools::Access access)
         :
         Name(name),
         Capacity(capacity),
         Access(access),
-        TypeSize(static_cast<int32_t>(sizeof(T))),
-        IsDense(isDense)
+        TypeSize(static_cast<int32_t>(sizeof(T)))
 		{
 			// 1. Capacity Check
 			if (capacity <= 0)

@@ -178,60 +178,41 @@ int main()
     }
 
     // ---------------------------------------------------------------------
-    // Bit-budget constants
+    // Bit-budget constants (P96)
     // ---------------------------------------------------------------------
-    CHECK(OrderIdAllocator::OrdersPerClient == 64);
+    CHECK(OrderIdAllocator::MaxOrdersPerPosition == 64 && OrderIdAllocator::DefaultOrdersPerPosition == 8);
+    CHECK(OrderIdAllocator::MaxPositionsCapacity == 262144);
     CHECK(OrderIdAllocator::MaxClientId == 63);
-    CHECK(OrderIdAllocator::MaxStrategyId == 63);
-    CHECK(OrderIdAllocator::NoInstrumentId == 16383);   // the field's top value, reserved: names no instrument
-    CHECK(OrderIdAllocator::MaxInstrumentId == 16382);   // so the highest allocatable instrument is one below it
-    CHECK(OrderIdAllocator::IndexBits == 12);
+    CHECK(OrderIdAllocator::ManualOrderRowsCapacity == 4096);
 
-    // The reserved value is never allocatable: range validation refuses it, so nothing can hand out an
-    // id that would later read as "no instrument".
+    // The first generation: milliseconds since Sunday 00:00 UTC, times 4, plus 1; never 0 and within 32 bits all week
     {
-        bool refusedReserved = false, acceptedHighest = true;
-        try { OrderIdAllocator::ThrowIfInstrumentIdOutOfRange(OrderIdAllocator::NoInstrumentId); }
-        catch (const std::out_of_range&) { refusedReserved = true; }
-        try { OrderIdAllocator::ThrowIfInstrumentIdOutOfRange(OrderIdAllocator::MaxInstrumentId); }
-        catch (const std::out_of_range&) { acceptedHighest = false; }
-        CHECK(refusedReserved);
-        CHECK(acceptedHighest);
-    }
-
-    // The range errors carry C#'s ArgumentOutOfRangeException message, its " (Parameter '...')" suffix included
-    {
-        std::string instrumentMessage, clientMessage, strategyMessage;
-        try { OrderIdAllocator::ThrowIfInstrumentIdOutOfRange(16383); }
-        catch (const std::out_of_range& exception) { instrumentMessage = exception.what(); }
-        try { OrderIdAllocator::ThrowIfClientIdOutOfRange(-1); }
-        catch (const std::out_of_range& exception) { clientMessage = exception.what(); }
-        try { OrderIdAllocator::ThrowIfStrategyIdOutOfRange(64); }
-        catch (const std::out_of_range& exception) { strategyMessage = exception.what(); }
-        CHECK(instrumentMessage == "OrderIdAllocator::ThrowIfInstrumentIdOutOfRange(16383), instrumentId should not be greater than: 16382 (Parameter 'instrumentId')");
-        CHECK(clientMessage == "OrderIdAllocator::ThrowIfClientIdOutOfRange(-1), clientId should not be greater than: 63 (Parameter 'clientId')");
-        CHECK(strategyMessage == "OrderIdAllocator::ThrowIfStrategyIdOutOfRange(64), strategyId should not be greater than: 63 (Parameter 'strategyId')");
+        auto getFirstGeneration = [](const char* utc) { return OrderIdAllocator::GetFirstGeneration(Tools::Timestamp::FromString(utc)); };
+        CHECK(getFirstGeneration("2026-12-20 00:00:00") == 1);                                // a Sunday
+        CHECK(getFirstGeneration("2026-12-20 00:00:01") == 4001);
+        CHECK(getFirstGeneration("2026-12-20 00:00:00.001_999_999") == 5);                    // whole milliseconds, truncated
+        CHECK(getFirstGeneration("2026-12-24 12:30:00") == (4ULL * 86'400'000 + 45'000'000) * 4 + 1);   // a Thursday
+        CHECK(getFirstGeneration("2026-12-26 23:59:59.999_999_999") == 604'799'999ULL * 4 + 1);         // the week's last
+        CHECK(604'799'999ULL * 4 + 1 <= 0xFFFFFFFFULL);
     }
 
     // ---------------------------------------------------------------------
-    // Per-field set/get round-trips at corner values (0 and max per field, mixed)
+    // The layout, bit by bit: localArrayIndex 6 | positionId 18 | clientId 6 | isManual 1 | isServerPosition 1 | generation 32
     // ---------------------------------------------------------------------
     {
         OrderId id;
         CHECK(id.ClientOrderId == 0ULL);
-        id.LocalIndex(63).ClientId(0).StrategyId(63).InstrumentId(0).Generation(0xFFFFFFFFu);
-        CHECK(id.LocalIndex() == 63);
-        CHECK(id.ClientId() == 0);
-        CHECK(id.StrategyId() == 63);
-        CHECK(id.InstrumentId() == 0);
-        CHECK(id.Generation() == 0xFFFFFFFFu);
-    }
-    {
-        OrderId id;
-        id.LocalIndex(63).ClientId(63).StrategyId(63).InstrumentId(OrderIdAllocator::NoInstrumentId).Generation(0xFFFFFFFFu);
-        CHECK(id.ClientOrderId == 0xFFFFFFFFFFFFFFFFULL); // every field at its top value fills the word exactly
+        CHECK(OrderId().LocalArrayIndex(1).ClientOrderId == 1ULL);
+        CHECK(OrderId().PositionId(1).ClientOrderId == 1ULL << 6);
+        CHECK(OrderId().ClientId(1).ClientOrderId == 1ULL << 24);
+        CHECK(OrderId().IsManual(true).ClientOrderId == 1ULL << 30);
+        CHECK(OrderId().IsServerPosition(true).ClientOrderId == 1ULL << 31);
+        CHECK(OrderId().Generation(1).ClientOrderId == 1ULL << 32);
 
-        id.LocalIndex(0).ClientId(0).StrategyId(0).InstrumentId(0).Generation(0);
+        id.LocalArrayIndex(63).PositionId(262143).ClientId(63).IsManual(true).IsServerPosition(true).Generation(0xFFFFFFFFu);
+        CHECK(id.ClientOrderId == 0xFFFFFFFFFFFFFFFFULL);   // every field at its top value fills the word exactly
+        CHECK(id.LocalArrayIndex() == 63 && id.PositionId() == 262143 && id.ClientId() == 63 && id.IsManual() && id.IsServerPosition() && id.Generation() == 0xFFFFFFFFu);
+        id.LocalArrayIndex(0).PositionId(0).ClientId(0).IsManual(false).IsServerPosition(false).Generation(0);
         CHECK(id.ClientOrderId == 0ULL);
     }
 
@@ -241,108 +222,81 @@ int main()
     // ---------------------------------------------------------------------
     {
         OrderId id{0xFFFFFFFFFFFFFFFFULL};
-        id.ClientId(0);
-        CHECK(id.ClientId() == 0);
-        CHECK(id.LocalIndex() == 63);
-        CHECK(id.StrategyId() == 63);
-        CHECK(id.InstrumentId() == OrderIdAllocator::NoInstrumentId);
-        CHECK(id.Generation() == 0xFFFFFFFFu);
+        id.PositionId(0);
+        CHECK(id.PositionId() == 0);
+        CHECK(id.LocalArrayIndex() == 63 && id.ClientId() == 63 && id.IsManual() && id.IsServerPosition() && id.Generation() == 0xFFFFFFFFu);
 
-        id.ClientId(64 + 5); // 7 bits -> wraps to 5 within the 6-bit field
-        CHECK(id.ClientId() == 5);
-        CHECK(id.LocalIndex() == 63);   // low neighbour untouched
-        CHECK(id.StrategyId() == 63);   // high neighbour untouched
+        id.PositionId(262144 + 5);   // 19 bits -> wraps to 5 within the 18-bit field
+        CHECK(id.PositionId() == 5);
+        CHECK(id.LocalArrayIndex() == 63 && id.ClientId() == 63);   // its neighbours untouched
+        id.PositionId(-1);
+        CHECK(id.PositionId() == 262143 && id.ClientId() == 63);
+        id.IsManual(false);
+        CHECK(!id.IsManual() && id.IsAlgoOrder() && id.ClientId() == 63 && id.IsServerPosition());
     }
 
     // ---------------------------------------------------------------------
-    // Template flow: build template -> stamp identity -> allocate
+    // Template flow: build template -> allocate from the first orderRowCount slots
     // ---------------------------------------------------------------------
     {
         Tools::Bitset64 active(0ULL);
+        OrderId templateId = OrderId().ClientId(3).PositionId(777);
+        CHECK(templateId.Generation() == 0);   // generation 0 == template
 
-        OrderId a;
-        a.ClientId(3).StrategyId(3).InstrumentId(777);
-        CHECK(!a.IsAllocated()); // generation 0 == template
-        CHECK(OrderIdAllocator::TryAllocate(active, a));
-        CHECK(a.IsAllocated());
-        CHECK(a.LocalIndex() == 0);
-        CHECK(a.ClientId() == 3);
-        CHECK(a.StrategyId() == 3);
-        CHECK(a.InstrumentId() == 777); // caller's ids preserved
-        CHECK(a.GlobalIndex() == OrderIdAllocator::ToGlobalIndex(3, 0));
+        OrderId a = templateId;
+        CHECK(OrderIdAllocator::TryAllocate(active, 2, a));
+        CHECK(a.Generation() > 0 && a.LocalArrayIndex() == 0 && a.ClientId() == 3 && a.PositionId() == 777 && a.IsAlgoOrder());
 
-        OrderId b;
-        b.ClientId(3).StrategyId(3).InstrumentId(777);
-        CHECK(OrderIdAllocator::TryAllocate(active, b));
-        CHECK(b.LocalIndex() == 1);                              // lowest free slot
-        CHECK(static_cast<uint64_t>(b) > static_cast<uint64_t>(a)); // monotonic raw-u64 ordering (generation in top 32 bits)
+        OrderId b = templateId;
+        CHECK(OrderIdAllocator::TryAllocate(active, 2, b));
+        CHECK(b.LocalArrayIndex() == 1);                                                 // lowest free slot
+        CHECK(static_cast<uint64_t>(b) > static_cast<uint64_t>(a));                      // monotonic raw-u64 ordering (generation in top 32 bits)
 
-        // Reuse flow: re-activating a busy slot fails; free then re-activate returns the identical id
-        OrderId aCopy = a;
-        CHECK(!OrderIdAllocator::TryAllocate(active, aCopy)); // slot busy
-        OrderIdAllocator::Free(active, a);
-        CHECK(OrderIdAllocator::TryAllocate(active, aCopy)); // re-activate
-        CHECK(aCopy == a);                                   // identical value back
+        // The block is full at orderRowCount, whatever the 64 bits hold; the template is left intact for the rejection
+        OrderId c = templateId;
+        CHECK(!OrderIdAllocator::TryAllocate(active, 2, c) && c == templateId && active.Raw() == 3ULL);
+        CHECK(!OrderIdAllocator::TryAllocate(active, 0, c));                             // a position with no order rows yet
+        CHECK(OrderIdAllocator::TryAllocate(active, 64, c) && c.LocalArrayIndex() == 2);
 
-        // Exhaustion: template left intact so the rejection can report its instrument
+        // A freed slot is taken again, under a new generation
+        active.Clear(0);
+        OrderId d = templateId;
+        CHECK(OrderIdAllocator::TryAllocate(active, 2, d) && d.LocalArrayIndex() == 0 && d.Generation() == c.Generation() + 1);
+
         Tools::Bitset64 full(0xFFFFFFFFFFFFFFFFULL);
-        OrderId t;
-        t.InstrumentId(42);
-        CHECK(!OrderIdAllocator::TryAllocate(full, t));
-        CHECK(!t.IsAllocated());
-        CHECK(t.InstrumentId() == 42);
+        OrderId t = templateId;
+        CHECK(!OrderIdAllocator::TryAllocate(full, 64, t) && t == templateId);           // LowestClear is -1
     }
 
     // ---------------------------------------------------------------------
-    // u64 interop: implicit conversion round-trip, equality, ordering,
-    // and derived accessors agree with the allocator decode functions
+    // Same position, same order, and a spread's leg id
     // ---------------------------------------------------------------------
     {
-        OrderId id;
-        id.LocalIndex(9).ClientId(7).StrategyId(11).InstrumentId(1234).Generation(99);
-
-        uint64_t raw = id;   // implicit OrderId -> u64
-        OrderId round = raw; // implicit u64 -> OrderId
-        CHECK(round == id);
-        CHECK(raw == id.ClientOrderId);
-        CHECK(id > 0);
-
-        CHECK(OrderIdAllocator::GetLocalIndex(raw) == id.LocalIndex());
-        CHECK(OrderIdAllocator::GetClientId(raw) == id.ClientId());
-        CHECK(OrderIdAllocator::GetStrategyId(raw) == id.StrategyId());
-        CHECK(OrderIdAllocator::GetInstrumentId(raw) == id.InstrumentId());
-        CHECK(OrderIdAllocator::GetGlobalIndex(raw) == id.GlobalIndex());
-        CHECK(OrderIdAllocator::GetGeneration(raw) == id.Generation());
+        OrderId spread = OrderId().LocalArrayIndex(40).PositionId(12).ClientId(5).Generation(99);
+        OrderId leg = spread.NewLegOrderId(300);
+        CHECK(leg.PositionId() == 300 && leg.LocalArrayIndex() == 40 && leg.ClientId() == 5 && leg.Generation() == 99);
+        CHECK(leg.IsSameOrder(spread) && !leg.IsSamePosition(spread) && leg != spread);
+        CHECK(!spread.IsSameOrder(OrderId(spread).LocalArrayIndex(41)) && !spread.IsSameOrder(OrderId(spread).Generation(100)) && !spread.IsSameOrder(OrderId(spread).IsServerPosition(true)));
+        CHECK(spread.IsSamePosition(OrderId().PositionId(12).ClientId(9).IsManual(true)));
+        CHECK(!spread.IsSamePosition(OrderId().PositionId(12).IsServerPosition(true)));  // position 12 of the other pool
     }
 
     // ---------------------------------------------------------------------
-    // OrderHeader.OrderId decodes the packed id - reached explicitly, no header shortcuts
+    // OrderHeader.OrderId decodes the packed id; JSON as C#'s, in its order; u64 round-trip
     // ---------------------------------------------------------------------
     {
         Execution::OrderHeader header{};
         header.Seq = 7;
-        header.OrderId = OrderId().LocalIndex(9).ClientId(5).StrategyId(5).InstrumentId(300).Generation(1000);
+        header.OrderId = OrderId().LocalArrayIndex(9).ClientId(5).PositionId(300).Generation(1000);
+        uint64_t raw = header.OrderId;
+        CHECK(OrderId(raw) == header.OrderId && raw == header.OrderId.ClientOrderId);
 
-        CHECK(header.OrderId.ClientId() == 5);
-        CHECK(header.OrderId.StrategyId() == 5);
-        CHECK(header.OrderId.InstrumentId() == 300);
-        CHECK(header.OrderId.LocalIndex() == 9);
-        CHECK(header.OrderId.GlobalIndex() == OrderIdAllocator::ToGlobalIndex(5, 9));
-        CHECK(header.OrderId.IsAlgoOrder());
-
-        // JSON: OrderId serializes as an object - ClientOrderId (raw, source of truth) + decoded props
-        std::string json = Tools::Json::SerializeToLine(header);
-        CHECK(json.find("\"ClientOrderId\":" + std::to_string(header.OrderId.ClientOrderId)) != std::string::npos);
-        CHECK(json.find("\"ClientId\":5") != std::string::npos);       // decoded prop emitted for readability
-        CHECK(json.find("\"InstrumentId\":300") != std::string::npos);
-        CHECK(json.find("\"IsAllocated\":true") != std::string::npos);
+        CHECK(Tools::Json::SerializeToLine(header.OrderId) == "{\"LocalArrayIndex\":9,\"PositionId\":300,\"ClientId\":5,\"IsManual\":false,\"IsServerPosition\":false,\"Generation\":1000,\"ClientOrderId\":" + std::to_string(raw) + "}");
 
         // Round-trip: read side takes only the raw ClientOrderId; the object reconstructs losslessly
-        Execution::OrderHeader roundTrip = Tools::Json::Deserialize<Execution::OrderHeader>(json);
+        Execution::OrderHeader roundTrip = Tools::Json::Deserialize<Execution::OrderHeader>(Tools::Json::SerializeToLine(header));
         CHECK(roundTrip.OrderId == header.OrderId);
         CHECK(roundTrip.Seq == header.Seq);
-        CHECK(roundTrip.OrderId.ClientId() == 5);
-        CHECK(roundTrip.OrderId.InstrumentId() == 300);
     }
 
     // ---------------------------------------------------------------------
@@ -350,7 +304,7 @@ int main()
     // ---------------------------------------------------------------------
     {
         Execution::OrderState state{};
-        state.OrderHeader.OrderId = OrderId().ClientId(3).StrategyId(3).InstrumentId(88).Generation(5);
+        state.OrderHeader.OrderId = OrderId().ClientId(3).PositionId(88).Generation(5);
         state.ExchangeOrderId = 0xABCDEF0123456789ULL;
 
         std::string json = Tools::Json::SerializeToLine(state);
@@ -363,19 +317,30 @@ int main()
     // PositionHeader JSON round-trip (pre-existing smoke test, new layout)
     // ---------------------------------------------------------------------
     {
-        Execution::PositionHeader positionHeader
-        {
-            .Header = Data::Header<Execution::OrderType>(Execution::OrderType::Position),
-            .OrderHeader = {},
-            .Quantity = 10,
-            .AvgPrice = std::numeric_limits<double>::quiet_NaN(),
-            .RealizedProfit = 0,
-        };
-        positionHeader.OrderHeader.OrderId = OrderId().ClientId(2).StrategyId(2).InstrumentId(55);
+        Execution::PositionHeader positionHeader;
+        positionHeader.StrategyPositionId = 7;
+        positionHeader.ServerPositionId = 3;
+        positionHeader.InstrumentId = 55;
+        positionHeader.StrategyId = 2;
+        positionHeader.OrderRowStart = 128;
+        positionHeader.OrderRowCount = 64;
+        positionHeader.LegPositionIds = { 5, 6, 0, 0, 0, 0 };
+        positionHeader.Quantity = 10;
+        positionHeader.OrderId = OrderId().ClientId(2).PositionId(7).Generation(9);
+        CHECK(positionHeader.IsAllocated());
 
-        std::string json = Tools::Json::Serialize(positionHeader);
+        std::string json = Tools::Json::SerializeToLine(positionHeader);
+        CHECK(json.find("\"LegPositionIds\":[5,6,0,0,0,0]") != std::string::npos && json.find("IsAllocated") == std::string::npos);
         Execution::PositionHeader positionHeader2 = Tools::Json::Deserialize<Execution::PositionHeader>(json);
-        CHECK(positionHeader2.OrderHeader.OrderId == positionHeader.OrderHeader.OrderId);
+        CHECK(std::memcmp(&positionHeader, &positionHeader2, sizeof(positionHeader)) == 0);
+
+        // A row never written is no position's: its type byte is 0
+        alignas(64) uint8_t blankRow[sizeof(Execution::PositionHeader)] = {};
+        CHECK(!reinterpret_cast<const Execution::PositionHeader*>(blankRow)->IsAllocated());
+
+        // A line from before 2026-12-25 still gives what the position holds; the ids are the server's to stamp
+        Execution::PositionHeader oldPositionHeader = Tools::Json::Deserialize<Execution::PositionHeader>(R"({"Header":{"Type":"Position"},"OrderHeader":{"Symbol":"ES Dec26","ServerName":"X","Seq":1},"Quantity":10,"AvgPrice":6800.25,"QuantityTraded":12,"AlgoStatus":"Live"})");
+        CHECK(oldPositionHeader.Quantity == 10 && oldPositionHeader.AvgPrice == 6800.25 && oldPositionHeader.QuantityTraded == 12 && oldPositionHeader.StrategyPositionId == -1);
         CHECK(positionHeader2.Quantity == 10);
     }
 

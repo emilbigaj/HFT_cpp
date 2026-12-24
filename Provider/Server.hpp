@@ -28,6 +28,7 @@
 #include <unistd.h>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <span>
 #include <string>
@@ -61,7 +62,10 @@ private:
     Socket::ClientSocket _audit;
     RiskLayer _riskLayer;
     Provider::LoggableManager _loggableManager;
-    std::vector<std::unique_ptr<Socket::WriteOnlySocket>> _instrumentData;
+    // Per instrument in use: its product group's broadcast ring, one socket shared by the group (see Spec.md "One ring per product group").
+    // Atomic: the admin thread opens a ring, then stores it here; the group's market-data thread writes as soon as it sees it.
+    std::unique_ptr<std::atomic<Socket::WriteOnlySocket*>[]> _instrumentData;
+    std::map<std::string, std::unique_ptr<Socket::WriteOnlySocket>> _marketDataRingsByName;
 
     // One spinlock per CoreGroup (index == CoreGroupId; 0 = admin). Fixed array (not a vector):
     // ExecutionLock holds a std::atomic, which is non-movable so it can't live in a resizable vector.
@@ -112,14 +116,6 @@ public:
     static inline const Provider::ServerHeader DefaultServerHeader =
     {
         .ServerName = Tools::String256("ServerName"),
-        .Timestamp = Tools::Timestamp(0),
-        .InstrumentsCapacity = 4096,
-        .InstrumentsCount = 0,
-        .InstrumentIds = Tools::Bitset64(),
-        .ClientIds = Tools::Bitset64(),
-        .CoreGroupIds = Tools::Bitset64(),
-        .OrdersPerClient = 64,
-        .Persistance = true,
     };
 
     std::function<void(const Execution::OrderTarget&)> OrderTarget;
@@ -129,6 +125,7 @@ public:
 
 
     std::function<void(const AllocateInstrument&)> AllocateInstrument;
+    std::function<void(const AllocatePosition&)> AllocatePosition;   // a position was made, not merely asked for: the caller keeps it in the week's file (SavePosition)
     std::function<void(const Socket::SocketHeader&)> AllocateClient;
 
     std::function<void(int32_t)> ClientOpened;
@@ -152,17 +149,17 @@ public:
         // CreateDetatchedClient() refuses to build a Detached socket while this is false.
         _serverSocket.Persistance = serverHeader.Persistance;
 
-        _instrumentData.resize(static_cast<size_t>(serverHeader.InstrumentIds.Length()));
+        _instrumentData = std::make_unique<std::atomic<Socket::WriteOnlySocket*>[]>(static_cast<size_t>(serverHeader.InstrumentIdsCapacity));
         // One slot per channel: channel index == CoreGroupId.
         _clientIdsByCoreGroupId.resize(static_cast<size_t>(Socket::SocketChannel::ChannelCount));
         _drainAcknowledgedByCoreGroupId = std::make_unique<PaddedCounter[]>(static_cast<size_t>(Socket::SocketChannel::ChannelCount));
         _drainRequestAtCloseByClientId.resize(static_cast<size_t>(serverHeader.ClientIds.Length()));
 
-        // One OrderTarget injection socket per EXECUTION CoreGroup (admin carries none). Why every order slot: every client's close-out fits
+        // One OrderTarget injection socket per EXECUTION CoreGroup (admin carries none). Its writer waits while it is full, so its length bounds no close-out
         for (int32_t coreGroupId : serverHeader.CoreGroupIds)
             if (coreGroupId != Socket::SocketChannel::Admin)
                 _orderTargetSockets[static_cast<size_t>(coreGroupId)] = std::make_unique<Socket::InProcessSocket<Execution::OrderTarget>>(
-                    ServerName.string() + ".OrderTargets" + std::to_string(coreGroupId), serverHeader.OrdersCapacity());
+                    ServerName.string() + ".OrderTargets" + std::to_string(coreGroupId), Execution::OrderIdAllocator::ManualOrderRowsCapacity);
 
         _serverSocket.AllocateClientId = [this](const Socket::SocketHeader& socketHeader) {
             return _serverContext.AllocateClientId(socketHeader); 
@@ -198,15 +195,6 @@ public:
 
         _loggingServer.Connect();
         _audit.Connect();
-
-        // The ServerStrategy has no client, so it gets a socket of its own, Detached like a restored strategy's: the server's writes to
-        // strategy 0's channel land in it, and Logging taps and files it under ServerStrategyName as it does a strategy's (see Spec.md
-        // "Strategy 0"). Why not OnClientAllocated: its subscribers record real clients, and this one must never be reloaded as one.
-        Socket::SocketHeader serverStrategySocketHeader(ServerName.string(), _serverContext.ServerStrategyName.string(), Socket::SocketChannel::ChannelLengths, Socket::SocketChannel::ChannelLengths, static_cast<int32_t>(getpid()));
-        serverStrategySocketHeader.ClientId = Execution::OrderIdAllocator::ServerStrategyId;
-        _serverSocket.CreateDetatchedClient(serverStrategySocketHeader);
-        _loggingServer.Write(serverStrategySocketHeader);
-
     }
 
 private:
@@ -276,8 +264,7 @@ public:
     // instead of sending; a full socket makes it wait for the CoreGroup thread to read (see Spec.md "The injection queue is the sockets' ring").
     void EnqueueOrderTarget(const Execution::OrderTarget& orderTarget)
     {
-        Data::Instrument& instrument = _serverContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId());
-        _orderTargetSockets[static_cast<size_t>(instrument.Header().State.CoreGroupId)]->Write(orderTarget);
+        _orderTargetSockets[static_cast<size_t>(_serverContext.GetCoreGroupId(orderTarget.OrderHeader.OrderId))]->Write(orderTarget);
     }
 
     // Per-CoreGroup hot loop: ONE thread per CoreGroup runs ReadFromIlink() then this with its own
@@ -324,7 +311,7 @@ public:
                         const Execution::OrderRejected& orderRejected = AsRef<Execution::OrderRejected>(rdst);
                         // A manual order is not the algo's: its refusal never stops the strategy it books to (see Spec.md).
                         if (orderRejected.OrderHeader.OrderId.IsAlgoOrder())
-                            OnControlAlgoStatus(orderRejected.OrderHeader.OrderId.StrategyId(), orderRejected.OrderHeader.OrderId.InstrumentId(), Execution::AlgoStatus::Stopped);
+                            OnControlAlgoStatus(orderRejected.OrderHeader.OrderId, Execution::AlgoStatus::Stopped);
                         break;
                     }
                     case static_cast<uint8_t>(Provider::ControlType::RiskLimit):
@@ -342,11 +329,11 @@ public:
                     case static_cast<uint8_t>(Provider::ControlType::AlgoStatus):
                     {
                         const Provider::ControlAlgoStatus& controlAlgoStatus = AsRef<Provider::ControlAlgoStatus>(rdst);
-                        OnControlAlgoStatus(controlAlgoStatus.StrategyId, controlAlgoStatus.InstrumentId, controlAlgoStatus.AlgoStatus);
+                        OnControlAlgoStatus(controlAlgoStatus.OrderId, controlAlgoStatus.AlgoStatus);
                         // Why: a user's stop or reduce-only ends the algo's orders now, not on its next tick (a working order could still grow
                         // the position); the algo sends again what reduce-only allows; a reject's stop (above) leaves them to the algo
                         if (controlAlgoStatus.AlgoStatus != Execution::AlgoStatus::Live)
-                            CancelAlgoOrders(controlAlgoStatus.StrategyId, controlAlgoStatus.InstrumentId);
+                            CancelAlgoOrders(controlAlgoStatus.OrderId);
                         break;
                     }
                     case static_cast<uint8_t>(Provider::ControlType::TransferPosition):
@@ -410,20 +397,21 @@ public:
     }
 
     // CoreGroup thread only - the row's sole writer. Config fields in place under the seq bump; the working quantities live on
-    // WorkingRisk, so an edit cannot rewind a reservation. Strategy 0's (a server workspace's) is the firm's limit. The server
+    // WorkingRisk, so an edit cannot rewind a reservation. A server position's (a server workspace's) is the firm's limit. The server
     // never writes .risklimit files: Logging appends the row put on record.
     void OnControlRiskLimit(const Provider::ControlRiskLimit& controlRiskLimit)
     {
-        SetRiskLimit(controlRiskLimit.StrategyId, controlRiskLimit.NewRiskLimit());
+        SetRiskLimit(controlRiskLimit.OrderId, controlRiskLimit.NewRiskLimit(_serverContext.GetInstrumentId(controlRiskLimit.OrderId)));
     }
 
     // CoreGroup thread only - the request row's sole writer. A request replaces the one waiting; an answer counts only for the request
     // it copies, and either answer clears the row, so it leaves every widget (see Spec.md "Risk limit requests").
     void OnRiskLimitRequest(const Provider::RiskLimitRequest& riskLimitRequest)
     {
-        // Step 1: the request waiting on this strategy's row (strategy 0's asks for the firm's limit)
-        int32_t strategyId = riskLimitRequest.StrategyId;
-        Socket::SharedArrayEntry<Provider::RiskLimitRequest>& pendingEntry = _serverContext.GetRiskLimitRequest(strategyId, riskLimitRequest.RiskLimit.InstrumentId);
+        // Step 1: the request waiting on this server position; a strategy's own limit is edited at once, never asked for
+        if (!riskLimitRequest.OrderId.IsServerPosition())
+            return;
+        Socket::SharedArrayEntry<Provider::RiskLimitRequest>& pendingEntry = _serverContext.GetRiskLimitRequest(riskLimitRequest.OrderId.PositionId());
         const Provider::RiskLimitRequest& pending = pendingEntry.GetReadonlyRef();
 
         // Step 2: a request replaces whatever was waiting, stamped so an answer can name it
@@ -444,19 +432,17 @@ public:
         if (riskLimitRequest.State == Provider::RiskLimitRequestState::Approved)
         {
             Execution::RiskLimit limits = pending.RiskLimit;   // Why a copy: the row is cleared below
-            SetRiskLimit(strategyId, limits);
+            SetRiskLimit(riskLimitRequest.OrderId, limits);
         }
         pendingEntry.Write(Provider::RiskLimitRequest());
     }
 
 private:
     // Sets a limit row's config fields from these limits and puts the row on record. CoreGroup thread only.
-    void SetRiskLimit(int32_t strategyId, const Execution::RiskLimit& limits)
+    void SetRiskLimit(Execution::OrderId orderId, const Execution::RiskLimit& limits)
     {
-        // Step 1: the row: the firm's for strategy 0, never a strategy's (the ServerStrategy's orders are manual, checked by the firm's alone)
-        int32_t instrumentId = limits.InstrumentId;
-        bool isServerRiskLimit = strategyId == Execution::OrderIdAllocator::ServerStrategyId;
-        Socket::SharedArrayEntry<Execution::RiskLimit>& riskLimitEntry = isServerRiskLimit ? _serverContext.GetRiskLimit(instrumentId) : _serverContext.GetRiskLimit(strategyId, instrumentId);
+        // Step 1: the row: the firm's for a server position, else that strategy's
+        Socket::SharedArrayEntry<Execution::RiskLimit>& riskLimitEntry = _serverContext.GetRiskLimit(orderId);
 
         // Step 2: its config fields
         Execution::RiskLimit& riskLimit = riskLimitEntry.GetRef();
@@ -468,131 +454,119 @@ private:
         riskLimitEntry.ReleaseLock();
 
         // Step 3: on record, where its file is read back at allocation
-        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId, riskLimit);
+        WriteToRecord(orderId, riskLimit);
     }
 
-    // Puts a server-owned row on record: strategy 0's (the server's) on the audit channel, Logging keeping it under <server>; any
-    // other strategy's on its execution channel, Logging's tap keeping it under <strategy>. CoreGroup thread only.
+    // Puts a position's server-owned row on record: a server position's on the audit channel, Logging keeping it under <server>; a
+    // strategy's on its execution channel, Logging's tap keeping it under <strategy>. CoreGroup thread only.
     template<typename T>
-    void WriteToRecord(int32_t strategyId, int32_t coreGroupId, const T& row)
+    void WriteToRecord(Execution::OrderId orderId, const T& row)
     {
-        if (strategyId == Execution::OrderIdAllocator::ServerStrategyId)
+        int32_t coreGroupId = _serverContext.GetCoreGroupId(orderId);
+        if (orderId.IsServerPosition())
             WriteToAudit(coreGroupId, row);
         else
-            WriteToExecution(strategyId, coreGroupId, row);
+            WriteToExecution(_serverContext.GetStrategyId(orderId), coreGroupId, row);
     }
 
 public:
 
-    // CoreGroup thread only (ReadExecution, Reject): the position row's sole writer alongside OnFill. A strategy's switch is its own
-    // row; strategy 0's (a server workspace's) is the server row, the master switch every algo on the instrument also needs Live.
-    void OnControlAlgoStatus(int32_t strategyId, int32_t instrumentId, Execution::AlgoStatus algoStatus)
+    // CoreGroup thread only (ReadExecution, Reject): the position row's writer alongside OnFill. A strategy position's switch is its
+    // own; a server position's (a server workspace's) is the master switch, which every algo on the instrument also needs Live.
+    void OnControlAlgoStatus(Execution::OrderId orderId, Execution::AlgoStatus algoStatus)
     {
-        // Step 1: the switch: the master is the server row, never a strategy's (the ServerStrategy has no algo of its own)
-        bool isMasterSwitch = strategyId == Execution::OrderIdAllocator::ServerStrategyId;
-        Socket::SharedArrayEntry<Execution::PositionHeader>& positionEntry = isMasterSwitch ? _serverContext.GetPositionHeader(instrumentId) : _serverContext.GetPositionHeader(strategyId, instrumentId);
-
-        // Step 2: the row with its new status
+        // Step 1: the row's status and time, in place. Why under the lock: a returning strategy's reset writes the status too (ServerContext::ResetStrategyPositions)
+        Socket::SharedArrayEntry<Execution::PositionHeader>& positionEntry = _serverContext.GetPositionHeader(orderId);
+        Execution::PositionHeader& positionHeader = positionEntry.GetRef();
         Tools::Timestamp now = Tools::Clock::Now();
-        Execution::PositionHeader positionHeader = positionEntry.GetReadonlyRef();
-        positionHeader.OrderHeader.ExchangeTimestamp = now;
-        positionHeader.OrderHeader.NicTimestamp = now;
+        positionEntry.AcquireLock();
+        positionHeader.ExchangeTimestamp = now;
+        positionHeader.NicTimestamp = now;
         positionHeader.AlgoStatus = algoStatus;
-        positionEntry.Write(positionHeader);
+        positionEntry.ReleaseLock();
 
-        // Step 3: on record as a fill's rows are
-        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId, positionHeader);
+        // Step 2: on record as a fill's rows are
+        WriteToRecord(orderId, positionHeader);
     }
 
-    // CoreGroup thread only: the position rows' sole writer, as OnFill. Moves part of one book's position into another as two Transfer
-    // fills at the request's price, both rows under both locks at once so no reader sees one book moved and the other not; the firm's
-    // row, the exchange and every fill count stay as they were (see Spec.md "Position transfer"). A transfer the check refuses moves
-    // nothing and is dropped silently: the dialog checks the same, so only a race gets here.
+    // CoreGroup thread only: the position rows' writer, as OnFill. Moves part of one book's position into another as Transfer fills at
+    // the request's price; the firm's row, the exchange and every fill count stay as they were (see Spec.md "Position transfer"). The
+    // ServerStrategy's book has no row: it is what the firm holds beyond its strategies, so a transfer from or to it is the other book's
+    // one fill. A transfer the check refuses moves nothing and is dropped silently: the dialog checks the same, so only a race gets here.
     void OnControlTransferPosition(const Provider::ControlTransferPosition& controlTransferPosition)
     {
         // Step 1: the dialog's own check, against the rows as they are now
         if (!_serverContext.CanTransferPosition(controlTransferPosition))
             return;
 
-        // Step 2: one fill out of the from book, one into the to book, at one price and time
+        // Step 2: one fill out of the from book, one into the to book, at one price and time; none for the ServerStrategy's
         Tools::Timestamp now = Tools::Clock::Now();
-        int32_t quantity = controlTransferPosition.Quantity;
-        Execution::Fill fromFill = controlTransferPosition.NewTransferFill(controlTransferPosition.FromStrategyId, -quantity, now);
-        Execution::Fill toFill = controlTransferPosition.NewTransferFill(controlTransferPosition.ToStrategyId, quantity, now);
+        std::array<Execution::Fill, 2> fillsBuffer;
+        size_t fillsCount = 0;
+        if (!controlTransferPosition.FromOrderId.IsServerPosition())
+            fillsBuffer[fillsCount++] = controlTransferPosition.NewTransferFill(controlTransferPosition.FromOrderId, -controlTransferPosition.Quantity, now);
+        if (!controlTransferPosition.ToOrderId.IsServerPosition())
+            fillsBuffer[fillsCount++] = controlTransferPosition.NewTransferFill(controlTransferPosition.ToOrderId, controlTransferPosition.Quantity, now);
+        std::span<const Execution::Fill> fills(fillsBuffer.data(), fillsCount);
 
-        // Step 3: both rows under both locks, acquired from-to and released in reverse, as OnFill does with its two rows
-        int32_t instrumentId = controlTransferPosition.InstrumentId;
-        const Data::Instrument& instrument = _serverContext.GetInstrument(instrumentId);
-        Socket::SharedArrayEntry<Execution::PositionHeader>& fromPositionEntry = _serverContext.GetPositionHeader(controlTransferPosition.FromStrategyId, instrumentId);
-        Socket::SharedArrayEntry<Execution::PositionHeader>& toPositionEntry = _serverContext.GetPositionHeader(controlTransferPosition.ToStrategyId, instrumentId);
-        fromPositionEntry.AcquireLock();
-        toPositionEntry.AcquireLock();
-        fromPositionEntry.GetRef().OnFill(fromFill, instrument);
-        toPositionEntry.GetRef().OnFill(toFill, instrument);
-        toPositionEntry.ReleaseLock();
-        fromPositionEntry.ReleaseLock();
+        // Step 3: the rows, all locked at once so no reader sees one book moved and the other not, released in reverse, as OnFill does
+        Data::Instrument& instrument = _serverContext.GetInstrument(_serverContext.GetInstrumentId(controlTransferPosition.FromOrderId));
+        for (const Execution::Fill& fill : fills)
+            _serverContext.GetPositionHeader(fill.OrderHeader.OrderId).AcquireLock();
+        for (const Execution::Fill& fill : fills)
+            _serverContext.GetPositionHeader(fill.OrderHeader.OrderId).GetRef().OnFill(fill, instrument);
+        for (size_t fillIndex = fills.size(); fillIndex-- > 0; )
+            _serverContext.GetPositionHeader(fills[fillIndex].OrderHeader.OrderId).ReleaseLock();
 
-        // Step 4: each on record once both rows are consistent
-        WriteTransferFill(fromFill);
-        WriteTransferFill(toFill);
+        // Step 4: each on record once the rows are consistent, as OnFill writes a fill: the fill and its book's row on the book's channel,
+        // the fill in the audit. Never the firm's row: the firm traded nothing
+        for (const Execution::Fill& fill : fills)
+        {
+            WriteToRecord(fill.OrderHeader.OrderId, fill);
+            WriteToRecord(fill.OrderHeader.OrderId, _serverContext.GetPositionHeader(fill.OrderHeader.OrderId).GetRef());
+            WriteToAudit(instrument.Header().State.CoreGroupId, fill);
+        }
     }
-
-private:
-    // One Transfer fill on record as OnFill writes a fill: the fill and its book's row on the book's channel (where Logging's tap
-    // files them, the ServerStrategy's included), the fill in the audit. Never the firm's row: the firm traded nothing.
-    void WriteTransferFill(const Execution::Fill& fill)
-    {
-        int32_t strategyId = fill.OrderHeader.OrderId.StrategyId();
-        int32_t instrumentId = fill.OrderHeader.OrderId.InstrumentId();
-        int32_t coreGroupId = _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId;
-        WriteToExecution(strategyId, coreGroupId, fill);
-        WriteToExecution(strategyId, coreGroupId, _serverContext.GetPositionHeader(strategyId, instrumentId).GetRef());
-        WriteToAudit(coreGroupId, fill);
-    }
-
-public:
 
     // CoreGroup thread only: the position order target rows' sole writer. Numbers and stamps a client's target and writes it to its
     // position's row: one row per position, so a new one replaces the working one, and Done cancels it. Cold: a user's click.
     void OnPositionOrderTarget(const Execution::PositionOrderTarget& positionOrderTarget)
     {
-        // Step 1: a target the algo could not work is dropped; the widget checks the same (see Spec.md "Position orders")
-        if (!positionOrderTarget.IsValid())
+        // Step 1: a target the algo could not work, or one for a server position, which has no algo, is dropped; the widget checks the same (see Spec.md "Position orders")
+        Execution::OrderId orderId = positionOrderTarget.OrderHeader.OrderId;
+        if (!positionOrderTarget.IsValid() || orderId.IsServerPosition())
             return;
 
         // Step 2: numbered past the row's revision and stamped as a position row is: the creep counts from here
-        int32_t strategyId = positionOrderTarget.OrderHeader.OrderId.StrategyId();
-        int32_t instrumentId = positionOrderTarget.OrderHeader.OrderId.InstrumentId();
-        Socket::SharedArrayEntry<Execution::PositionOrderTarget>& positionOrderTargetEntry = _serverContext.GetPositionOrderTarget(strategyId, instrumentId);
+        Socket::SharedArrayEntry<Execution::PositionOrderTarget>& positionOrderTargetEntry = _serverContext.GetPositionOrderTarget(orderId.PositionId());
         Tools::Timestamp now = Tools::Clock::Now();
         Execution::PositionOrderTarget acceptedPositionOrderTarget = positionOrderTarget;
         acceptedPositionOrderTarget.OrderHeader.Seq = positionOrderTargetEntry.GetReadonlyRef().OrderHeader.Seq + 1;
         acceptedPositionOrderTarget.OrderHeader.ExchangeTimestamp = now;
         acceptedPositionOrderTarget.OrderHeader.NicTimestamp = now;
 
-        // Step 3: the row, then on record as a switch's row is
-        positionOrderTargetEntry.Write(acceptedPositionOrderTarget);
-        WriteToRecord(strategyId, _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId, acceptedPositionOrderTarget);
+        // Step 3: the row, then on record as a switch's row is. Why under the lock: a returning strategy's reset writes it too (ServerContext::ResetStrategyPositions)
+        positionOrderTargetEntry.AcquireLock();
+        positionOrderTargetEntry.GetRef() = acceptedPositionOrderTarget;
+        positionOrderTargetEntry.ReleaseLock();
+        WriteToRecord(orderId, acceptedPositionOrderTarget);
     }
 
 private:
-    // Cancels the working algo orders a user's stop or reduce-only governs: the master switch every strategy's on the instrument, a strategy's
-    // switch that strategy's. Algo orders only: a manual order (a GUI's, the ServerStrategy's) is never touched. CoreGroup thread only.
-    void CancelAlgoOrders(int32_t strategyId, int32_t instrumentId)
+    // Cancels the working algo orders a user's stop or reduce-only governs: the master switch every strategy's on the instrument, a strategy
+    // position's switch that position's. Algo orders only: a manual order (a GUI's, the ServerStrategy's) is never touched. CoreGroup thread only.
+    void CancelAlgoOrders(Execution::OrderId orderId)
     {
-        bool isMasterSwitch = strategyId == Execution::OrderIdAllocator::ServerStrategyId;
-        _serverContext.EnumerateOrders(instrumentId, isMasterSwitch ? -1 : strategyId, -1, [this](const Execution::OrderState& orderState, const Execution::OrderTarget& orderTarget)
+        int32_t governedStrategyId = orderId.IsServerPosition() ? -1 : _serverContext.GetStrategyId(orderId);
+        _serverContext.EnumerateOrders(_serverContext.GetInstrumentId(orderId), governedStrategyId, -1, [this](const Execution::OrderState& orderState, const Execution::OrderTarget& orderTarget)
         {
-            // Step 1: orders the server has and still works (an unread Create is refused AlgoIsStopped when it arrives), the algo's own only
-            if (!orderState.OrderHeader.OrderId.IsAlgoOrder())
-                return;
-
-            // Step 2: a cancel numbered past the algo's own seqs, as a GUI's cancel of an algo order is (see Spec.md "Manual orders")
+            // Orders the server has and still works (an unread Create is refused AlgoIsStopped when it arrives): a cancel numbered past
+            // the algo's own seqs, as a GUI's cancel of an algo order is (see Spec.md "Manual orders")
             Execution::OrderTarget cancelOrderTarget = orderState.NewCancel();
             cancelOrderTarget.OrderHeader.Seq = orderTarget.OrderHeader.Seq + Execution::OrderTarget::s_foreignCancelSeqJump;
             cancelOrderTarget.OrderHeader.NicTimestamp = Tools::Clock::Now();
             SendServerOrderTarget(cancelOrderTarget);
-        });
+        }, /*isManualIncluded*/ false);
     }
 
     // Sends a target the server itself originates (a gone client's close-out, a user's stop). CoreGroup thread only.
@@ -605,23 +579,43 @@ private:
 
 public:
 
-    // Closes out a gone client's 64 order slots: cancels what is working, marks a Create the server never read Done, repairs a
-    // row left mid-write. Returns true once nothing waits on the exchange (see Spec.md "Client restart"). Listen thread only.
+    // Closes out a gone client's orders: its block of 64 manual order rows (a GUI's) and the block of each position it holds (an
+    // algo's). Returns true once nothing waits on the exchange (see Spec.md "Client restart"). Listen thread only.
     bool TryCloseOutOrders(int32_t clientId)
     {
+        // Step 1: its manual orders
         bool isClientDrained = IsClientDrained(clientId);
+        Execution::OrderId manualOrderId = Execution::OrderId().ClientId(clientId).IsManual(true);
+        bool isClosedOut = TryCloseOutOrders(manualOrderId, Execution::OrderIdAllocator::MaxOrdersPerPosition, isClientDrained);
+
+        // Step 2: its algo's, position by position
+        int32_t strategyPositionsCount = _serverContext.ServerHeader().GetReadonlyRef().StrategyPositionsCount;
+        for (int32_t strategyPositionId = 0; strategyPositionId < strategyPositionsCount; strategyPositionId++)
+        {
+            const Execution::PositionHeader& positionHeader = _serverContext.GetStrategyPositionHeader(strategyPositionId).GetReadonlyRef();
+            if (positionHeader.IsAllocated() && positionHeader.StrategyId == clientId)
+                isClosedOut &= TryCloseOutOrders(Execution::OrderId().PositionId(strategyPositionId), ServerContext::GetOrderRowCount(positionHeader), isClientDrained);
+        }
+        return isClosedOut;
+    }
+
+private:
+    // One block of order rows, blockOrderId naming it: cancels what is working, marks a Create the server never read Done, repairs a
+    // row left mid-write. Returns true once nothing in it waits on the exchange.
+    bool TryCloseOutOrders(Execution::OrderId blockOrderId, int32_t orderRowCount, bool isClientDrained)
+    {
         bool isClosedOut = true;
-        for (int32_t localIndex = 0; localIndex < Execution::OrderIdAllocator::OrdersPerClient; localIndex++)
+        for (int32_t localArrayIndex = 0; localArrayIndex < orderRowCount; localArrayIndex++)
         {
             // Step 1: working? The server's row decides once it is about this order, before that the client's row
-            Execution::OrderId orderId = Execution::OrderId().ClientId(clientId).LocalIndex(localIndex);
-            Socket::SharedArrayEntry<Execution::OrderTarget>& orderTargetEntry = _serverContext.GetOrderTarget(orderId);
+            Execution::OrderId rowOrderId = Execution::OrderId(blockOrderId).LocalArrayIndex(localArrayIndex);
+            Socket::SharedArrayEntry<Execution::OrderTarget>& orderTargetEntry = _serverContext.GetOrderTarget(rowOrderId);
             if (orderTargetEntry.IsEmpty())
                 continue;
             Execution::OrderTarget orderTarget = orderTargetEntry.GetReadonlyRef();   // no seqlock: its writer, the client, is gone and may have died mid-write
             // TryRead waits out a write in progress: the CoreGroup thread may be writing this state right now, and a torn read can skip a live order
             Execution::OrderState orderState{};
-            _serverContext.GetOrderState(orderId).TryRead(orderState);
+            _serverContext.GetOrderState(rowOrderId).TryRead(orderState);
             bool isSameOrder = orderState.OrderHeader.OrderId == orderTarget.OrderHeader.OrderId;
             // The target cannot decide once the state is this order's: this stamps it Active and nothing stamps it back
             bool isWorking = isSameOrder ? orderState.OrderStateStatus == Execution::OrderStateStatus::Active : orderTarget.OrderTargetStatus == Execution::OrderStateStatus::Active;
@@ -645,12 +639,15 @@ public:
         return isClosedOut;
     }
 
-private:
     // Ready once the client's previous process left nothing working; until then its orders are cancelled again (the cancel
-    // on close can fail, e.g. while iLink is down). Asked only for a name no live process holds.
+    // on close can fail, e.g. while iLink is down). Asked only for a name no live process holds, so its algos start over here,
+    // stopped in realtime, before the new process maps a row (see Spec.md "Client restart").
     bool IsClientReady(int32_t clientId)
     {
-        return TryCloseOutOrders(clientId);
+        if (!TryCloseOutOrders(clientId))
+            return false;
+        _serverContext.ResetStrategyPositions(clientId);
+        return true;
     }
 
     // Every CoreGroup thread has finished a pass since the client's close: nothing it read from the client is still in flight.
@@ -738,7 +735,7 @@ public:
         // Why per reason: a refusal made only of races (a done order's OrderNotFound, an in-flight NotInSession) is discarded (see Spec.md)
         if (orderState.OrderStateStatus == Execution::OrderStateStatus::Done)
             orderRejected.OrderRejectedReasons.Replace(static_cast<int32_t>(Execution::OrderRejectedReason::OrderNotFound), static_cast<int32_t>(Execution::OrderRejectedReason::StateIsDone));
-        Execution::OrderRejectedReason notInSessionReason = RiskLayer::GetNotInSessionReason(_serverContext.GetInstrument(orderRejected.OrderHeader.OrderId.InstrumentId()).Header());
+        Execution::OrderRejectedReason notInSessionReason = RiskLayer::GetNotInSessionReason(_serverContext.GetInstrument(_serverContext.GetInstrumentId(orderRejected.OrderHeader.OrderId)).Header());
         orderRejected.OrderRejectedReasons.Replace(static_cast<int32_t>(Execution::OrderRejectedReason::NotInSession), static_cast<int32_t>(notInSessionReason));
 
         if (orderState.OrderHeader.OrderId == orderRejected.OrderHeader.OrderId)
@@ -767,7 +764,7 @@ public:
             return;
         // A manual order is not the algo's: its refusal is reported but never stops the strategy it books to.
         if (orderRejected.OrderHeader.OrderId.IsAlgoOrder())
-            OnControlAlgoStatus(orderRejected.OrderHeader.OrderId.StrategyId(), orderRejected.OrderHeader.OrderId.InstrumentId(), Execution::AlgoStatus::Stopped);
+            OnControlAlgoStatus(orderRejected.OrderHeader.OrderId, Execution::AlgoStatus::Stopped);
         if (OrderRejected)
             OrderRejected(orderRejected, message);
     }
@@ -786,7 +783,7 @@ public:
             // InFlight is visible for the whole round trip to the venue; 0 would show every fresh
             // order at the front of the queue. Seed the best estimate the server has - its own book
             // quantity at the order's price on its side - read before the row lock; the ack replaces it.
-            const Data::MarketByPrice64& mbp64 = _serverContext.GetMarketByPrice64(orderTarget.OrderHeader.OrderId.InstrumentId()).GetReadonlyRef();
+            const Data::MarketByPrice64& mbp64 = _serverContext.GetMarketByPrice64(_serverContext.GetInstrumentId(orderTarget.OrderHeader.OrderId)).GetReadonlyRef();
             int32_t quantityAhead = orderTarget.OrderProfile.Side() == Data::Side::Buy ? mbp64.Bids.GetQuantity(orderTarget.OrderProfile.Ticks) : mbp64.Asks.GetQuantity(orderTarget.OrderProfile.Ticks);
             orderStateEntry.AcquireLock();
             Execution::OrderState::NewInFlight(orderTarget, orderState);
@@ -826,15 +823,12 @@ public:
         allocateInstrument.Symbol = instrumentHeader.Symbology()->ToString();
         allocateInstrument.ExchangeInstrumentId = instrumentHeader.Definition.ExchangeInstrumentId;
 
-        if (_instrumentData[static_cast<size_t>(instrumentId)])
+        if (GetMarketDataRing(instrumentId) != nullptr)
             return instrumentId; // already attached + seeded
 
-        OpenInstrumentData(instrumentId, allocateInstrument.Symbol.ToString());
+        OpenMarketDataRing(instrumentId, instrumentHeader.Definition);
 
         WriteToAudit(Socket::SocketChannel::Admin, allocateInstrument);
-        // Why: the ServerStrategy is allocated every instrument (OnAllocateInstrument below) but never asked, so it gets the admin reply a
-        // strategy gets for its own request, from which Logging's tap names its fill and position files
-        WriteToAdmin(Execution::OrderIdAllocator::ServerStrategyId, allocateInstrument);
 
         return instrumentId;
     }
@@ -873,10 +867,6 @@ private:
 
         _serverContext.AllocateInstrument(clientId, instrumentId);
 
-        // Strategy 0 is the ServerStrategy: it holds the union of every client's allocations (see Spec.md).
-        if (clientId != Execution::OrderIdAllocator::ServerStrategyId)
-            _serverContext.AllocateInstrument(Execution::OrderIdAllocator::ServerStrategyId, instrumentId);
-
         // After the work, not before: on entry InstrumentId is still -1 and Symbol is empty.
         std::cout << ServerName.string() << "::OnAllocateInstrument()\n" << allocateInstrument.ToString() << std::endl;
 
@@ -889,55 +879,108 @@ private:
     }
 
 public:
-    // A client's position in an instrument it already reads. A spread's legs first: the client tracks leg positions and
-    // fills, and only the spread, the position the client asked for, echoes an admin reply (as OnAllocateInstrument).
+    // A client asks to send on a position: an algo on its own strategy's, a GUI on its principal's or, from a server workspace, on any
+    // strategy's whose orders it cancels. Only the strategy itself, or a server workspace for the server's own, makes one that is not
+    // there yet: a GUI must not fix a strategy's number of order rows for it. A spread's legs' are made with it, and only the position
+    // asked for echoes an admin reply. Admin thread.
     void OnAllocatePosition(int32_t clientId, Provider::AllocatePosition& allocatePosition)
     {
+        // Step 1: may it be made for this client
         int32_t instrumentId = allocatePosition.InstrumentId;
+        int32_t strategyId = allocatePosition.StrategyId;
         _serverContext.ThrowIfInstrumentIdOutOfRange(instrumentId);
-        const Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeaderByInstrumentId(instrumentId).GetReadonlyRef();
-        if (instrumentHeader.Definition.InstrumentType == Data::InstrumentType::Spread)
-        {
-            Data::LeggedHeader leggedHeader = instrumentHeader.AsLegged();
-            for (const Data::LegHeader& legHeader : leggedHeader.Legs())
-                OnAllocatePosition(clientId, _serverContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId);
-        }
+        bool isMaker = strategyId == clientId || strategyId == Execution::OrderIdAllocator::ServerStrategyId;
+        int32_t strategyPositionId = -1;
+        if (!isMaker && !_serverContext.TryGetStrategyPositionId(strategyId, instrumentId, strategyPositionId))
+            throw std::logic_error("Server.OnAllocatePosition: strategy " + std::to_string(strategyId) + " holds no position in " + _serverContext.GetInstrument(instrumentId).Symbol() + ", must hold one before client " + std::to_string(clientId) + " can send on it; the strategy itself asks for it first");
 
-        OnAllocatePosition(clientId, instrumentId);
+        // Step 2: the position, and its ids and names for the reply. Why no order rows for a GUI's ask: only the strategy's own says how many it wants
+        if (strategyId != clientId)
+            allocatePosition.OrderRowCount = 0;
+        AllocatePositionRows(allocatePosition);
         allocatePosition.ClientId = clientId;
+
+        // Step 3: ReadExecution reads this client on the instrument's CoreGroup from here on
+        _clientIdsByCoreGroupId[static_cast<size_t>(_serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId)].AtomicSet(clientId);
         WriteToAdmin(clientId, allocatePosition);
         std::cout << ServerName.string() << "::OnAllocatePosition()\n" << allocatePosition.ToString() << std::endl;
     }
 
 private:
-    void OnAllocatePosition(int32_t clientId, int32_t instrumentId)
+    // Makes a position that is not there yet, a spread's legs' and then the server's own in the instrument before it, each with the
+    // ids the message names (the week's file's) or the next ones; then fills the message in with what the position is. Each one made,
+    // and one given its order rows later, is posted to the audit, which names the position's fills there, and to the AllocatePosition event.
+    void AllocatePositionRows(Provider::AllocatePosition& allocatePosition)
     {
-        // The server's own position rows first: the instrument's first position makes them
-        _serverContext.AllocatePosition(instrumentId);
-        _serverContext.AllocatePosition(clientId, instrumentId);
+        // Step 1: a spread's legs', with as many order rows as the spread; one that is there keeps what it has
+        const Data::InstrumentHeader& instrumentHeader = _serverContext.GetInstrumentHeaderByInstrumentId(allocatePosition.InstrumentId).GetReadonlyRef();
+        Provider::AllocatePosition unnumberedAllocatePosition = allocatePosition;
+        unnumberedAllocatePosition.StrategyPositionId = -1;
+        unnumberedAllocatePosition.ServerPositionId = -1;
+        unnumberedAllocatePosition.OrderRowStart = -1;
+        if (instrumentHeader.Definition.InstrumentType == Data::InstrumentType::Spread)
+        {
+            Data::LeggedHeader leggedHeader = instrumentHeader.AsLegged();
+            for (const Data::LegHeader& legHeader : leggedHeader.Legs())
+            {
+                Provider::AllocatePosition legAllocatePosition = unnumberedAllocatePosition;
+                legAllocatePosition.InstrumentHeaderId = legHeader.InstrumentHeaderId;
+                legAllocatePosition.InstrumentId = _serverContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId;
+                AllocatePositionRows(legAllocatePosition);
+            }
+        }
 
-        // Strategy 0 is the ServerStrategy: it holds the union of every client's positions (see Spec.md).
-        if (clientId != Execution::OrderIdAllocator::ServerStrategyId)
-            _serverContext.AllocatePosition(Execution::OrderIdAllocator::ServerStrategyId, instrumentId);
+        // Step 2: the server's own position first: every fill of a strategy's moves it too
+        bool isServerPosition = allocatePosition.StrategyId == Execution::OrderIdAllocator::ServerStrategyId;
+        if (!isServerPosition)
+        {
+            Provider::AllocatePosition serverAllocatePosition = unnumberedAllocatePosition;
+            serverAllocatePosition.StrategyId = Execution::OrderIdAllocator::ServerStrategyId;
+            serverAllocatePosition.ServerPositionId = allocatePosition.ServerPositionId;
+            AllocatePositionRows(serverAllocatePosition);
+        }
 
-        // Remember this client now trades the instrument's CoreGroup, so ReadExecution polls that channel.
-        int32_t coreGroupId = _serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId;
-        _clientIdsByCoreGroupId[static_cast<size_t>(coreGroupId)].AtomicSet(clientId);
+        // Step 3: the position itself
+        const Provider::ServerHeader serverHeaderBefore = _serverContext.ServerHeader().GetReadonlyRef();
+        const Execution::PositionHeader& positionHeader = isServerPosition
+            ? _serverContext.GetServerPositionHeader(_serverContext.AllocateServerPosition(allocatePosition.InstrumentId, allocatePosition.ServerPositionId)).GetReadonlyRef()
+            : _serverContext.GetStrategyPositionHeader(_serverContext.AllocateStrategyPosition(allocatePosition)).GetReadonlyRef();
+
+        // Step 4: what it is
+        allocatePosition.StrategyPositionId = positionHeader.StrategyPositionId;
+        allocatePosition.ServerPositionId = positionHeader.ServerPositionId;
+        allocatePosition.OrderRowStart = positionHeader.OrderRowStart;
+        allocatePosition.OrderRowCount = positionHeader.OrderRowCount;
+        allocatePosition.InstrumentHeaderId = instrumentHeader.State.InstrumentHeaderId;
+        allocatePosition.ExchangeInstrumentId = instrumentHeader.Definition.ExchangeInstrumentId;
+        allocatePosition.Symbol = instrumentHeader.Symbology()->Symbol();
+        allocatePosition.StrategyName = Tools::String256(std::filesystem::path(_serverContext.GetClientName(allocatePosition.StrategyId)).filename().string());
+
+        // Step 5: on record when it was made, and again when a loaded one got its order rows
+        const Provider::ServerHeader& serverHeader = _serverContext.ServerHeader().GetReadonlyRef();
+        bool isMade = serverHeader.ServerPositionsCount > serverHeaderBefore.ServerPositionsCount || serverHeader.StrategyPositionsCount > serverHeaderBefore.StrategyPositionsCount;
+        if (!isMade && serverHeader.AlgoOrderRowsCount == serverHeaderBefore.AlgoOrderRowsCount)
+            return;
+        WriteToAudit(Socket::SocketChannel::Admin, allocatePosition);
+        if (AllocatePosition)
+            AllocatePosition(allocatePosition);
     }
 
 public:
 
     // One fill event is ONE atomic call: the OrderState plus a span of fills, in this order -
     // fills[0] = the order's own instrument (for a spread: spread id/units/price, volume
-    // accounting only), then one fill per leg (order's OrderId with only InstrumentId rewritten,
+    // accounting only), then one fill per leg (OrderId::NewLegOrderId: the order's id with the leg's
+    // position in it, from the spread position's LegPositionIds; it never names a leg's order rows,
     // quantity = spread qty x weight, Price = the leg price straight off the wire). An outright
     // ER is the same call with a 1-element span. Never route the state and its fills as two
     // independent calls - that split caused the live PositionExceedsRiskLimit incident.
     void OnFill(Execution::OrderState& orderState, std::span<Execution::Fill> fills)
     {
-        const Execution::OrderState& existingOrderState = _serverContext.GetOrderState(orderState.OrderHeader.OrderId).GetReadonlyRef();
+        Execution::OrderId orderId = orderState.OrderHeader.OrderId;
+        const Execution::OrderState& existingOrderState = _serverContext.GetOrderState(orderId).GetReadonlyRef();
 
-        if (existingOrderState.OrderHeader.OrderId != orderState.OrderHeader.OrderId)
+        if (existingOrderState.OrderHeader.OrderId != orderId)
         {
             throw std::out_of_range("Server.OnFill: unknown clientOrderId (Parameter 'orderState')");
         }
@@ -949,57 +992,64 @@ public:
         // Why no stamp here: the receiver gave the state and its fills one NIC stamp, which keeps ring order (state, fill, position) in the audit
         for (const Execution::Fill& fill : fills)
         {
-            // Leg ids differ from the order's only in the InstrumentId bits, so GlobalIndex (client +
-            // local slot) is the belongs-to-this-order check plain id equality can no longer be.
-            if (fill.OrderHeader.OrderId.GlobalIndex() != orderState.OrderHeader.OrderId.GlobalIndex())
+            if (!fill.OrderHeader.OrderId.IsSameOrder(orderId))
             {
                 throw std::out_of_range("Server.OnFill: fill does not belong to the order (Parameter 'fills')");
             }
         }
 
-        int32_t strategyId = orderState.OrderHeader.OrderId.StrategyId();
-
         // The fill is atomic - no torn orderstate/position reads by clients. Acquire in fills
-        // order, server row before local row per instrument: single-writer makes this a mirror
+        // order, server row before strategy row per instrument: single-writer makes this a mirror
         // convention, not deadlock avoidance. WriteOrderState, not OnOrderState: row write +
         // ledger only - the forwards and callbacks run after release below.
+        bool isStrategyPosition = !orderId.IsServerPosition();   // a server workspace's order books to the server's row alone
         for (const Execution::Fill& fill : fills)
         {
-            int32_t instrumentId = fill.OrderHeader.OrderId.InstrumentId();
-            _serverContext.GetPositionHeader(instrumentId).AcquireLock();
-            _serverContext.GetPositionHeader(strategyId, instrumentId).AcquireLock();
+            Socket::SharedArrayEntry<Execution::PositionHeader>& positionEntry = _serverContext.GetPositionHeader(fill.OrderHeader.OrderId);
+            _serverContext.GetServerPositionHeader(positionEntry.GetReadonlyRef().ServerPositionId).AcquireLock();
+            if (isStrategyPosition)
+                positionEntry.AcquireLock();
         }
 
         WriteOrderState(orderState);
 
+        // A leg fill IS an outright fill: its position, quantity (spread qty x weight) and sign are the leg's, so RiskLayer::OnFill
+        // releases the leg's own reservation directly
         for (const Execution::Fill& fill : fills)
         {
-            int32_t instrumentId = fill.OrderHeader.OrderId.InstrumentId();
-            Data::Instrument& instrument = _serverContext.GetInstrument(instrumentId);
-            _serverContext.GetPositionHeader(instrumentId).GetRef().OnFill(fill, instrument);
-            _serverContext.GetPositionHeader(strategyId, instrumentId).GetRef().OnFill(fill, instrument);
+            Execution::PositionHeader& positionHeader = _serverContext.GetPositionHeader(fill.OrderHeader.OrderId).GetRef();
+            Data::Instrument& instrument = _serverContext.GetInstrument(positionHeader.InstrumentId);
+            _serverContext.GetServerPositionHeader(positionHeader.ServerPositionId).GetRef().OnFill(fill, instrument);
+            if (isStrategyPosition)
+                positionHeader.OnFill(fill, instrument);
             _riskLayer.OnFill(fill);
         }
 
         for (size_t i = fills.size(); i-- > 0; )
         {
-            int32_t instrumentId = fills[i].OrderHeader.OrderId.InstrumentId();
-            _serverContext.GetPositionHeader(strategyId, instrumentId).ReleaseLock();
-            _serverContext.GetPositionHeader(instrumentId).ReleaseLock();
+            Socket::SharedArrayEntry<Execution::PositionHeader>& positionEntry = _serverContext.GetPositionHeader(fills[i].OrderHeader.OrderId);
+            if (isStrategyPosition)
+                positionEntry.ReleaseLock();
+            _serverContext.GetServerPositionHeader(positionEntry.GetReadonlyRef().ServerPositionId).ReleaseLock();
         }
 
-        int32_t coreGroupId = _serverContext.GetInstrument(orderState.OrderHeader.OrderId.InstrumentId()).Header().State.CoreGroupId;
-        WriteToExecution(existingOrderState);
-        for (const Execution::Fill& fill : fills)
+        // Why nothing for the ServerStrategy: it is no client; its fills are the audit's, below
+        const Execution::PositionHeader& orderPositionHeader = _serverContext.GetPositionHeader(orderId).GetReadonlyRef();
+        int32_t coreGroupId = _serverContext.GetInstrument(orderPositionHeader.InstrumentId).Header().State.CoreGroupId;
+        WriteToExecution(orderId.ClientId(), coreGroupId, existingOrderState);
+        if (isStrategyPosition)
         {
-            WriteToExecution(strategyId, coreGroupId, fill);
-            WriteToExecution(strategyId, coreGroupId, _serverContext.GetPositionHeader(strategyId, fill.OrderHeader.OrderId.InstrumentId()).GetRef());
+            for (const Execution::Fill& fill : fills)
+            {
+                WriteToExecution(orderPositionHeader.StrategyId, coreGroupId, fill);
+                WriteToExecution(orderPositionHeader.StrategyId, coreGroupId, _serverContext.GetPositionHeader(fill.OrderHeader.OrderId).GetRef());
+            }
         }
 
         for (const Execution::Fill& fill : fills)
         {
             WriteToAudit(coreGroupId, fill);
-            WriteToAudit(coreGroupId, _serverContext.GetPositionHeader(fill.OrderHeader.OrderId.InstrumentId()).GetRef());
+            WriteToAudit(coreGroupId, _serverContext.GetServerPositionHeader(_serverContext.GetPositionHeader(fill.OrderHeader.OrderId).GetReadonlyRef().ServerPositionId).GetRef());
         }
 
         if (OrderState)
@@ -1023,28 +1073,42 @@ public:
         // Why the ring write is inside the lock: a client copying the book never sees it changed with its message not yet on the ring (see Spec.md)
         entry.AcquireLock();
         entry.GetRef().OnTrade(trade, src, deltaSpan);
-        if (_instrumentData[static_cast<size_t>(instrumentId)])
-            _instrumentData[static_cast<size_t>(instrumentId)]->Write(src);   // as C#: the caller's span is the trade (CME's is exactly trade.SizeOf())
+        if (Socket::WriteOnlySocket* marketDataRing = GetMarketDataRing(instrumentId))
+            marketDataRing->Write(src);   // as C#: the caller's span is the trade (CME's is exactly trade.SizeOf())
         entry.ReleaseLock();
     }
 
-    // Opens (once) the per-instrument broadcast ring this server writes market data to.
-    void OpenInstrumentData(int32_t instrumentId, const std::string& symbol)
+private:
+    // The ring this server writes the instrument's market data to: its product group's; null until the instrument is allocated.
+    ALWAYS_INLINE Socket::WriteOnlySocket* GetMarketDataRing(int32_t instrumentId) const
     {
-        if (_instrumentData[static_cast<size_t>(instrumentId)])
-            return;
-        std::string name = Socket::SocketChannel::GetInstrumentDataName(ServerName.string(), symbol);
-        _instrumentData[static_cast<size_t>(instrumentId)] = std::make_unique<Socket::WriteOnlySocket>(name, Socket::SharedMemory::CreateOrOpen(name, Socket::SocketChannel::InstrumentDataChannelLength));
-        _instrumentData[static_cast<size_t>(instrumentId)]->Recover();
+        return _instrumentData[static_cast<size_t>(instrumentId)].load(std::memory_order_acquire);
     }
 
+    // Gives the instrument its product group's broadcast ring, opened by the group's first instrument. Why Recover only then: the
+    // group's market-data thread may be writing to an open one. Why the store last: that thread writes as soon as it sees one, so it
+    // never sees a ring that is not open and recovered.
+    void OpenMarketDataRing(int32_t instrumentId, const Data::InstrumentDefinition& instrumentDefinition)
+    {
+        std::string name = Socket::SocketChannel::GetMarketDataRingName(ServerName.string(), instrumentDefinition.ProductGroupRoot.ToString(), instrumentDefinition.MarketDataChannelId);
+        std::unique_ptr<Socket::WriteOnlySocket>& marketDataRing = _marketDataRingsByName[name];
+        if (!marketDataRing)
+        {
+            std::unique_ptr<Socket::WriteOnlySocket> newMarketDataRing = std::make_unique<Socket::WriteOnlySocket>(name, Socket::SharedMemory::CreateOrOpen(name, Socket::SocketChannel::MarketDataRingLength));
+            newMarketDataRing->Recover();
+            marketDataRing = std::move(newMarketDataRing);
+        }
+        _instrumentData[static_cast<size_t>(instrumentId)].store(marketDataRing.get(), std::memory_order_release);
+    }
+
+public:
     // Broadcast a trade or a generic tick verbatim to the instrument's ring.
     template <typename T> requires Tools::PlainOldData<T>
     void WriteToInstrumentData(const T& tick)
     {
         int32_t instrumentId = tick.TickHeader.InstrumentId;
-        if (_instrumentData[static_cast<size_t>(instrumentId)])
-            _instrumentData[static_cast<size_t>(instrumentId)]->Write(tick);
+        if (Socket::WriteOnlySocket* marketDataRing = GetMarketDataRing(instrumentId))
+            marketDataRing->Write(tick);
     }
 
 private:
@@ -1138,7 +1202,7 @@ private:
     // read back when the group is next allocated. Call before the audit link closes: Logging drains it on close.
     void PostMessageEfficiencies()
     {
-        int32_t productGroupCount = _serverContext.ServerHeader().GetReadonlyRef().InstrumentIds.Length();
+        int32_t productGroupCount = _serverContext.ServerHeader().GetReadonlyRef().ProductGroupsCapacity;
         for (int32_t productGroupId = 0; productGroupId < productGroupCount; productGroupId++)
         {
             Socket::SharedArrayEntry<Execution::MessageEfficiency>& messageEfficiencyEntry = _serverContext.GetMessageEfficiency(productGroupId);
@@ -1192,8 +1256,9 @@ public:
             return;
 
         // Why the ring write is inside the lock: a client copying the book never sees it changed with its message not yet on the ring (see Spec.md)
-        if (isDeltas && _instrumentData[static_cast<size_t>(instrumentId)])
-            _instrumentData[static_cast<size_t>(instrumentId)]->Write(std::span<const uint8_t>(deltaSpan.data(), deltaSpan.size()));
+        Socket::WriteOnlySocket* marketDataRing = GetMarketDataRing(instrumentId);
+        if (isDeltas && marketDataRing != nullptr)
+            marketDataRing->Write(std::span<const uint8_t>(deltaSpan.data(), deltaSpan.size()));
         entry.ReleaseLock();
     }
 
@@ -1214,8 +1279,7 @@ public:
     void WriteToExecution(const T& value)
     {
         const Execution::OrderHeader& orderHeader = value.OrderHeader;
-        int32_t coreGroupId = _serverContext.GetInstrument(orderHeader.OrderId.InstrumentId()).Header().State.CoreGroupId;
-        WriteToExecution(orderHeader.OrderId.ClientId(), coreGroupId, value);
+        WriteToExecution(orderHeader.OrderId.ClientId(), _serverContext.GetCoreGroupId(orderHeader.OrderId), value);
     }
 
     // Per-CoreGroup audit: channelId == CoreGroupId (0 = admin). Each CoreGroup thread owns its own
@@ -1246,11 +1310,8 @@ public:
 
         _serverSocket.Dispose();
 
-        for (std::unique_ptr<Socket::WriteOnlySocket>& instrumentData : _instrumentData)
-        {
-            if (instrumentData)
-                instrumentData->Dispose();
-        }
+        for (auto& [name, marketDataRing] : _marketDataRingsByName)
+            marketDataRing->Dispose();
 
         // Why after the server socket: its listen thread, the injection sockets' writer, has stopped
         for (std::unique_ptr<Socket::InProcessSocket<Execution::OrderTarget>>& orderTargetSocket : _orderTargetSockets)
@@ -1331,8 +1392,59 @@ public:
             ThrowIoException(errno, instrumentsFilePath, /*isDirectory*/ false);
     }
 
+    // At startup, before LoadPositions, hands out every position id the week's file names, each with its order rows, as they were
+    // before the restart: a process that outlived the server still maps rows by them. A contract no longer listed is skipped and its ids stay unused
+    // for the week. The caller appends a line per AllocatePosition event (SavePosition) from after this call on, so a position is in
+    // the file once.
+    void LoadAllocatedPositions(const Tools::Timestamp date)
+    {
+        std::filesystem::path positionsFilePath = _serverContext.GetPositionsFilePath(date);
+        if (!std::filesystem::exists(positionsFilePath))
+            return;
+        std::ifstream positionsFile(positionsFilePath);
+        if (!positionsFile.is_open())
+        {
+            int errorNumber = errno;
+            ThrowIoException(errorNumber, positionsFilePath, /*isDirectory*/ !std::filesystem::exists(positionsFilePath.parent_path()));
+        }
+        std::string line;
+        while (std::getline(positionsFile, line))
+        {
+            if (Tools::Text::IsWhiteSpace(line))
+                continue;
+
+            // Step 1: its instrument, by the exchange's id: a header id is this run's own
+            Provider::AllocatePosition allocatePosition = Tools::Json::Deserialize<Provider::AllocatePosition>(line);
+            int32_t instrumentHeaderId = _serverContext.GetInstrumentHeaderIdByExchangeInstrumentId(allocatePosition.ExchangeInstrumentId);
+            if (instrumentHeaderId < 0)
+            {
+                std::cout << "Server.LoadAllocatedPositions: " << allocatePosition.Symbol.ToString() << " (exchange instrument id "
+                          << allocatePosition.ExchangeInstrumentId << ") is no longer listed; its position ids stay unused." << std::endl;
+                continue;
+            }
+
+            // Step 2: its strategy, by name: a client id is this run's own too
+            bool isServerPosition = allocatePosition.StrategyId == Execution::OrderIdAllocator::ServerStrategyId;
+            int32_t strategyId = isServerPosition ? Execution::OrderIdAllocator::ServerStrategyId : AllocateDetachedClient(ClientContext::GetDirectoryPath(allocatePosition.StrategyName.ToString()).string());
+            Provider::AllocateInstrument allocateInstrument;
+            allocateInstrument.InstrumentHeaderId = instrumentHeaderId;
+            allocateInstrument.ClientId = strategyId;
+            OnAllocateInstrument(strategyId, allocateInstrument, /*writeAdminReply*/ !isServerPosition);
+
+            // Step 3: the position with the ids it had, and the admin line Logging's tap names it from
+            allocatePosition.StrategyId = strategyId;
+            allocatePosition.ClientId = strategyId;
+            allocatePosition.InstrumentId = allocateInstrument.InstrumentId;
+            AllocatePositionRows(allocatePosition);
+            if (!isServerPosition)
+                WriteToAdmin(strategyId, allocatePosition);
+        }
+        if (positionsFile.bad())
+            ThrowIoException(errno, positionsFilePath, /*isDirectory*/ false);
+    }
+
     // At startup, loads every position this server holds that is not flat, whether or not anyone asks for it: its own (the
-    // instrument, the server's rows and strategy 0's) and each strategy's whose last position line this server wrote (the
+    // instrument and the server's rows) and each strategy's whose last position line this server wrote (the
     // strategy's name is given a client id with no process behind it), so a workspace shows the positions and can trade them
     // out (see Spec.md "A position the server holds is always loaded"). Call once the instrument headers are published and
     // before Connect(). Throws, after loading the rest, if a file names an instrument that is not listed.
@@ -1340,7 +1452,7 @@ public:
     {
         std::vector<std::string> unlistedSymbols;
 
-        // Step 1: the server's own positions (the instrument, then the server's rows and strategy 0's)
+        // Step 1: the server's own positions (the instrument, then the server's rows)
         for (const std::filesystem::path& positionFilePath : GetPositionFilePaths(ServerContext::GetPositionsDirectoryPath(_serverContext.DirectoryPath)))
         {
             int32_t instrumentHeaderId = -1;
@@ -1350,11 +1462,13 @@ public:
             allocateInstrument.InstrumentHeaderId = instrumentHeaderId;
             allocateInstrument.ClientId = Execution::OrderIdAllocator::ServerStrategyId;
             OnAllocateInstrument(Execution::OrderIdAllocator::ServerStrategyId, allocateInstrument, /*writeAdminReply*/ false);
-            _serverContext.AllocatePosition(allocateInstrument.InstrumentId);
-            _serverContext.AllocatePosition(Execution::OrderIdAllocator::ServerStrategyId, allocateInstrument.InstrumentId);
+            Provider::AllocatePosition allocatePosition;
+            allocatePosition.StrategyId = Execution::OrderIdAllocator::ServerStrategyId;
+            allocatePosition.InstrumentId = allocateInstrument.InstrumentId;
+            AllocatePositionRows(allocatePosition);
         }
 
-        // Step 2: each strategy's positions that this server wrote. Why not strategy 0's folder or a GUI's: strategy 0 is loaded above, and a GUI books to its principal
+        // Step 2: each strategy's positions that this server wrote. Why not strategy 0's old folder or a GUI's: strategy 0's book is the server's own, and a GUI books to its principal
         // As C#'s Directory.EnumerateDirectories: the directory's own order, and a missing Strategies folder throws
         for (const std::filesystem::directory_entry& clientEntry : std::filesystem::directory_iterator(ClientContext::DirectoriesPath()))
         {
@@ -1374,9 +1488,14 @@ public:
                 Provider::AllocateInstrument allocateInstrument;
                 allocateInstrument.InstrumentHeaderId = instrumentHeaderId;
                 allocateInstrument.ClientId = clientId;
-                // Why with its admin reply, though no process reads it: Logging's tap names the client's fill and position files from it
+                // Why with their admin replies, though no process reads them: Logging's tap names the client's fill and position files from them
                 OnAllocateInstrument(clientId, allocateInstrument);
-                OnAllocatePosition(clientId, allocateInstrument.InstrumentId);
+                // Why no order rows: how many is the strategy's to say, when it first asks
+                Provider::AllocatePosition allocatePosition;
+                allocatePosition.StrategyId = clientId;
+                allocatePosition.InstrumentId = allocateInstrument.InstrumentId;
+                allocatePosition.OrderRowCount = 0;
+                OnAllocatePosition(clientId, allocatePosition);
             }
         }
 
@@ -1469,19 +1588,17 @@ private:
         return instrumentHeaderId >= 0;
     }
 
-    // The server that wrote a position line (Logging writes it into each line of a client's position files, as "ServerName" inside
-    // "OrderHeader"), or "" when the line names none.
+    // The server that wrote a position line (Logging writes it at the front of each line of a client's position files), or "" when the line names none.
     static std::string GetServerName(const std::string& positionLine)
     {
         // Why optional: C#'s GetString() gives null for a JSON null, and ?? "" makes it ""; glaze refuses null into a std::string
-        struct OrderHeaderServerName { std::optional<std::string> ServerName; };
-        struct PositionLineServerName { OrderHeaderServerName OrderHeader; };
+        struct PositionLineServerName { std::optional<std::string> ServerName; };
         PositionLineServerName positionLineServerName{};
         glz::error_ctx error = glz::read<glz::opts{ .error_on_unknown_keys = false }>(positionLineServerName, positionLine);
         // As C#'s JsonDocument.Parse / GetString: a line that does not parse this way throws
         if (error)
             throw std::runtime_error("Server.GetServerName: " + glz::format_error(error, positionLine));
-        return positionLineServerName.OrderHeader.ServerName.value_or("");
+        return positionLineServerName.ServerName.value_or("");
     }
 
     // The id of the client of this name; one the server has not seen is created Detached, with no process behind it, as LoadClients creates a persisted one.
@@ -1513,6 +1630,13 @@ public:
         std::filesystem::path instrumentsFilePath = _serverContext.GetInstrumentsFilePath(date);
         std::string line = Tools::Json::SerializeToLine(allocateInstrument);
         AppendAllLines(instrumentsFilePath, line);
+    }
+
+    void SavePosition(const Provider::AllocatePosition& allocatePosition, const Tools::Timestamp date)
+    {
+        std::filesystem::path positionsFilePath = _serverContext.GetPositionsFilePath(date);
+        std::string line = Tools::Json::SerializeToLine(allocatePosition);
+        AppendAllLines(positionsFilePath, line);
     }
 
 private:
@@ -1599,14 +1723,10 @@ private:
             ClientClosed(clientId);
     }
 
+    // Why no CoreGroup is polled for it yet: a new process asks for each position it trades, and each ask sets the instrument's (OnAllocatePosition)
     void OnClientOpened(int32_t clientId)
     {
         std::cout << "OnClientOpened: clientId " << clientId << std::endl;
-        for (int32_t instrumentId : _serverContext.GetPositionIdsByClientId(clientId).GetReadonlyRef())
-        {
-            _clientIdsByCoreGroupId[_serverContext.GetInstrument(instrumentId).Header().State.CoreGroupId].AtomicSet(clientId);
-            std::cout << "Trades instrumentId " << instrumentId << " (" << _serverContext.GetInstrument(instrumentId).Symbol() << ")" << std::endl;
-        }
     }
 
     void OnClientDeallocated(const Socket::SocketHeader& socketHeader)

@@ -53,36 +53,41 @@ namespace Provider
     private:
         Context& _context;
         Socket::SharedArrayEntry<Execution::PositionHeader> _headerEntry;
-        Socket::SharedArrayEntry<Execution::AlgoState> _algoStateEntry;   // this client's row for the position; none (a null entry) for a ServerContext's positions, which never take an order
-        Execution::AlgoState _algoState;                                  // this client's copy of that row; only the strategy thread writes it
-        // Who owns this book's order slots: the client's id, or strategy 0 for server-wide rows.
-        // The header's OrderId is not a sound source of identity (template rows carry ids before
-        // any allocation), so the owner is fixed at construction, matching C#.
-        const int32_t _clientId;
+        Socket::SharedArrayEntry<Execution::AlgoState> _algoStateEntry;   // its algo's row; none (a null entry) for the server's own positions, which never take an order
+        Execution::AlgoState _algoState;                                  // this process's copy of that row; only the strategy thread writes it
+        int32_t _ackedSeqs[Execution::OrderIdAllocator::MaxOrdersPerPosition] = {};   // per order slot: the last seq whose ack the RiskLayer applied
+        const Execution::OrderId _positionOrderId;                        // a template: the position, sent by its strategy
 
     public:
         Execution::AlgoStatus AlgoStatus() const { return _headerEntry.GetReadonlyRef().AlgoStatus; }
 
-        // True while this strategy's algo may trade the instrument: neither its own switch nor the server's master is Stopped. Hot path: two byte reads.
+        // True while this strategy's algo may trade the position: neither its own switch nor the server's master is Stopped. Hot path: two
+        // byte reads. The server's own position has no algo: its switch is the master itself.
         bool CanAlgoTrade() const;   // Implemented inline in Context.hpp: it asks the context
 
         Data::Instrument& Instrument;
+
+        // A StrategyPositionId; the server's own positions' is a ServerPositionId (see Spec.md "Two pools of positions").
+        int32_t PositionId() const { return _positionOrderId.PositionId(); }
+
+        // How many working orders it may have at once: fixed for the week when the strategy first asked for the position (Client::GetPosition); 0 until then.
+        int32_t OrderRowCount() const { return _headerEntry.GetReadonlyRef().OrderRowCount; }
 
         static constexpr std::string_view s_profitSeriesName = "Profit";       // a book's profit series; a root's and a contract's put their own name after it
         static constexpr std::string_view s_positionSeriesName = "Position";   // a root's and a contract's quantity series, followed by its name
         std::string ProfitSeriesName() const { return std::string(s_profitSeriesName) + " " + Instrument.ShortSymbol(); }       // its profit series, "Profit ES Dec26": its equity curve
         std::string PositionSeriesName() const { return std::string(s_positionSeriesName) + " " + Instrument.ShortSymbol(); }   // its quantity series, "Position ES Dec26"
 
-        Position(Data::Instrument& instrument, Context& context, int32_t clientId);   // Implemented inline in Context.hpp: it looks up its header there
+        // ownClientId: the client whose context this is, -1 for the server's (C# reads it off the context's type).
+        Position(Data::Instrument& instrument, Context& context, Execution::OrderId positionOrderId, int32_t ownClientId);   // Implemented inline in Context.hpp: it looks up its rows there
 
-    private:
-        // Context keys order rows by OrderId; build one whose GlobalIndex is (clientId, localIndex).
-        ALWAYS_INLINE Execution::OrderId GetOrderId(int32_t localOrderIndex) const
-        {
-            return Execution::OrderId().ClientId(_clientId).LocalIndex(localOrderIndex);
-        }
+        // A template order id naming one of the position's order slots: IsOrderActive holds slots, and Context::GetOrderState and
+        // GetOrderTarget take ids. Its generation is 0, so it equals no order's id.
+        ALWAYS_INLINE Execution::OrderId GetOrderId(int32_t localArrayIndex) const { return Execution::OrderId(_positionOrderId).LocalArrayIndex(localArrayIndex); }
 
-    public:
+        // The template a Create of this strategy's algo starts from: the position and its strategy.
+        Execution::OrderId NewOrderId() const { return _positionOrderId; }
+
         const Socket::SharedArrayEntry<Execution::PositionHeader>& PositionHeader() const { return _headerEntry; }
 
         Profit GetProfit(); // Implemented inline in Context.hpp: it stamps with Clock, declared there
@@ -116,9 +121,43 @@ namespace Provider
         Execution::PositionHeader _lastPositionHeader;   // all zeros, as C#'s default(PositionHeader): set in the constructor
 
     public:
-        void OnOrderDone(int32_t localOrderIndex) { SetOrderActive(localOrderIndex, false); }
+        // A Create needs one of the position's order slots; a slot frees only on its order's Done (a Create refused here never keeps one).
+        bool HasFreeOrderSlot() const { return static_cast<uint32_t>(_algoState.IsOrderActive.LowestClear()) < static_cast<uint32_t>(OrderRowCount()); }
 
-        void OnOrderActive(int32_t localOrderIndex) { SetOrderActive(localOrderIndex, true); }
+        // Takes the lowest free slot of the position's block and stamps it with a new generation into the order's id; false when all are
+        // in use. Hot path, strategy thread: no allocation.
+        ALWAYS_INLINE bool TryAllocateOrderId(Execution::OrderId& orderId)
+        {
+            if (!Execution::OrderIdAllocator::TryAllocate(_algoState.IsOrderActive, OrderRowCount(), orderId))
+                return false;
+            _ackedSeqs[orderId.LocalArrayIndex()] = 0;
+            return true;
+        }
+
+        // The Create went out: the widget sees the order from here, before the server has answered it.
+        ALWAYS_INLINE void OnOrderActive() { StoreIsOrderActive(); }
+
+        // The order ended, or its Create was refused here: its slot is free.
+        ALWAYS_INLINE void OnOrderDone(int32_t localArrayIndex)
+        {
+            _algoState.IsOrderActive.Clear(localArrayIndex);
+            StoreIsOrderActive();
+        }
+
+        // Whether the RiskLayer has yet to apply this state: a Done of a slot still in use, or an ack past the last one applied. An echo
+        // repeats a Done or an ack this client already saw.
+        ALWAYS_INLINE bool IsRiskEvent(const Execution::OrderState& orderState)
+        {
+            int32_t localArrayIndex = orderState.OrderHeader.OrderId.LocalArrayIndex();
+            if (!_algoState.IsOrderActive[localArrayIndex])
+                return false;
+            if (orderState.OrderStateReason == Execution::OrderStateReason::Acked && orderState.OrderHeader.Seq > _ackedSeqs[localArrayIndex])
+            {
+                _ackedSeqs[localArrayIndex] = orderState.OrderHeader.Seq;
+                return true;
+            }
+            return orderState.OrderStateStatus == Execution::OrderStateStatus::Done;
+        }
 
         // Turns one behaviour on or off for one reason, and publishes the row when that changed it; returns isActive, so a rule reads as
         // one if (see Spec.md "Algo behaviours"). Hot path: a bit compare; on a change a Clock::Now and a row write. No allocation.
@@ -133,15 +172,9 @@ namespace Provider
         Tools::Bitset64 IsOrderActive() const { return _algoState.IsOrderActive; }
 
     private:
-        // Marks one order slot working or not and stores the slots into the row, so the widget sees an order the server has not
-        // answered yet. Hot path, strategy thread: one bit and one 8-byte store; no allocation.
-        ALWAYS_INLINE void SetOrderActive(int32_t localOrderIndex, bool isActive)
+        // Stores the order slots into the row. Hot path, strategy thread: one 8-byte store; no allocation.
+        ALWAYS_INLINE void StoreIsOrderActive()
         {
-            if (isActive)
-                _algoState.IsOrderActive.Set(localOrderIndex);
-            else
-                _algoState.IsOrderActive.Clear(localOrderIndex);
-
             // Why in place, not a row write: one aligned 8-byte store, never seen torn (see Spec.md "Algo behaviours"); the row is
             // 64-aligned in its region and IsOrderActive @8, so the store is aligned, and atomic_ref makes the no-tear explicit.
             static_assert(offsetof(Execution::AlgoState, IsOrderActive) % 8 == 0);
@@ -162,7 +195,7 @@ namespace Provider
 
         // One order's resting level as the book shows it (quantity 0 when it rests nowhere: an IOC or a Done order); false while
         // the exchange has not answered its latest target or the book has not caught up with its state.
-        bool TryGetActiveLevel(int32_t localOrderIndex, Tools::Timestamp bookExchangeTimestamp, Data::Side& side, Data::Level& level);
+        bool TryGetActiveLevel(int32_t localArrayIndex, Tools::Timestamp bookExchangeTimestamp, Data::Side& side, Data::Level& level);
     };
 }
 

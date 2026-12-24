@@ -49,6 +49,7 @@ add_library(ToolsLib STATIC
     "Event.hpp"
     "LockedPriorityQueue.hpp"
     "Clock.hpp"
+    "IdSet.hpp"
     "Empty.cpp"
 )
 

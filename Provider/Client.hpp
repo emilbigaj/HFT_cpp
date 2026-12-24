@@ -4,6 +4,7 @@
 #include "Allocate.hpp"
 #include "Bitset.hpp"
 #include "Context.hpp"
+#include "IdSet.hpp"
 #include "Instrument.hpp"
 #include "Latency.hpp"
 #include "Socket.hpp"
@@ -35,23 +36,11 @@ public:
     uint64_t Targets = 0;
 private:
     Socket::ClientSocket _socket;
-    Tools::Bitset64 _isOrderActive;
-public:
-    // A Create needs one of this client's 64 order slots; a slot frees only on its order's Done (a Create refused here never keeps one).
-    bool HasFreeOrderSlot() const { return !_isOrderActive.IsFull(); }
-private:
-    // Per local slot: the last seq whose ack RiskLayer applied, so an echoed state is not applied twice.
-    int32_t _ackedSeqs[64] = {};
     bool _isDisposed = false;
 
     // CoreGroupIds of the instruments this client has allocated => which execution channels ReadSocket drains.
     Tools::Bitset64 _coreGroupIds;
-    Tools::Bitset64 _positionIds;   // the positions GetPosition has set up in this process; a position id is its instrument's id
     Execution::CMEGetWeightedMessage _cmeGetWeightedMessage;
-    // Instruments touched in phase 1 of the current ReadSocket pass; phase 2 pops them (ascending
-    // id, books before positions) and raises once per changed object on the final state.
-    Tools::Bitset64 _dirtyBooks = Tools::Bitset64(0ULL);
-    Tools::Bitset64 _dirtyPositions = Tools::Bitset64(0ULL);
 
     int32_t OnClientAllocated(const Provider::AllocateClient& allocate)
     {
@@ -94,8 +83,19 @@ public:
 private:
     // Bound to ClientContext: a client's WorkingRisks are its own rows; its OrderRisk rows live in the RiskLayer itself.
     Provider::RiskLayer _riskLayer;
-    // Per-instrument broadcast ring readers (live deltas + trades), indexed by instrumentId.
-    std::vector<std::unique_ptr<Socket::ReadOnlySocket>> _instrumentData;
+    Tools::IdSet _instrumentIds;           // the instruments GetInstrument has set up in this process: subscribed, their books seeded
+    Tools::IdSet _positionInstrumentIds;   // the instruments GetPosition has set up a position in, in this process
+    // Instruments touched in phase 1 of the current ReadSocket pass; phase 2 raises once per changed object on the final state.
+    Tools::IdSet _dirtyInstrumentIds;
+    Tools::IdSet _dirtyPositionInstrumentIds;
+
+    // One product group's broadcast ring, read once for all of the group's instruments subscribed here (C# InstrumentFeed.MarketDataRing).
+    struct MarketDataRing
+    {
+        std::string Name;
+        std::unique_ptr<Socket::ReadOnlySocket> ReadOnlySocket;
+    };
+    std::vector<MarketDataRing> _marketDataRings;   // the rings read here, one per product group (and exchange channel)
 
 public:
     std::function<void(const Execution::OrderRejected&)> OrderRejected;
@@ -129,14 +129,16 @@ public:
           ServerName(Provider::ServerContext::GetDirectoryPath(serverName)),
           // Channel 0 is admin; channels 1..7 are per-CoreGroupId execution channels, the same eight on every ring (see SocketChannel).
           _socket(WipeSimulationAudit(ClientName), ServerName, Socket::SocketChannel::ChannelLengths, Socket::SocketChannel::ChannelLengths),
-          _isOrderActive(0ULL),
           ClientId(_socket.Connect()),
           _closeOnThrow{ _socket },
           ClientContext(ClientName, ServerName, Tools::Access::Write),
           _serverProcessId(ClientContext.ServerHeader().GetReadonlyRef().ServerProcessId),
-          _riskLayer(ClientContext, Execution::OrderRejectedSource::Client)
+          _riskLayer(ClientContext, Execution::OrderRejectedSource::Client),
+          _instrumentIds(ClientContext.ServerHeader().GetReadonlyRef().InstrumentIdsCapacity),
+          _positionInstrumentIds(ClientContext.ServerHeader().GetReadonlyRef().InstrumentIdsCapacity),
+          _dirtyInstrumentIds(ClientContext.ServerHeader().GetReadonlyRef().InstrumentIdsCapacity),
+          _dirtyPositionInstrumentIds(ClientContext.ServerHeader().GetReadonlyRef().InstrumentIdsCapacity)
     {
-        _instrumentData.resize(static_cast<size_t>(ClientContext.ServerHeader().GetReadonlyRef().InstrumentIds.Length()));
         ExchangeTimestamp = Tools::Clock::Now();
         NicTimestamp = Tools::Clock::Now();
 
@@ -183,25 +185,23 @@ public:
             }
         }
 
-        Tools::Bitset64 instrumentIds = ClientContext.InstrumentIds();
-        int32_t instrumentId = 0;
-        while (instrumentIds.TryPopLowest(instrumentId))
-        {
-            PumpInstrumentData(instrumentId);
-        }
+        // Why by index: a callback that gets a new instrument adds its group's ring
+        for (size_t ringIndex = 0; ringIndex < _marketDataRings.size(); ringIndex++)
+            ReadRing(*_marketDataRings[ringIndex].ReadOnlySocket);
 
         // Phase 2: once per changed object, books first then positions, ascending instrument id.
-        int32_t dirtyInstrumentId = 0;
-        while (_dirtyBooks.TryPopLowest(dirtyInstrumentId))
-            ClientContext.GetInstrument(dirtyInstrumentId).RaiseChanged();
-        while (_dirtyPositions.TryPopLowest(dirtyInstrumentId))
-            ClientContext.GetPosition(dirtyInstrumentId).RaiseChanged();
+        for (int32_t instrumentId : _dirtyInstrumentIds)
+            ClientContext.GetInstrument(instrumentId).RaiseChanged();
+        _dirtyInstrumentIds.ClearAll();
+        for (int32_t instrumentId : _dirtyPositionInstrumentIds)
+            ClientContext.GetPosition(instrumentId).RaiseChanged();
+        _dirtyPositionInstrumentIds.ClearAll();
     }
 
     Data::Instrument& GetInstrument(int32_t instrumentHeaderId)
     {
         int32_t instrumentId = -1;
-        if (ClientContext.TryGetInstrumentId(instrumentHeaderId, instrumentId) && _instrumentData[static_cast<size_t>(instrumentId)])
+        if (ClientContext.TryGetInstrumentId(instrumentHeaderId, instrumentId) && _instrumentIds[instrumentId])
             return ClientContext.GetInstrument(instrumentId); // already attached + seeded
 
         // Legged header => onboard the legs first through this same entry (admin round-trip each,
@@ -246,7 +246,7 @@ private:
     Data::Instrument& OnInstrumentAllocated(int32_t instrumentId)
     {
         Data::Instrument& instrument = ClientContext.GetInstrument(instrumentId);
-        OpenInstrumentDataSocket(instrumentId, instrument.Symbol());
+        Subscribe(instrumentId, instrument);
         if (Instrument)
             Instrument(instrument);
         return instrument;
@@ -254,93 +254,126 @@ private:
 
 public:
 
-    /// This client's position in an instrument it got with GetInstrument. The first time, the server allocates it (the position,
-    /// risk-limit and working-risk rows, and the instrument's execution channel); until then the instrument is data only and an
-    /// order on it is refused. A spread's legs first. Blocks on the admin echo: startup or a roll, never the hot path.
-    Provider::Position& GetPosition(int32_t instrumentId)
+    /// This strategy's position in an instrument it got with GetInstrument, with orderRowCount working orders at once (1 to 64). The
+    /// first time, the server allocates it (its position, risk-limit and working-risk rows, its block of order rows, and the instrument's
+    /// execution channel); until then the instrument is data only and an order on it is refused. A spread's legs first, each with as many;
+    /// a leg that has a position already keeps what it has. Throws when the position was allocated with fewer: the number is fixed for
+    /// the week (see Spec.md "Order rows"). Blocks on the admin echo: startup or a roll, never the hot path.
+    Provider::Position& GetPosition(int32_t instrumentId, int32_t orderRowCount = Execution::OrderIdAllocator::DefaultOrdersPerPosition)
     {
-        if (_positionIds[instrumentId])
+        if (orderRowCount < 1 || orderRowCount > Execution::OrderIdAllocator::MaxOrdersPerPosition)
+            throw std::out_of_range("Client.GetPosition: " + std::to_string(orderRowCount) + " order rows, must be 1 to " + std::to_string(Execution::OrderIdAllocator::MaxOrdersPerPosition) + "; ask for the most orders the position may have working at once (Parameter 'orderRowCount')");
+        Provider::Position& position = GetPositionWithAnyOrderRowCount(instrumentId, orderRowCount);
+        if (position.OrderRowCount() < orderRowCount)
+            throw std::logic_error("Client.GetPosition: " + position.Instrument.Symbol() + " has " + std::to_string(position.OrderRowCount()) + " order rows, must have the " + std::to_string(orderRowCount) + " asked for; ask for it before a spread of it, or wait for the server's weekly reset");
+        return position;
+    }
+
+private:
+    // Whatever block of order rows the position was first given: what a spread's leg takes.
+    Provider::Position& GetPositionWithAnyOrderRowCount(int32_t instrumentId, int32_t orderRowCount)
+    {
+        // Step 1: set up already in this process
+        if (_positionInstrumentIds[instrumentId])
             return ClientContext.GetPosition(instrumentId);
 
+        // Step 2: a spread's legs first
         Data::Instrument& instrument = ClientContext.GetInstrument(instrumentId);
         if (instrument.Header().Definition.InstrumentType == Data::InstrumentType::Spread)
         {
             Data::LeggedHeader leggedHeader = ClientContext.GetInstrumentHeader(instrument.Header().State.InstrumentHeaderId).GetReadonlyRef().AsLegged();
             for (const Data::LegHeader& legHeader : leggedHeader.Legs())
-                GetPosition(ClientContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId);
+                GetPositionWithAnyOrderRowCount(ClientContext.GetInstrumentHeader(legHeader.InstrumentHeaderId).GetReadonlyRef().State.InstrumentId, orderRowCount);
         }
 
-        if (!ClientContext.PositionIds()[instrumentId])
-        {
-            Provider::AllocatePosition allocatePosition;
-            allocatePosition.ClientId = ClientId;
-            allocatePosition.InstrumentHeaderId = instrument.Header().State.InstrumentHeaderId;
-            allocatePosition.InstrumentId = instrumentId;
-            _socket.Write(Socket::SocketChannel::Admin, allocatePosition);
-            if (reinterpret_cast<const Provider::AllocatePosition*>(ReadAdmin().data())->InstrumentId < 0)
-                throw std::logic_error("Client.GetPosition: " + instrument.Symbol() + " refused by server " + ServerName.filename().string() + "; see the server's log for why");
-        }
-        return OnPositionAllocated(instrument);
-    }
-
-private:
-    Provider::Position& OnPositionAllocated(Data::Instrument& instrument)
-    {
-        int32_t instrumentId = instrument.InstrumentId;
+        // Step 3: the server's, then this process's
+        AllocatePosition(ClientId, instrumentId, orderRowCount);
         Provider::Position& position = ClientContext.GetPosition(instrumentId);
-        _riskLayer.OnPosition(position, /*isAlgoClient*/ true);   // C++ models only C#'s AlgoClient
-        _coreGroupIds.Set(instrument.Header().State.CoreGroupId);
-        _positionIds.Set(instrumentId);
+        _riskLayer.OnPosition(position);
+        _positionInstrumentIds.Set(instrumentId);
         return position;
     }
 
-public:
-
-    // Strategy: open the per-instrument ring, drain stale frames (protect against lapping), and seed
-    // the replica from the server's authoritative book once (idempotent).
-    virtual void OpenInstrumentDataSocket(int32_t instrumentId, const std::string& symbol)
+    // Asks the server for a strategy's position in an instrument and waits for its reply. Why every process asks, the position there
+    // or not: the server reads this client's channel in the CoreGroup from then on, and Logging's tap learns the position's names from the reply.
+    void AllocatePosition(int32_t strategyId, int32_t instrumentId, int32_t orderRowCount)
     {
-        if (_instrumentData[static_cast<size_t>(instrumentId)])
-            return; // already attached + seeded
+        Data::Instrument& instrument = ClientContext.GetInstrument(instrumentId);
+        Provider::AllocatePosition allocatePosition;
+        allocatePosition.ClientId = ClientId;
+        allocatePosition.StrategyId = strategyId;
+        allocatePosition.InstrumentHeaderId = instrument.Header().State.InstrumentHeaderId;
+        allocatePosition.InstrumentId = instrumentId;
+        allocatePosition.OrderRowCount = orderRowCount;
+        _socket.Write(Socket::SocketChannel::Admin, allocatePosition);
+        if (reinterpret_cast<const Provider::AllocatePosition*>(ReadAdmin().data())->InstrumentId < 0)
+            throw std::logic_error("Client.AllocatePosition: " + instrument.Symbol() + " refused by server " + ServerName.filename().string() + "; see the server's log for why");
+        _coreGroupIds.Set(instrument.Header().State.CoreGroupId);
+    }
 
-        std::string name = Socket::SocketChannel::GetInstrumentDataName(ServerName.string(), symbol);
-        _instrumentData[static_cast<size_t>(instrumentId)] = std::make_unique<Socket::ReadOnlySocket>(name, Socket::SharedMemory::CreateOrOpen(name, Socket::SocketChannel::InstrumentDataChannelLength));
+    // Opens the instrument's product group's ring, unless another instrument of the group has, and seeds the client's book from the
+    // server's (C# InstrumentFeed.Subscribe; C++ keeps one book and one reader per client, P55, A15). Startup.
+    void Subscribe(int32_t instrumentId, Data::Instrument& instrument)
+    {
+        // Step 1: read here already
+        if (_instrumentIds[instrumentId])
+            return;
 
-        // Drain to protect against lapping, then seed our replica with a torn-safe copy of the server's book; live ring messages
-        // apply on top. Why the loop: the server writes the ring inside the book row's lock (P54), so a message that arrived during
-        // the copy may already be in it, and a delta applied twice is not refused (TrySet drops only an older ExchangeTimestamp, not
-        // an equal one). So drain and copy again until none arrived (see Spec.md "A strategy's book starts exactly at the server's").
-        Socket::ReadOnlySocket* reader = _instrumentData[static_cast<size_t>(instrumentId)].get();
-        std::span<const uint8_t> bytes;
+        // Step 2: its group's ring
+        const Data::InstrumentDefinition& definition = instrument.Header().Definition;
+        std::string name = Socket::SocketChannel::GetMarketDataRingName(ServerName.string(), definition.ProductGroupRoot.ToString(), definition.MarketDataChannelId);
+        auto found = std::find_if(_marketDataRings.begin(), _marketDataRings.end(), [&name](const MarketDataRing& candidate) { return candidate.Name == name; });
+        if (found == _marketDataRings.end())
+            found = _marketDataRings.insert(_marketDataRings.end(), MarketDataRing{ name, std::make_unique<Socket::ReadOnlySocket>(name, Socket::SharedMemory::CreateOrOpen(name, Socket::SocketChannel::MarketDataRingLength)) });
+        Socket::ReadOnlySocket& readOnlySocket = *found->ReadOnlySocket;
+
+        // Step 3: the server's book, once every message it holds has been read past. Why the loop: the server writes the ring inside the
+        // book row's lock (P54), so a message of this instrument that arrived during the copy may already be in it, and a delta applied
+        // twice is not refused; so read on and copy again until none did. The group's other messages go to their books (see Spec.md
+        // "A strategy's book starts exactly at the server's")
+        ReadToEnd(readOnlySocket, instrumentId);
         Data::MarketByPrice64 snapshot;
         do
         {
-            while (reader->TryRead(bytes) == Socket::ReadStatus::New) { }
-            snapshot = ClientContext.GetMarketByPrice64(instrumentId).Read();   // the server's book (C# InstrumentFeed.Subscribe)
-        } while (reader->TryRead(bytes) == Socket::ReadStatus::New);
+            snapshot = ClientContext.GetMarketByPrice64(instrumentId).Read();
+        } while (ReadToEnd(readOnlySocket, instrumentId));
         ClientContext.GetClientMarketByPrice64(instrumentId).Write(snapshot);
+        _instrumentIds.Set(instrumentId);
+    }
+
+    // Reads a ring until nothing is queued, each message applied to its book if it is subscribed; true if one was for this instrument.
+    bool ReadToEnd(Socket::ReadOnlySocket& readOnlySocket, int32_t instrumentId)
+    {
+        bool isInstrumentRead = false;
+        std::span<const uint8_t> bytes;
+        while (readOnlySocket.TryRead(bytes) == Socket::ReadStatus::New)
+        {
+            isInstrumentRead |= bytes.size() >= sizeof(Data::TickHeader) && reinterpret_cast<const Data::TickHeader*>(bytes.data())->InstrumentId == instrumentId;
+            OnInstrumentData(bytes);
+        }
+        return isInstrumentRead;
     }
 
     // A saturated ring must not keep phase 1 busy forever and starve the strategy: at most this
     // many records per ring per pass; what is left waits for the next pass, still coalesced.
-    static constexpr int32_t MaxReadsPerInstrumentPerPass = 64;
+    static constexpr int32_t s_maximumReadsPerRingPerPass = 256;
 
-    void PumpInstrumentData(int32_t instrumentId)
+    void ReadRing(Socket::ReadOnlySocket& readOnlySocket)
     {
-        Socket::ReadOnlySocket* reader = _instrumentData[static_cast<size_t>(instrumentId)].get();
-        if (reader == nullptr)
-            return;
-
         std::span<const uint8_t> bytes;
-        for (int32_t reads = 0; reads < MaxReadsPerInstrumentPerPass && reader->TryRead(bytes) == Socket::ReadStatus::New; reads++)
-        {
-            OnInstrumentData(instrumentId, bytes);
-        }
+        for (int32_t reads = 0; reads < s_maximumReadsPerRingPerPass && readOnlySocket.TryRead(bytes) == Socket::ReadStatus::New; reads++)
+            OnInstrumentData(bytes);
     }
 
-    void OnInstrumentData(int32_t instrumentId, std::span<const uint8_t> bytes)
+public:
+    void OnInstrumentData(std::span<const uint8_t> bytes)
     {
-        if (bytes.empty())
+        if (bytes.size() < sizeof(Data::TickHeader))
+            return;
+
+        // Why first: most of a group's messages can be for contracts nobody here reads
+        int32_t instrumentId = reinterpret_cast<const Data::TickHeader*>(bytes.data())->InstrumentId;
+        if (!_instrumentIds[instrumentId])
             return;
 
         uint8_t type = bytes[0];
@@ -394,7 +427,7 @@ public:
 
         const Data::MarketByPrice& delta = *reinterpret_cast<const Data::MarketByPrice*>(deltaSpan.data());
         ClientContext.GetInstrument(instrumentId).ApplyMarketByPriceDelta(delta, deltaSpan.subspan(0, static_cast<size_t>(delta.SizeOf())));
-        _dirtyBooks.Set(instrumentId);
+        _dirtyInstrumentIds.Set(instrumentId);
     }
 
     // Apply a delta/update/snapshot to our own replica under the seqlock; a stale tick or one that changes
@@ -417,7 +450,7 @@ public:
                 return;
 
             instrument.ApplyMarketByPriceDelta(mbp, deltaSpan);
-            _dirtyBooks.Set(instrumentId);
+            _dirtyInstrumentIds.Set(instrumentId);
         }
         else if (mbp.TickHeader.TickType == Data::TickType::MarketByPriceUpdate)
         {
@@ -434,7 +467,7 @@ public:
 
             const Data::MarketByPrice& delta = *reinterpret_cast<const Data::MarketByPrice*>(deltaSpan.data());
             instrument.ApplyMarketByPriceDelta(delta, deltaSpan);
-            _dirtyBooks.Set(instrumentId);
+            _dirtyInstrumentIds.Set(instrumentId);
         }
         else if (mbp.TickHeader.TickType == Data::TickType::MarketByPriceSnapshot)
         {
@@ -457,7 +490,7 @@ public:
 
             const Data::MarketByPrice& delta = *reinterpret_cast<const Data::MarketByPrice*>(deltaSpan.data());
             instrument.ApplyMarketByPriceDelta(delta, deltaSpan);
-            _dirtyBooks.Set(instrumentId);
+            _dirtyInstrumentIds.Set(instrumentId);
         }
     }
 
@@ -482,7 +515,7 @@ public:
         {
             Targets += 1ULL;
             // Strategies count into the server's row; the server never does (see Spec.md "The server owns message efficiency")
-            Data::Instrument& instrument = ClientContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId());
+            Data::Instrument& instrument = ClientContext.GetInstrument(ClientContext.GetInstrumentId(orderTarget.OrderHeader.OrderId));
             ClientContext.GetMessageEfficiency(instrument.ProductGroupId()).GetRef().Send(orderTarget.OrderTargetAction, instrument.IsFrontMonthOutright(), _cmeGetWeightedMessage);
             if (OrderTarget)
                 OrderTarget(orderTarget);
@@ -496,34 +529,34 @@ protected:
         orderTarget.OrderHeader.Seq = 1;
         orderTarget.OrderTargetAction = Execution::OrderTargetAction::Create;
 
-        // Sender-authority rule: anything created by this client carries this client's ids,
-        // regardless of what the template claimed - spoof-proof by construction. For a legitimately
-        // recovered own id the stamp is a no-op. (C++ clients are their own strategy.)
+        // Sender-authority rule: anything created by this client carries this client's id, regardless of what the template claimed -
+        // spoof-proof by construction. The position is the caller's (Position::NewOrderId). C++ clients are algos: never IsManual.
         Execution::OrderId& orderId = orderTarget.OrderHeader.OrderId;
         orderId.ClientId(ClientId);
-        orderId.StrategyId(ClientId);
+        orderId.IsManual(false);
 
-        if (!Execution::OrderIdAllocator::TryAllocate(_isOrderActive, orderId))
+        // An algo's order slots are its position's: each position has its own block (see Spec.md "Order rows").
+        if (!GetPosition(orderId).TryAllocateOrderId(orderId))
         {
             Tools::Bitset64 orderRejectedReasons;
             orderRejectedReasons.Set((int)Execution::OrderRejectedReason::CantAllocateClientOrderId);
             Reject(orderTarget, orderRejectedReasons, Execution::OrderRejectedSource::Client);
             return false;
         }
-        int32_t localOrderIndex = orderTarget.OrderHeader.OrderId.LocalIndex();
-        _ackedSeqs[localOrderIndex] = 0;
 
         if (Send(orderTarget))
         {
-            ClientContext.GetPosition(orderTarget.OrderHeader.OrderId.InstrumentId()).OnOrderActive(localOrderIndex);
+            GetPosition(orderTarget.OrderHeader.OrderId).OnOrderActive();
             return true;
         }
         else
         {
-            Execution::OrderIdAllocator::Free(_isOrderActive, orderTarget.OrderHeader.OrderId);
+            GetPosition(orderTarget.OrderHeader.OrderId).OnOrderDone(orderTarget.OrderHeader.OrderId.LocalArrayIndex());
             return false;
         }
     }
+
+    ALWAYS_INLINE Provider::Position& GetPosition(Execution::OrderId orderId) { return ClientContext.GetPosition(ClientContext.GetInstrumentId(orderId)); }
 
     bool Validate(Execution::OrderTarget& orderTarget, Tools::Bitset64& orderRejectedReasons)
     {
@@ -538,7 +571,7 @@ protected:
         if (Validate(orderTarget, orderRejectedReasons))
         {
             ClientContext.GetOrderTarget(orderTarget.OrderHeader.OrderId).Write(orderTarget);
-            _socket.Write(ClientContext.GetInstrument(orderTarget.OrderHeader.OrderId.InstrumentId()).Header().State.CoreGroupId, orderTarget);
+            _socket.Write(ClientContext.GetCoreGroupId(orderTarget.OrderHeader.OrderId), orderTarget);
             return true;
         }
         else
@@ -569,7 +602,7 @@ protected:
         if (orderRejected.IsDiscarded())
             return;
 
-        _socket.Write(ClientContext.GetInstrument(orderRejected.OrderHeader.OrderId.InstrumentId()).Header().State.CoreGroupId, orderRejected);
+        _socket.Write(ClientContext.GetCoreGroupId(orderRejected.OrderHeader.OrderId), orderRejected);
         if (OrderRejected) OrderRejected(orderRejected);
     }
 
@@ -605,22 +638,13 @@ private:
         if (orderState.OrderHeader.OrderId == orderTarget.OrderHeader.OrderId)
         {
             // RiskLayer applies only what the server applied: an echo repeats a Done or an ack this client already saw.
-            int32_t localOrderIndex = orderState.OrderHeader.OrderId.LocalIndex();
-            bool isRiskEvent = orderState.OrderHeader.OrderId.IsAlgoOrder() && _isOrderActive[localOrderIndex]
-                && (orderState.OrderStateStatus == Execution::OrderStateStatus::Done
-                    || (orderState.OrderStateReason == Execution::OrderStateReason::Acked && orderState.OrderHeader.Seq > _ackedSeqs[localOrderIndex]));
-            if (isRiskEvent)
-            {
+            if (GetPosition(orderState.OrderHeader.OrderId).IsRiskEvent(orderState))
                 _riskLayer.OnOrderState(orderState);
-                if (orderState.OrderStateReason == Execution::OrderStateReason::Acked)
-                    _ackedSeqs[localOrderIndex] = orderState.OrderHeader.Seq;
-            }
 
             if (orderState.OrderStateStatus == Execution::OrderStateStatus::Done)
             {
                 orderTarget.OrderTargetStatus = Execution::OrderStateStatus::Done;
-                ClientContext.GetPosition(orderState.OrderHeader.OrderId.InstrumentId()).OnOrderDone(localOrderIndex);
-                Execution::OrderIdAllocator::Free(_isOrderActive, orderState.OrderHeader.OrderId);
+                GetPosition(orderState.OrderHeader.OrderId).OnOrderDone(orderState.OrderHeader.OrderId.LocalArrayIndex());
             }
             else if (orderState.OrderHeader.Seq >= orderTarget.OrderHeader.Seq)
             {
@@ -639,7 +663,7 @@ private:
         ExchangeTimestamp = fill.OrderHeader.ExchangeTimestamp;
         // Every fill on this channel is this strategy's and moves its position; only this client's own orders were reserved here.
         _riskLayer.OnFill(fill, fill.OrderHeader.OrderId.ClientId() == ClientId);
-        Provider::Position& position = ClientContext.GetPosition(fill.OrderHeader.OrderId.InstrumentId());
+        Provider::Position& position = GetPosition(fill.OrderHeader.OrderId);
         int32_t productGroupId = position.Instrument.ProductGroupId();
         // Why not a transfer's: the server moved a position between books, the exchange traded nothing (see Spec.md "Position transfer")
         if (fill.FillType != Data::FillType::Transfer)
@@ -652,14 +676,14 @@ private:
     void OnPositionHeader(std::span<const uint8_t> rsrc)
     {
         const Execution::PositionHeader& positionHeader = *reinterpret_cast<const Execution::PositionHeader*>(rsrc.data());
-        NicTimestamp = positionHeader.OrderHeader.NicTimestamp;
-        ExchangeTimestamp = positionHeader.OrderHeader.ExchangeTimestamp;
+        NicTimestamp = positionHeader.NicTimestamp;
+        ExchangeTimestamp = positionHeader.ExchangeTimestamp;
 
         // Phase-1 apply: keep the latest row, raise once in phase 2. The client-level callback
         // below stays per-message (alert manager, widgets).
-        int32_t instrumentId = positionHeader.OrderHeader.OrderId.InstrumentId();
+        int32_t instrumentId = positionHeader.InstrumentId;
         ClientContext.GetPosition(instrumentId).ApplyPositionHeader(positionHeader);
-        _dirtyPositions.Set(instrumentId);
+        _dirtyPositionInstrumentIds.Set(instrumentId);
 
         if (PositionHeader)
             PositionHeader(positionHeader);
@@ -713,14 +737,11 @@ public:
 
         _isDisposed = true;
         // Why: the process's book outlives this client, so it must stop calling this client's RiskLayer
-        for (int32_t instrumentId : _positionIds)
+        for (int32_t instrumentId : _positionInstrumentIds)
             ClientContext.GetInstrument(instrumentId).TradingStatusUpdateEvent = nullptr;
 
-        for (std::unique_ptr<Socket::ReadOnlySocket>& reader : _instrumentData)
-        {
-            if (reader)
-                reader->Dispose();
-        }
+        for (MarketDataRing& marketDataRing : _marketDataRings)
+            marketDataRing.ReadOnlySocket->Dispose();
 
         _socket.Close();
         _socket.Dispose();
