@@ -1692,7 +1692,8 @@ cases); CME's default and test targets build in a scratch copy.
 - The shared ring: 30 contracts subscribed while 60 were written flat out (about 400,000 messages a run). Every book's levels
   ended as the server's, in every run. With the re-check removed on purpose, half the runs ended with a wrong book.
 - Debug and Release (-O3) builds are clean; ToolsTests, DataTests and ExecutionTests pass, with new checks for the ids and `IdSet`.
-- **Not run:** CME's adapter on this branch, a C++ client on a C# server, Logging and the Mirror, and any latency measurement.
+- CME's adapter (ILink3, CME branch `position-ids`, 5469796) builds against this branch and its offline tests pass; reported by ILink3.
+- **Not run:** CME's adapter live, a C++ client on a C# server, Logging and the Mirror, and any latency measurement.
 
 **For C# to look at (both sides behave the same today):**
 
@@ -1704,3 +1705,10 @@ cases); CME's default and test targets build in a scratch copy.
    trade event and then applies the same message to the book. If the handler calls `GetInstrument` for a new contract of the same
    group, `Subscribe` reads that ring to its end and overwrites the buffer, so the trade applied next is another message. Until P97
    each instrument had its own reader, so this could not happen. Found by reading the code, not reproduced.
+3. **A Create outside its position's block overwrites another strategy's live order.** `Server.OnOrderTarget` writes the Create's
+   InFlight state into the row its id names, whether or not the RiskLayer accepted it, and nothing checks the slot against
+   `OrderRowCount` or the sender against the position first. Reproduced in C++: S1 holds rows 0-7 and S2 rows 8-15; a Create for S1's
+   position on slot 8 is refused `OrderIndexIsBusy`, but S2's acked order in row 8 is gone from it, so S2's next fill would throw
+   "unknown clientOrderId". The library's clients never send such an id (`TryAllocate` stays inside the block, and a stray
+   position is refused before sending), so it takes a client with a bug of its own. Before P96 such a client could only spoil its own
+   64 rows. The cure is to check the slot and the sender before the row is written.
