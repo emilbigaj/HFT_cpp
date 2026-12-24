@@ -1652,9 +1652,32 @@ inline void Context::CreatePosition(Data::Instrument& instrument)
 }
 
 inline Position::Position(Data::Instrument& instrument, Context& context, int32_t clientId)
-	: _context(context), _headerEntry(context.GetPositionHeader(instrument.InstrumentId)), _isOrderActive(0), _clientId(clientId), Instrument(instrument)
+	: _context(context), _headerEntry(context.GetPositionHeader(instrument.InstrumentId)),
+	  _algoStateEntry([&context, &instrument]
+	  {
+		  ClientContext* clientContext = dynamic_cast<ClientContext*>(&context);
+		  return clientContext ? context.GetAlgoState(clientContext->ClientId, instrument.InstrumentId) : Socket::SharedArrayEntry<Execution::AlgoState>(nullptr, Tools::Access::Read);
+	  }()),
+	  _clientId(clientId), Instrument(instrument)
 {
 	std::memset(static_cast<void*>(&_lastPositionHeader), 0, sizeof(_lastPositionHeader));   // C#'s default skips the field initialisers
+}
+
+inline bool Position::SetBehaviour(Execution::AlgoBehaviour algoBehaviour, Execution::AlgoBehaviourReason algoBehaviourReason, bool isActive)
+{
+	// Step 1: nothing to do when the reason already reads so
+	Tools::Bitset32& reasons = _algoState.ReasonsByBehaviour[static_cast<size_t>(algoBehaviour)];
+	if (reasons[static_cast<int32_t>(algoBehaviourReason)] == isActive)
+		return isActive;
+
+	// Step 2: record the change and publish it for the AlgoWidget
+	if (isActive)
+		reasons.Set(static_cast<int32_t>(algoBehaviourReason));
+	else
+		reasons.Clear(static_cast<int32_t>(algoBehaviourReason));
+	_algoState.Timestamp = Tools::Clock::Now();
+	_algoStateEntry.Write(_algoState);
+	return isActive;
 }
 
 inline bool Position::CanAlgoTrade() const
@@ -1691,7 +1714,7 @@ inline bool Position::TryGetQuote(Data::Quote& quote)
 
 	// Step 2: our resting levels per side, while the book shows every order's latest state
 	bool isBookCaughtUp = true;
-	Tools::Bitset64 isOrderActive = _isOrderActive;
+	Tools::Bitset64 isOrderActive = _algoState.IsOrderActive;
 	std::array<Data::Level, 64> userBids;
 	std::array<Data::Level, 64> userAsks;
 	size_t userBidsCount = 0;

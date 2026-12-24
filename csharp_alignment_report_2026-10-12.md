@@ -1623,3 +1623,32 @@ cases); CME's default and test targets build in a scratch copy.
 - **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass, with new checks for the 32-, 16- and 8-bit
   widths (index masking, highest bit, all-bits tests, pdep, rotation, MaskBetween, ToBitString, atomics from four threads, JSON,
   type name). CME builds against it in a scratch copy.
+
+## 53. 2026-12-24: AlgoState is 128 bytes, and holds the position's order slots (C# `7d9eee4`, P95, lockstep L21)
+
+- **Ported (P95):** `AlgoState` (`OrderType` 21) is 128 bytes, packed, in two cache lines:
+
+  | Offset | Field | Bytes |
+  |---|---|---|
+  | 0 | `Header<OrderType>` | 4 |
+  | 4 | reserved | 4 |
+  | 8 | `IsOrderActive`: `Bitset64`, the client's order slots working for this position | 8 |
+  | 16 | reserved | 48 |
+  | 64 | `Timestamp` (when a reason last changed) | 8 |
+  | 72 | `ReasonsByBehaviour`: `std::array<Bitset32, 14>`, indexed by `AlgoBehaviour` | 56 |
+
+  static_asserts pin the size and the three offsets. `AlgoBehaviour` is at most 14 and `AlgoBehaviourReason` at most 32; the
+  values are unchanged. `BehavioursString` walks each set's bits, as C#.
+- **The client's `Position` owns the row, as C#:** `_isOrderActive` is gone. The slots live in the position's copy of the row,
+  and `OnOrderActive`/`OnOrderDone` store them into the row in place (an `std::atomic_ref<uint64_t>` relaxed store, one aligned
+  8-byte store as C#'s, no seqlock write). `SetBehaviour` and `IsBehaviourActive` moved onto `Position`, as C#'s (C++ has no
+  `Algo`). A `ServerContext`'s positions have no row, as C#'s: they never take an order.
+- **The server:** unchanged code. It maps `<server>/AlgoStates` (64 + 128 = 192-byte entries, as C#) and resets a row at
+  `AllocatePosition` with a fresh `AlgoState`.
+- **JSON:** `IsOrderActive` follows `Header`; `ReasonsByBehaviour` is an array of 14 numbers.
+- **Nothing to port:** the `Bitset<T>` indexer's narrow read through `uint` is a speed change with the same result; C++'s read
+  already gives it. C#'s `Array14<T>` is `std::array` here. C# `0c667b8` (desk and phone self-update) is C#-only.
+- **Lockstep (L21):** the `<server>/AlgoStates` entry goes from 256 to 192 bytes, so the C++ server deploys with C# `7d9eee4`, on
+  fresh shared memory.
+- **Checked:** the debug build is clean; ToolsTests, DataTests and ExecutionTests pass, with new checks for the offsets, the JSON
+  (IsOrderActive and 14 sets) and a byte-for-byte JSON read-back. CME builds against it in a scratch copy.

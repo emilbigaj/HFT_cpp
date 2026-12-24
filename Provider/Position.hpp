@@ -1,7 +1,9 @@
 //BEGIN_FILE HFT/Provider/Position.hpp
 #pragma once
 
+#include <atomic>
 #include <cmath>
+#include <cstddef>
 #include "Order.hpp"
 #include "Instrument.hpp"
 #include "Json.hpp"
@@ -51,7 +53,8 @@ namespace Provider
     private:
         Context& _context;
         Socket::SharedArrayEntry<Execution::PositionHeader> _headerEntry;
-        Tools::Bitset64 _isOrderActive;
+        Socket::SharedArrayEntry<Execution::AlgoState> _algoStateEntry;   // this client's row for the position; none (a null entry) for a ServerContext's positions, which never take an order
+        Execution::AlgoState _algoState;                                  // this client's copy of that row; only the strategy thread writes it
         // Who owns this book's order slots: the client's id, or strategy 0 for server-wide rows.
         // The header's OrderId is not a sound source of identity (template rows carry ids before
         // any allocation), so the owner is fixed at construction, matching C#.
@@ -113,17 +116,41 @@ namespace Provider
         Execution::PositionHeader _lastPositionHeader;   // all zeros, as C#'s default(PositionHeader): set in the constructor
 
     public:
-        void OnOrderDone(int32_t localOrderIndex)
+        void OnOrderDone(int32_t localOrderIndex) { SetOrderActive(localOrderIndex, false); }
+
+        void OnOrderActive(int32_t localOrderIndex) { SetOrderActive(localOrderIndex, true); }
+
+        // Turns one behaviour on or off for one reason, and publishes the row when that changed it; returns isActive, so a rule reads as
+        // one if (see Spec.md "Algo behaviours"). Hot path: a bit compare; on a change a Clock::Now and a row write. No allocation.
+        bool SetBehaviour(Execution::AlgoBehaviour algoBehaviour, Execution::AlgoBehaviourReason algoBehaviourReason, bool isActive);   // Implemented inline in Context.hpp: it stamps with Clock
+
+        // True while any reason holds this behaviour on. Hot path: one compare.
+        ALWAYS_INLINE bool IsBehaviourActive(Execution::AlgoBehaviour algoBehaviour) const
         {
-            _isOrderActive.Clear(localOrderIndex);
+            return !_algoState.ReasonsByBehaviour[static_cast<size_t>(algoBehaviour)].IsEmpty();
         }
 
-        void OnOrderActive(int32_t localOrderIndex)
+        Tools::Bitset64 IsOrderActive() const { return _algoState.IsOrderActive; }
+
+    private:
+        // Marks one order slot working or not and stores the slots into the row, so the widget sees an order the server has not
+        // answered yet. Hot path, strategy thread: one bit and one 8-byte store; no allocation.
+        ALWAYS_INLINE void SetOrderActive(int32_t localOrderIndex, bool isActive)
         {
-            _isOrderActive.Set(localOrderIndex);
+            if (isActive)
+                _algoState.IsOrderActive.Set(localOrderIndex);
+            else
+                _algoState.IsOrderActive.Clear(localOrderIndex);
+
+            // Why in place, not a row write: one aligned 8-byte store, never seen torn (see Spec.md "Algo behaviours"); the row is
+            // 64-aligned in its region and IsOrderActive @8, so the store is aligned, and atomic_ref makes the no-tear explicit.
+            static_assert(offsetof(Execution::AlgoState, IsOrderActive) % 8 == 0);
+            Execution::AlgoState& row = _algoStateEntry.GetRef();
+            std::atomic_ref<uint64_t>(*reinterpret_cast<uint64_t*>(reinterpret_cast<uint8_t*>(&row) + offsetof(Execution::AlgoState, IsOrderActive)))
+                .store(_algoState.IsOrderActive.Raw(), std::memory_order_relaxed);
         }
 
-        Tools::Bitset64 IsOrderActive() const { return _isOrderActive; }
+    public:
 
         // Our quote with our own resting orders taken out of the book; while the book and our order states describe different
         // moments it holds the last quote they agreed on (see Spec.md). False while the instrument is not open or a side is empty.

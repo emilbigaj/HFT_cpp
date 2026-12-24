@@ -459,7 +459,7 @@ int main()
 
         // The new rows' types and sizes
         CHECK(static_cast<int>(Execution::OrderType::PositionOrderTarget) == 19 && static_cast<int>(Execution::OrderType::PositionOrderState) == 20 && static_cast<int>(Execution::OrderType::AlgoState) == 21);
-        CHECK(sizeof(Execution::PositionOrderTarget) == 64 && sizeof(Execution::PositionOrderState) == 64 && sizeof(Execution::AlgoState) == 192);
+        CHECK(sizeof(Execution::PositionOrderTarget) == 64 && sizeof(Execution::PositionOrderState) == 64 && sizeof(Execution::AlgoState) == 128);
 
         // A position order target: a cancel is always valid, a working one needs lots, an interval and a distance of 0 or more
         Execution::PositionOrderTarget positionOrderTarget;
@@ -517,6 +517,17 @@ int main()
         algoState.ReasonsByBehaviour[static_cast<size_t>(Execution::AlgoBehaviour::Pull)].Set(static_cast<int32_t>(Execution::AlgoBehaviourReason::RollOut));
         CHECK(static_cast<int>(Execution::AlgoBehaviourReason::RollIn) == 16 && static_cast<int>(Execution::AlgoBehaviourReason::RollOut) == 17);
         CHECK(algoState.BehavioursString() == "Pull(InvalidQuote, RollOut) | WidenExits(VolatilitySpike, EconomicEvent)");
+
+        // P95: 128 bytes, the order slots @8 in the first line, the timestamp @64 and 14 x Bitset32 @72 in the second; the JSON
+        // carries IsOrderActive and 14 sets, and reads back byte for byte
+        CHECK(offsetof(Execution::AlgoState, IsOrderActive) == 8 && offsetof(Execution::AlgoState, Timestamp) == 64 && offsetof(Execution::AlgoState, ReasonsByBehaviour) == 72);
+        CHECK(algoState.ReasonsByBehaviour.size() == 14 && sizeof(algoState.ReasonsByBehaviour) == 56);
+        algoState.IsOrderActive.Set(3);
+        algoState.ReasonsByBehaviour[static_cast<size_t>(Execution::AlgoBehaviour::Creep)].Set(31);
+        std::string algoStateJson = Tools::Json::SerializeToLine(algoState);
+        CHECK(algoStateJson.find("\"IsOrderActive\":8,") != std::string::npos && algoStateJson.find("\"ReasonsByBehaviour\":[131074,0,0,0,0,0,0,0,2056,0,0,0,2147483648,0]") != std::string::npos);
+        Execution::AlgoState algoStateBack = Tools::Json::Deserialize<Execution::AlgoState>(algoStateJson);
+        CHECK(std::memcmp(&algoStateBack, &algoState, sizeof(algoState)) == 0);
     }
 
     // P83: a product group's root is 8 characters, so the message-efficiency row is 96 bytes

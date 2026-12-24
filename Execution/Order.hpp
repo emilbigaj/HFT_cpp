@@ -54,7 +54,7 @@ namespace Execution
 		Mid = 1,    // the mid, rounded away from crossing
 	};
 
-	// The strategy's label for what its algo is doing, which an algo may act on: indexes in the AlgoState row, at most 16. Never renumber.
+	// The strategy's label for what its algo is doing, which an algo may act on: indexes in the AlgoState row, at most 14 (16 until 2026-12-21). Never renumber.
 	enum class AlgoBehaviour : uint8_t
 	{
 		Pull = 0,           // rests nothing, either side
@@ -72,7 +72,7 @@ namespace Execution
 		Creep = 12,         // steps toward its price a tick at a time
 	};
 
-	// Why a behaviour is on: bit positions in the AlgoState row, at most 64. Renumbered into groups on 2026-12-13: a reader on the
+	// Why a behaviour is on: bit positions in the AlgoState row, at most 32 (64 until 2026-12-21). Renumbered into groups on 2026-12-13: a reader on the
 	// 2026-12-09 numbering names the reasons wrongly, so C# and C++ deploy together (report 2026-10-12 P75, L19). Never renumber.
 	enum class AlgoBehaviourReason : uint8_t
 	{
@@ -901,16 +901,19 @@ namespace Execution
 		positionOrderState.PositionOrderStateStatus = positionOrderStateStatus;
 	}
 
-	// What one algo is doing because its strategy's code said so, and why: for each AlgoBehaviour, the reasons holding it on. Written
-	// only by that strategy's algo, when a reason changes (the server resets it at allocation); never on a channel (see Spec.md "Algo
-	// behaviours"). 192 bytes, packed: 144 used.
+	// One client's row for one position: its active orders, and what its algo is doing because the strategy's code said so, and why
+	// (for each AlgoBehaviour, the reasons holding it on; several can hold at once, like a reject's reasons). Written only by that
+	// client's Position, on the strategy thread, when an order starts or ends or a reason changes (the server resets it at
+	// allocation); never on a channel (see Spec.md "Algo behaviours"). 128 bytes, packed: two cache lines, the orders in the first,
+	// the behaviours and their timestamp (read together) in the second; 192 bytes with 16 x Bitset64 before 2026-12-21.
 	struct AlgoState
 	{
 		Data::Header<OrderType> Header = Data::Header<OrderType>(OrderType::AlgoState);   // @0
-		uint8_t _reserved0[4] = {};                                             // @4..@7
-		Tools::Timestamp Timestamp;                                             // @8: when a reason last changed
-		std::array<Tools::Bitset64, 16> ReasonsByBehaviour{};                   // @16: indexed by AlgoBehaviour, bit n = AlgoBehaviourReason n holds it on
-		uint8_t _reserved1[48] = {};                                            // @144..@191
+		uint8_t _reserved4[4] = {};                                             // @4..@7
+		Tools::Bitset64 IsOrderActive;                                          // @8: the client's order slots working for this position, set at Create, cleared at Done
+		uint8_t _reserved16[48] = {};                                           // @16..@63
+		Tools::Timestamp Timestamp;                                             // @64, the second line: when a reason last changed
+		std::array<Tools::Bitset32, 14> ReasonsByBehaviour{};                   // @72: indexed by AlgoBehaviour, bit n = AlgoBehaviourReason n holds it on
 
 		// "Pull(InvalidQuote) | WidenExits(VolatilitySpike, EconomicEvent)": each behaviour that is on, with its reasons; empty when
 		// none is. Cold: for display and the JSON.
@@ -919,13 +922,12 @@ namespace Execution
 			std::string text;
 			for (size_t behaviourIndex = 0; behaviourIndex < ReasonsByBehaviour.size(); behaviourIndex++)
 			{
-				uint64_t reasons = ReasonsByBehaviour[behaviourIndex].Raw();
-				if (reasons == 0)
+				Tools::Bitset32 reasons = ReasonsByBehaviour[behaviourIndex];
+				if (reasons.IsEmpty())
 					continue;
 				std::string reasonNames;
-				for (int32_t reasonIndex = 0; reasonIndex < 64; reasonIndex++)
-					if ((reasons >> reasonIndex & 1) != 0)
-						reasonNames += (reasonNames.empty() ? "" : ", ") + Tools::EnumName(static_cast<AlgoBehaviourReason>(reasonIndex));
+				for (int32_t reasonIndex : reasons)
+					reasonNames += (reasonNames.empty() ? "" : ", ") + Tools::EnumName(static_cast<AlgoBehaviourReason>(reasonIndex));
 				text += (text.empty() ? "" : " | ") + Tools::EnumName(static_cast<AlgoBehaviour>(behaviourIndex)) + "(" + reasonNames + ")";
 			}
 			return text;
@@ -939,6 +941,7 @@ namespace Execution
 			static constexpr auto value = glz::object(
 				"BehavioursString", glz::custom<glz::skip{}, &T::BehavioursString>,
 				"Header", &T::Header,
+				"IsOrderActive", &T::IsOrderActive,
 				"Timestamp", &T::Timestamp,
 				"ReasonsByBehaviour", &T::ReasonsByBehaviour
 			);
@@ -950,7 +953,7 @@ namespace Execution
 	static_assert(offsetof(PositionOrderTarget, PositionOrderTargetStatus) == 34 && offsetof(PositionOrderTarget, TargetPositionQuantity) == 35);
 	static_assert(offsetof(PositionOrderTarget, QuantityPerLevel) == 39 && offsetof(PositionOrderTarget, TicksFrom) == 43 && offsetof(PositionOrderTarget, CreepInterval) == 47);
 	static_assert(sizeof(PositionOrderState) == 64 && offsetof(PositionOrderState, PositionOrderStateStatus) == 32);
-	static_assert(sizeof(AlgoState) == 192 && offsetof(AlgoState, Timestamp) == 8 && offsetof(AlgoState, ReasonsByBehaviour) == 16);
+	static_assert(sizeof(AlgoState) == 128 && offsetof(AlgoState, IsOrderActive) == 8 && offsetof(AlgoState, Timestamp) == 64 && offsetof(AlgoState, ReasonsByBehaviour) == 72);
 	static_assert(Tools::PlainOldData<PositionOrderTarget> && Tools::PlainOldData<PositionOrderState> && Tools::PlainOldData<AlgoState>);
 
 	// On the wire in ControlAlgoStatus and in the position row: never renumber.

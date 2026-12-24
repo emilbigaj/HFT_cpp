@@ -4,6 +4,18 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## AlgoState is 128 bytes, and holds the position's order slots (report 2026-10-12 §53, C# 7d9eee4 P95, lockstep L21)
+
+- `Execution/Order.hpp`: `AlgoState` is two cache lines: `Header` @0, `IsOrderActive` @8 (`Bitset64`), 48 reserved, `Timestamp`
+  @64, `ReasonsByBehaviour` @72 (14 × `Bitset32`, was 16 × `Bitset64`). `AlgoBehaviour` at most 14, `AlgoBehaviourReason` at most
+  32; values unchanged. JSON gains `IsOrderActive`; `ReasonsByBehaviour` has 14 entries.
+- `Provider/Position.hpp`: the order slots live in the client's copy of the row; Create and Done store them into the row in
+  place (one aligned 8-byte store). `SetBehaviour` and `IsBehaviourActive` are on `Position`, as C#.
+- **Breaks:** the `<server>/AlgoStates` entry goes from 256 to 192 bytes. The C++ server and every C# process that maps it deploy
+  together (L21), on fresh shared memory.
+
+---
+
 ## Bitset<T>: Bitset64, Bitset32, Bitset16 and Bitset8 are one template's widths (report 2026-10-12 §52, C# 6973364 P94)
 
 - `Tools/Bitset.hpp`: `template <typename T> class Bitset` over an unsigned integer, with every member `Bitset64` had;
