@@ -88,6 +88,7 @@ private:
     // Instruments touched in phase 1 of the current ReadSocket pass; phase 2 raises once per changed object on the final state.
     Tools::IdSet _dirtyInstrumentIds;
     Tools::IdSet _dirtyPositionInstrumentIds;
+    bool _isInPass = false;                // true while the rings are read or the changed books raised, which is when strategies are called back (C# InstrumentFeed._isInPass)
 
     // One product group's broadcast ring, read once for all of the group's instruments subscribed here (C# InstrumentFeed.MarketDataRing).
     struct MarketDataRing
@@ -185,14 +186,15 @@ public:
             }
         }
 
-        // Why by index: a callback that gets a new instrument adds its group's ring
-        for (size_t ringIndex = 0; ringIndex < _marketDataRings.size(); ringIndex++)
-            ReadRing(*_marketDataRings[ringIndex].ReadOnlySocket);
+        _isInPass = true;
+        for (MarketDataRing& marketDataRing : _marketDataRings)
+            ReadRing(*marketDataRing.ReadOnlySocket);
 
         // Phase 2: once per changed object, books first then positions, ascending instrument id.
         for (int32_t instrumentId : _dirtyInstrumentIds)
             ClientContext.GetInstrument(instrumentId).RaiseChanged();
         _dirtyInstrumentIds.ClearAll();
+        _isInPass = false;
         for (int32_t instrumentId : _dirtyPositionInstrumentIds)
             ClientContext.GetPosition(instrumentId).RaiseChanged();
         _dirtyPositionInstrumentIds.ClearAll();
@@ -312,9 +314,14 @@ private:
     }
 
     // Opens the instrument's product group's ring, unless another instrument of the group has, and seeds the client's book from the
-    // server's (C# InstrumentFeed.Subscribe; C++ keeps one book and one reader per client, P55, A15). Startup.
+    // server's (C# InstrumentFeed.Subscribe; C++ keeps one book and one reader per client, P55, A15). Startup, or between passes (a
+    // timer); throws inside a market-data callback.
     void Subscribe(int32_t instrumentId, Data::Instrument& instrument)
     {
+        // Why: it reads the ring on, over the message the callback was called for (see C# Spec.md "One ring per product group")
+        if (_isInPass)
+            throw std::logic_error("InstrumentFeed.Subscribe: " + instrument.Symbol() + " asked for inside a market-data callback, must be asked for at startup or from a timer; move the GetInstrument out of the callback");
+
         // Step 1: read here already
         if (_instrumentIds[instrumentId])
             return;

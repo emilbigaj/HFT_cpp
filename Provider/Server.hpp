@@ -778,7 +778,11 @@ public:
         Tools::Bitset64 orderRejectedReasons{};
 
         bool isValid = _riskLayer.ValidateOrder(orderTarget, orderRejectedReasons);
-        if (orderTarget.OrderTargetAction == Execution::OrderTargetAction::Create)
+
+        bool isCreate = orderTarget.OrderTargetAction == Execution::OrderTargetAction::Create;
+        // Why: a create refused over its row (another order is live there, or it is another position's) must write nothing in it (see C# Spec.md "Order rows")
+        bool isRowFree = orderState.OrderStateStatus != Execution::OrderStateStatus::Active && !orderRejectedReasons.Overlaps(Execution::OrderRejected::OrderRowNotOwned);
+        if (isCreate && isRowFree)
         {
             // InFlight is visible for the whole round trip to the venue; 0 would show every fresh
             // order at the front of the queue. Seed the best estimate the server has - its own book
@@ -804,7 +808,10 @@ public:
 			Execution::OrderRejected orderRejected;
 			orderTarget.NewOrderRejected(orderRejectedReasons, Execution::OrderRejectedSource::Server, orderRejected);
 			orderRejected.OrderHeader.NicTimestamp = Tools::Clock::Now();   // Why: the server's own refusal is made now; the header it copied carries the client's send time
-			OnOrderRejected(orderRejected, "Rejected by Server Risk Layer");
+			if (isCreate && !isRowFree)
+				Reject(orderRejected, "Rejected by Server Risk Layer");   // Why: OnOrderRejected answers for the order in the row, and this one has none
+			else
+				OnOrderRejected(orderRejected, "Rejected by Server Risk Layer");
 		}
     }
 

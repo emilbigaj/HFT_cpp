@@ -62,6 +62,7 @@ int main()
     CHECK(static_cast<uint8_t>(Execution::OrderTargetAction::Cancel) == 2);
     CHECK(static_cast<uint8_t>(Execution::OrderTargetAction::Reduce) == 3);
     CHECK(Execution::OrderRejected::OrderDiscarded.Raw() == 0x0101FF0000000000ULL); // bits 40..47, 48 (PositionNotReduced) and 56
+    CHECK(Execution::OrderRejected::OrderRowNotOwned.Raw() == 0x2800ULL); // bits 11 (StrategyIdIsWrong) and 13 (ClientOrderIdIsWrong)
 
     // ---------------------------------------------------------------------
     // OrderRisk against a reference model: an in-flight multiset capped at 29 plus the acked quantity

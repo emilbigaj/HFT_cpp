@@ -1695,7 +1695,7 @@ cases); CME's default and test targets build in a scratch copy.
 - CME's adapter (ILink3, CME branch `position-ids`, 5469796) builds against this branch and its offline tests pass; reported by ILink3.
 - **Not run:** CME's adapter live, a C++ client on a C# server, Logging and the Mirror, and any latency measurement.
 
-**For C# to look at (both sides behave the same today):**
+**For C# to look at (all three fixed by C# `5f9aa20` and ported, see §55; kept here as they were found):**
 
 1. **A stray id stops the wrong algo.** `Client.Create` no longer stamps the strategy, so an order made from another strategy's
    `Position.NewOrderId()` keeps that position. It is refused `StrategyIdIsWrong`, but the reject carries the other position's id, so
@@ -1712,3 +1712,33 @@ cases); CME's default and test targets build in a scratch copy.
    "unknown clientOrderId". The library's clients never send such an id (`TryAllocate` stays inside the block, and a stray
    position is refused before sending), so it takes a client with a bug of its own. Before P96 such a client could only spoil its own
    64 rows. The cure is to check the slot and the sender before the row is written.
+
+## 55. 2026-12-25: a create only on its own position and never over another order's row, no subscribe inside a market-data callback (C# `5f9aa20`, additions to P96 and P97)
+
+**Where:** branch `position-ids`, as §54. No layout, struct member or JSON change.
+
+- **P96:** `Position::TryAllocateOrderId` first makes the id the position's own template, then takes the slot and generation.
+- **P96:** `RiskLayer::ValidatePosition` refuses an algo's slot past its position's rows (`ClientOrderIdIsWrong`).
+- **P96:** `OrderRejected::OrderRowNotOwned` (bits 11 and 13). `Server::OnOrderTarget` writes and publishes InFlight only for a create
+  whose row is free, and answers a create refused over its row with `Reject` alone.
+- **P97:** `Client::Subscribe` throws while the rings are read or the changed books raised (`_isInPass`), with C#'s message. It is
+  on `Client` because C++ has no `InstrumentFeed` (§54). The loop over the rings is a plain one again: no callback can add one.
+
+**Checked:**
+
+- C#'s suggested tests, written in C++ and run on the code before and after. Before: 13 checks fail, and subscribing inside a trade
+  callback crashes the process. After: 36 of 36, also with bounds and undefined-behaviour checks on (alignment excepted: the packed
+  structs are unaligned on purpose).
+- The rig of §54 (86 checks, its stray-id check now expecting the order on the sender's own position), the ring stress (30 of 30 books,
+  three runs), and real C# clients built from `5f9aa20` on the C++ server (22 of 22, four runs).
+- Debug and Release builds are clean; ToolsTests, DataTests and ExecutionTests pass in both.
+- **Not run:** what §54 lists, and CME's build against this commit.
+
+**C#'s question: a create that names no position.** The C++ server survives it, as long as its caller catches, which CME's
+execution loop does. Six kinds were sent through a real socket, each followed by a good order: algo and manual, an unallocated position
+and one past the table, a server position, and an algo id whose row number is another strategy's live row.
+
+- Every one throws out of `ReadExecution` before any row is written: `ThrowIfInstrumentIdOutOfRange(-1)`, the array's index check when
+  the position is past the table, or `Index was outside the bounds of the array` when the row it lands on is live.
+- The bad message is consumed, the rest of the channel is read on the next call, and the good order went out every time.
+- The sender gets no reject, and the only trace is the exception's alert. Left as it is, as in C#.

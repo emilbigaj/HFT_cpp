@@ -124,10 +124,11 @@ namespace Provider
         // A Create needs one of the position's order slots; a slot frees only on its order's Done (a Create refused here never keeps one).
         bool HasFreeOrderSlot() const { return static_cast<uint32_t>(_algoState.IsOrderActive.LowestClear()) < static_cast<uint32_t>(OrderRowCount()); }
 
-        // Takes the lowest free slot of the position's block and stamps it with a new generation into the order's id; false when all are
-        // in use. Hot path, strategy thread: no allocation.
+        // Makes the order's id one of this position's: its lowest free slot, with a new generation; false when all are in use. Hot path,
+        // strategy thread: no allocation.
         ALWAYS_INLINE bool TryAllocateOrderId(Execution::OrderId& orderId)
         {
+            orderId = _positionOrderId;   // Why: an id copied from another strategy's order would stop that strategy when refused (see Spec.md "Order ids")
             if (!Execution::OrderIdAllocator::TryAllocate(_algoState.IsOrderActive, OrderRowCount(), orderId))
                 return false;
             _ackedSeqs[orderId.LocalArrayIndex()] = 0;

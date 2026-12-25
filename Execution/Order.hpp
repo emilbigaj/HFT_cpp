@@ -603,6 +603,10 @@ namespace Execution
 		static constexpr uint64_t OrderDiscardedMask = 0x0101FF0000000000ULL;
 		inline static const Tools::Bitset64 OrderDiscarded = Tools::Bitset64(OrderDiscardedMask);
 
+		// The refusals of a create whose id names an order row that is not its sender's position's (see C# Spec.md "Order rows").
+		static constexpr uint64_t OrderRowNotOwnedMask = 1ULL << static_cast<int32_t>(OrderRejectedReason::StrategyIdIsWrong) | 1ULL << static_cast<int32_t>(OrderRejectedReason::ClientOrderIdIsWrong);
+		inline static const Tools::Bitset64 OrderRowNotOwned = Tools::Bitset64(OrderRowNotOwnedMask);
+
 		[[nodiscard]] bool IsDiscarded() const
 		{
 			return !OrderRejectedReasons.IsEmpty() && OrderRejectedReasons.IsSubsetOf(OrderDiscarded);

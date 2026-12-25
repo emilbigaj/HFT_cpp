@@ -4,6 +4,20 @@ Newest first. Each entry says what changed, why, and what it broke or unblocked.
 
 ---
 
+## A create only on its own position and never over another order's row; no subscribe inside a market-data callback (report 2026-10-12 §55, C# 5f9aa20, additions to P96 and P97)
+
+On branch `position-ids` only, as the entry below. No layout change.
+
+- `Provider/Position.hpp`: an algo's new order takes its sender's own position, whatever id it was built from. Before, S2 sending
+  from an id of S1's was refused, and the refusal stopped S1.
+- `Provider/RiskLayer.hpp`, `Provider/Server.hpp`, `Execution/Order.hpp` (`OrderRowNotOwned`): a slot past the position's rows is refused,
+  and a create refused over its row writes nothing in it; the sender gets the reject alone. Before, it took over another strategy's
+  live order, whose next fill threw and was not booked.
+- `Provider/Client.hpp`: `GetInstrument` for a new contract throws inside a market-data callback. Before, it read the shared ring on, over
+  the message being handled, and crashed. **Breaks:** a strategy that rolls inside a book or trade callback must do it from a timer.
+
+---
+
 ## Positions have ids of their own, order rows belong to positions, one market-data ring per product group (report 2026-10-12 §54, C# f097416 P96 P97 P98, lockstep L22)
 
 On branch `position-ids` only: it merges to main at the L22 cutover, with CME's side.

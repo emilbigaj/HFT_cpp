@@ -93,6 +93,8 @@ public:
         const Execution::PositionHeader& positionHeader = _context.GetPositionHeader(orderId).GetReadonlyRef();
         if (orderId.IsAlgoOrder() && positionHeader.StrategyId != orderId.ClientId())
             orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::StrategyIdIsWrong));
+        if (orderId.IsAlgoOrder() && orderId.LocalArrayIndex() >= positionHeader.OrderRowCount)   // Why: past its block is another position's row
+            orderRejectedReasons.Set(static_cast<int32_t>(Execution::OrderRejectedReason::ClientOrderIdIsWrong));
 
         // Session state IS the exchange's TradingStatus; Unknown counts as closed. The server must
         // publish each instrument's status at startup or nothing trades (see Spec.md).
